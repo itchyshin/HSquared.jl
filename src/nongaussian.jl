@@ -2185,10 +2185,11 @@ function _nongaussian_h2_core(family::Symbol, V_A::Float64, mu::Float64, sigma_e
     elseif family === :poisson
         V_pred = V_A + V_fixed                       # linear-predictor variance
         λ = exp(mu + V_pred / 2)                      # E[exp η]; Ψ = λ for the log link
-        V_A_obs = λ^2 * V_A                           # Ψ²·V_A (Stein)
-        V_P_obs = λ^2 * (exp(V_pred) - 1) + λ         # Var(exp η) + E[Poisson var]
+        # Cancel λ² before dividing: V_A / (expm1(V_pred) + exp(-(mu + V_pred / 2)))
+        # equals λ²·V_A / (λ²·(exp(V_pred) − 1) + λ) but stays finite when λ² overflows.
+        h2_obs_poisson = V_A == 0 ? 0.0 : V_A / (expm1(V_pred) + exp(-(mu + V_pred / 2)))
         return (family = :poisson, sigma_a2 = V_A, mu = mu, latent_total_variance = V_pred,
-                h2_latent = NaN, h2_observation = V_A == 0 ? 0.0 : V_A_obs / V_P_obs,
+                h2_latent = NaN, h2_observation = h2_obs_poisson,
                 var_distribution = λ, var_link = 0.0, converged = converged,
                 information_limited = false,
                 caveat = "Poisson log link: latent h² is degenerate (no latent residual) → NaN; observation/count scale via the log-normal–Poisson closed form (NS 2017).",
@@ -2275,7 +2276,7 @@ function _nongaussian_h2_core(family::Symbol, V_A::Float64, mu::Float64, sigma_e
         Ψ = exp(mu + V_pred / 2)                            # E[dμ/dη] = E[exp η]
         var_mu = (exp(V_pred) - 1.0) * exp(2.0 * mu + V_pred)   # Var(exp η) (lognormal)
         e_var = exp(2.0 * mu + 2.0 * V_pred) / shape        # E[Var(y|η)] = E[μ²/ν]
-        h2_obs = V_A == 0 ? 0.0 : Ψ^2 * V_A / (var_mu + e_var)              # = V_A/[e^{V_pred}(1+1/ν) − 1]
+        h2_obs = V_A == 0 ? 0.0 : V_A / (expm1(V_pred) + exp(V_pred) / shape)  # = V_A/[e^{V_pred}(1+1/ν) − 1]; mu cancelled so extreme mu cannot overflow to Inf/Inf
         return (family = :gamma, sigma_a2 = V_A, mu = mu, latent_total_variance = latent_total,
                 h2_latent = V_A / latent_total, h2_observation = h2_obs,
                 var_distribution = e_var, var_link = V_link, converged = converged,
