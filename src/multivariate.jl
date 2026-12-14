@@ -26,6 +26,9 @@ function genetic_correlation(C::AbstractMatrix)
     scale = maximum(abs, Cf)
     isapprox(Cf, transpose(Cf); atol = 1e-12 * scale, rtol = 1e-12) ||
         throw(ArgumentError("C must be symmetric"))
+    # Symmetric reads only the upper triangle, so average the two triangles
+    # (within the symmetry tolerance) before the PSD checks and trait scaling.
+    Cf = 0.5 .* Cf .+ 0.5 .* transpose(Cf)
     d = diag(Cf)
     all(>(0), d) || throw(ArgumentError("covariance diagonal must be positive"))
     # allow rank-deficient PSD (e.g. low-rank G); reject only indefinite inputs

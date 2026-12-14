@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Fixed: `genetic_correlation(C)` could return an asymmetric matrix, and could
+  accept `C` while rejecting `transpose(C)`, when `C` was asymmetric within the
+  symmetry tolerance and traits had very different scales. `Symmetric` reads only
+  the upper triangle, so a lower-triangle entry could bypass the
+  positive-semidefinite check after trait scaling and then be clamped. `C` is now
+  symmetrized after the symmetry check. Exactly symmetric inputs are unchanged.
+
 - Fixed #503: post-fit SE helpers now validate `information` before Julia's
   keyword typing, so a `String` (for example from a JSON bridge) raises a clear
   `ArgumentError` instead of `TypeError`. `variance_components_plot_data` accepts
