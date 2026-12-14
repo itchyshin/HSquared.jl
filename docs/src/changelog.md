@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Fixed: `nongaussian_heritability()` returned `NaN` for observation-scale h2 of
+  Poisson and Gamma log-link models at extreme `mu` (for example `mu = 400`),
+  because intermediate `lambda^2` overflowed to `Inf` (`Inf / Inf`) or underflowed
+  (`0 / 0`). The observation-scale h2 now uses the algebraically equal cancelled
+  forms already used by `nongaussian_three_field_payload()`. Same estimand; ordinary
+  inputs agree to rounding.
+
 - Fixed #503: post-fit SE helpers now validate `information` before Julia's
   keyword typing, so a `String` (for example from a JSON bridge) raises a clear
   `ArgumentError` instead of `TypeError`. `variance_components_plot_data` accepts
