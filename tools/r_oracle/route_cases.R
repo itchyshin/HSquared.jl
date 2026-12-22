@@ -306,7 +306,10 @@ add_case("henderson_mme", "bad_key", "interior", ctl("julia", "henderson_mme", i
 F_MF <- "y ~ sex + metafounder(1 | id, pedigree = ped, group = mf_group, Gamma = Gamma)"
 add_case("metafounder", "interior", "ss", ctl("julia", "metafounder", variance_components = VC), formula = F_MF)
 add_case("metafounder", "bad_key", "ss", ctl("julia", "metafounder", iterations = 5L), formula = F_MF)
-F_SC <- "y ~ sex + single_step(1 | id, pedigree = ped, markers = M)"
+# 20 genotyped animals and 60 markers give a rank-19 G; with the default ridge = 0 its inverse is rounding noise
+# (cond(G) ~ 1e17, smallest eigenvalue +/-1e-16 depending on the OpenBLAS build), and the fit then differs by up to 0.27
+# between Julia 1.10 and 1.13. A small ridge makes G invertible, so the answer is a property of the data.
+F_SC <- "y ~ sex + single_step(1 | id, pedigree = ped, markers = M, ridge = 0.05)"
 add_case("single_step_construct", "interior", "ss", ctl("julia", "single_step_construct"), formula = F_SC)
 add_case("single_step_construct", "iterations_1", "ss", ctl("julia", "single_step_construct", iterations = 1L), formula = F_SC)
 add_case("single_step_construct", "bad_key", "ss", ctl("julia", "single_step_construct", em_warmup = 1L), formula = F_SC)
