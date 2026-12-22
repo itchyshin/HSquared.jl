@@ -1437,6 +1437,125 @@ function _normalize_mvr(fit, payload, Y, expected_traits)
     return result
 end
 
+# ---- random_regression (R: hs_fit_julia_random_regression_payload) --------------------------------------
+
+# R: hs_rr_response_scale -- the sample sd, or 1 when it is not a finite positive number.
+function _rr_response_scale(y)
+    length(y) > 1 || return 1.0
+    s = sqrt(sum(abs2, y .- sum(y) / length(y)) / (length(y) - 1))
+    return isfinite(s) && s > 0 ? s : 1.0
+end
+
+_unstandardize(t, lo, hi) = lo .+ (Float64.(t) .+ 1) .* (hi - lo) ./ 2
+
+function _rr_plot_data(fit, rr, be::_BridgeErrors)
+    out = NamedTuple()
+    lo, hi = Float64(rr.lower), Float64(rr.upper)
+    ts = collect(range(-1.0, 1.0; length = 25))
+    K = fit.variance_components.K_g
+    gv = _guard(() -> rr_genetic_variance_plot_data(K, ts; residual = fit.variance_components.sigma_e2), be, "rr_genetic_variance_plot_data")
+    if gv !== nothing
+        cov = _unstandardize(gv.covariate, lo, hi)
+        val = Float64.(collect(gv.genetic_variance))
+        if length(cov) == length(val)
+            d = (covariate = cov, value = val, genetic_variance = val)
+            gv.heritability !== nothing && length(gv.heritability) == length(cov) && (d = _with(d, :heritability, Float64.(collect(gv.heritability))))
+            d = _with(d, :basis_order, Int(gv.basis_order))
+            d = _with(d, :supplied, gv.supplied === true)
+            out = _with(out, :rr_genetic_variance_plot_data, d)
+        end
+    end
+    ef = _guard(() -> rr_eigenfunctions_plot_data(K, ts), be, "rr_eigenfunctions_plot_data")
+    if ef !== nothing
+        cov = _unstandardize(ef.covariate, lo, hi)
+        M = Matrix{Float64}(ef.eigenfunctions)
+        if size(M, 1) == length(cov)
+            k = size(M, 2)
+            d = (covariate = cov, eigenfunctions = M, rotation_invariant = ef.rotation_invariant === true)
+            length(ef.variance_explained) == k && (d = _with(d, :variance_explained, Float64.(collect(ef.variance_explained))))
+            out = _with(out, :rr_eigenfunctions_plot_data, d)
+        end
+    end
+    sf = _guard(() -> rr_covariance_surface_plot_data(K, ts), be, "rr_covariance_surface_plot_data")
+    if sf !== nothing
+        cov = _unstandardize(sf.covariate, lo, hi)
+        S = Matrix{Float64}(sf.surface)
+        size(S) == (length(cov), length(cov)) &&
+            (out = _with(out, :rr_covariance_surface_plot_data, (covariate = cov, surface = S, is_correlation = sf.is_correlation === true)))
+    end
+    return out
+end
+
+function _route_random_regression(payload, ec)
+    _has_payload_field(payload, :y) ||
+        _plain_error("Internal bridge error: the random-regression payload is missing its univariate `y` response vector.")
+    _has_payload_field(payload, :random_regression) ||
+        _plain_error("Internal bridge error: the random-regression target requires an `animal(rr(covariate, order = k) | id, ...)` payload.")
+    _has_payload_field(payload, :pedigree) ||
+        _plain_error("Internal bridge error: the random-regression target requires a pedigree animal-model payload.")
+    rr = _pget(payload, :random_regression)
+    iterations = _validate_iterations(_ctl(ec, :iterations, 2000))
+    order = Int(_pget(rr, :order))
+    y = Float64.(_vec(_pget(payload, :y)))
+    X, Z = Matrix{Float64}(_pget(payload, :X)), _sparse(_pget(payload, :Z))
+    age = Float64.(_vec(_pget(rr, :values)))
+    scale = _rr_response_scale(y)
+    be = _BridgeErrors()
+    ped, Ainv, _ = _pedigree_parts(payload)
+    fit = _julia_fit(_DENSE_SCALE_HINT) do
+        Phi = legendre_design(standardize_covariate(age), order)
+        f0 = fit_random_regression_reml(y ./ scale, X, Phi, Z, Ainv; iterations = iterations, ids = ped.ids)
+        merge(f0, (variance_components = (K_g = f0.variance_components.K_g .* scale^2, sigma_e2 = f0.variance_components.sigma_e2 * scale^2),
+                   beta = f0.beta .* scale,
+                   random_coefficients = (ids = f0.random_coefficients.ids, values = f0.random_coefficients.values .* scale),
+                   loglik = f0.loglik - (length(y) - size(X, 2)) * log(scale)))
+    end
+    rrn = (lower = Float64(_pget(rr, :lower)), upper = Float64(_pget(rr, :upper)))
+    plots = _rr_plot_data(fit, rrn, be)
+    result = _normalize_rr(fit, payload, rr, y, plots)
+    spec = (method = "REML", family = (family = String(_pget(payload, :family)), link = "identity"), target = "random_regression")
+    return (native = fit, result = result, spec = spec, warnings = _bridge_warnings(be))
+end
+
+function _normalize_rr(fit, payload, rr, y, plots)
+    fnames = _fixed_names(payload)
+    ids = String.(collect(fit.random_coefficients.ids))
+    k = Int(fit.basis.ncoef)
+    k < 1 && (k = Int(_pget(rr, :order)))
+    labels = ["legendre$(i)" for i in 0:(k - 1)]
+    K = Matrix{Float64}(fit.variance_components.K_g)
+    size(K) == (k, k) || _plain_error("The Julia multivariate result returned coefficient genetic covariance with unexpected dimensions.")
+    s2 = Float64(fit.variance_components.sigma_e2)
+    beta = Float64.(collect(fit.beta))
+    C = Matrix{Float64}(fit.random_coefficients.values)
+    size(C) == (length(ids), k) || _plain_error("The Julia multivariate result returned random-regression coefficients with unexpected dimensions.")
+    converged = fit.converged === true
+    p = size(_pget(payload, :X), 2)
+    lower, upper = Float64(_pget(rr, :lower)), Float64(_pget(rr, :upper))
+    covname = string(_pget(rr, :covariate))
+    result = (
+        variance_components = (component = vcat(["K_g_" * l for l in labels], ["residual"]), estimate = vcat(diag(K), [s2])),
+        coefficient_covariance = HSMatrix(K, labels, labels),
+        residual_variance = s2,
+        random_coefficients = (id = repeat(ids, k), coefficient = repeat(labels, inner = length(ids)), value = vec(C)),
+        fixed_effects = (term = fnames, estimate = beta),
+        nobs = length(y), converged = converged,
+        random_regression = (covariate = covname, order = k, lower = lower, upper = upper),
+        diagnostics = (target = "random_regression", variance_components = "estimated_random_regression_reml",
+            optimizer_status = converged ? "converged" : "not_converged", iterations = Int(fit.iterations),
+            n_coefficients = k, n_records = length(y), covariate = covname, covariate_range = [lower, upper],
+            dense_validation_path = true, residual_model = "homogeneous",
+            conditioning_caveat = "Experimental dense validation-scale path with a HOMOGENEOUS residual and NO permanent-environment term; both are planned. The Julia engine inverts Ainv internally, so deep-inbreeding/high-condition-number pedigrees remain a twin-side hardening item."))
+    if converged
+        result = _with(result, :loglik, Float64(fit.loglik))
+        result = _with(result, :df, p + k * (k + 1) ÷ 2 + 1)
+    end
+    for (kk, v) in pairs(plots)
+        result = _with(result, kk, v)
+    end
+    return result
+end
+
 # ---- spec-level checks and warnings R runs in hsquared() before it dispatches --------------------------
 # R: hs_validate_fa_optin_spec, hs_warn_unmodelled_repeated_records, hs_warn_rr_response_scale.
 
@@ -1582,6 +1701,7 @@ function fit_payload(payload, target::Symbol; engine_control = (;), se_method = 
     target === :snp_blup && return _route_snp_blup(payload, ec)
     target === :direct_maternal && return _route_direct_maternal(payload, ec)
     target === :multivariate_repeatability && return _route_multivariate_repeatability(payload, ec)
+    target === :random_regression && return _route_random_regression(payload, ec)
     target === :multivariate && return _route_multivariate(payload, ec, _validate_genetic_structure(ec, :multivariate))
     _unsupported("target `", target, "` is not routed yet.")
 end

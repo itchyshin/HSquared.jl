@@ -129,6 +129,26 @@ DATA$mvr <- simulate_mv(20261802L, G2, R2, reps = 3L, PE = matrix(c(0.5, 0.2, 0.
 DATA$mvr_boundary <- simulate_mv(20261702L, G2, R2, reps = 3L, PE = diag(c(1e-8, 1e-8)))
 DATA$mvr_na <- simulate_mv(20261703L, G2, R2, reps = 3L, PE = matrix(c(0.5, 0.2, 0.2, 0.4), 2), na_rows = c(4L, 50L, 77L))
 
+# Random-regression data: each animal measured at four ages; intercept and slope both vary genetically.
+simulate_rr <- function(seed, K = matrix(c(0.8, 0.2, 0.2, 0.3), 2), sigma_e2 = 0.5, scale = 1, n = 40L, n_founders = 12L, reps = 4L) {
+  base <- simulate_animal(seed, 1, n = n, n_founders = n_founders)
+  ped <- base$pedigree; ids <- ped$id
+  set.seed(seed + 11L)
+  LK <- t(chol(K)); a <- matrix(0, n, 2)
+  for (i in seq_len(n)) {
+    if (i <= n_founders) a[i, ] <- LK %*% rnorm(2)
+    else a[i, ] <- 0.5 * (a[match(ped$sire[i], ids), ] + a[match(ped$dam[i], ids), ]) + sqrt(0.5) * (LK %*% rnorm(2))
+  }
+  idx <- rep(seq_len(n), each = reps)
+  age <- rep(c(1, 2, 3, 4), n) + round(runif(n * reps, -0.2, 0.2), 2)
+  tt <- 2 * (age - min(age)) / (max(age) - min(age)) - 1
+  y <- scale * (10 + 0.5 * (base$data$sex[idx] == "m") + 0.4 * age + a[idx, 1] * sqrt(1 / 2) + a[idx, 2] * sqrt(3 / 2) * tt + rnorm(n * reps, 0, sqrt(sigma_e2)))
+  list(data = data.frame(id = ids[idx], sex = base$data$sex[idx], age = age, y = round(y, 6), stringsAsFactors = FALSE), pedigree = ped)
+}
+DATA$rr <- simulate_rr(20261901L)
+DATA$rr_scaled <- simulate_rr(20261901L, scale = 1000)
+DATA$rr_boundary <- simulate_rr(20261903L, K = diag(c(1e-8, 1e-8)))
+
 CASES <- list()
 add_case <- function(target, case, data, control, formula = "y ~ sex + animal(1 | id, pedigree = ped)",
                      family = "gaussian", REML = TRUE) {
@@ -287,6 +307,19 @@ add_case("multivariate_repeatability", "repeated_without_permanent_warns", "mvr"
 add_case("multivariate_repeatability", "univariate_repeated_warns", "rep", ctl("julia", "ai_reml"), formula = "y ~ sex + animal(1 | id, pedigree = ped)")
 add_case("multivariate_repeatability", "default_path_effect_refused", "rep", ctl("fit"), formula = "y ~ sex + animal(1 | id, pedigree = ped) + common_env(1 | litter)")
 add_case("multivariate_repeatability", "wrong_target_closest_call", "rep", ctl("julia", "ai_reml"), formula = "y ~ sex + animal(1 | id, pedigree = ped) + maternal_genetic(1 | dam)")
+
+# --- group 5: random_regression ----------------------------------------------------------------------
+F_RR <- "y ~ sex + animal(rr(age, order = 2) | id, pedigree = ped)"
+add_case("random_regression", "interior", "rr", ctl("julia", "random_regression"), formula = F_RR)
+add_case("random_regression", "boundary", "rr_boundary", ctl("julia", "random_regression"), formula = F_RR)
+add_case("random_regression", "iterations_1", "rr", ctl("julia", "random_regression", iterations = 1L), formula = F_RR)
+add_case("random_regression", "order_3", "rr", ctl("julia", "random_regression"), formula = "y ~ sex + animal(rr(age, order = 3) | id, pedigree = ped)")
+add_case("random_regression", "response_scale_warns", "rr_scaled", ctl("julia", "random_regression"), formula = F_RR)
+add_case("random_regression", "bad_key", "rr", ctl("julia", "random_regression", initial = c(sigma_a2 = 1, sigma_e2 = 1)), formula = F_RR)
+add_case("random_regression", "bad_iterations", "rr", ctl("julia", "random_regression", iterations = 0L), formula = F_RR)
+add_case("random_regression", "wrong_target_refused", "rr", ctl("julia", "ai_reml"), formula = F_RR)
+add_case("random_regression", "default_path_refused", "rr", ctl("fit"), formula = F_RR)
+add_case("random_regression", "target_without_rr_refused", "interior", ctl("julia", "random_regression"))
 
 # ---- run -------------------------------------------------------------------------------------
 payload_js <- function(p) {
