@@ -63,10 +63,15 @@ Rscript tools/r_oracle/manifest.R             # lists the files that must exist
 Rscript tools/r_oracle/ledger.R               # needs Julia only to read names(HSquared)
 ```
 
-`HSQUARED_R_REPO` sets the R checkout (default: the pinned worktree). All files must come from one R commit; `manifest.R` stops if they do not.
+`HSQUARED_R_REPO` sets the R checkout (required). All files must come from one R commit; `manifest.R` stops if they do not.
 
 ## Things to know before using the answers
 
 - Character sort order depends on the locale. `character_sort_locale_enUS` and `character_sort_locale_C` give different column order for the same data. The Julia port must pick one on purpose.
 - Several things R refuses are easy to assume it accepts: a missing response in a univariate model, an unused factor level (rank deficient), an `offset()` term, `.` in a formula, a Poisson family on the default path. See the design files.
 - A genetic variance on the boundary comes back with `converged = FALSE` and a warning that some post-fit quantities could not be computed. See `ai_reml_near_zero_genetic`.
+
+## Known gaps
+
+- `julia_status = works` means that a function of that name exists in HSquared.jl. It does not mean that it accepts a fitted model from the R-like API.
+- The targets table is extracted by pattern and has blank cells where the pattern found nothing. R's code is the authority for those routes.

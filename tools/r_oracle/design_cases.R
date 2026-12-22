@@ -3,7 +3,7 @@
 #
 # Run from the HSquared.jl repo root:
 #   Rscript tools/r_oracle/design_cases.R
-# Environment: HSQUARED_R_REPO (default: the pinned R worktree).
+# Environment: HSQUARED_R_REPO (required).
 #
 # Each case is one row of the table built by add_case() below. To add a case,
 # add one add_case() call. The script rebuilds every input from its own JSON

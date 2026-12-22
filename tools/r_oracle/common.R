@@ -5,8 +5,8 @@
 # It is not the judge of the statistics.
 
 oracle_r_repo <- function() {
-  p <- Sys.getenv("HSQUARED_R_REPO",
-    "/Users/z3437171/local-scratch/lanes/h2-parity-20261222/r")
+  p <- Sys.getenv("HSQUARED_R_REPO")
+  if (!nzchar(p)) stop("Set HSQUARED_R_REPO to an hsquared checkout.", call. = FALSE)
   normalizePath(p, mustWork = TRUE)
 }
 
