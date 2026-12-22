@@ -436,6 +436,34 @@ const SPEC_STAGE = 2
         end
     end
 
+    @testset "the formula reader gives the AST the oracle used (end to end through HSFormula)" begin
+        n_same = 0
+        for c in cases
+            Int(c["stage"]) <= SPEC_STAGE || continue
+            parsed = HSquared.parse_r_formula(c["formula"])
+            same = parsed.lhs == SP.ast(c["lhs"]) && parsed.rhs == SP.ast(c["rhs"])
+            same || @info "AST differs for $(c["id"])" parsed = (parsed.lhs, parsed.rhs)
+            n_same += same
+            @test same
+            # build through the real HSFormula, with this case's objects in its lookup
+            f, data = SP.build_inputs(c, shared)
+            real = HSquared.HSFormula(parsed.lhs, parsed.rhs, parsed.source, f.lookup)
+            fam = SP.family_of(c)
+            reml = c["REML"] === nothing ? missing : c["REML"]
+            allow = Tuple(Symbol.(SP.aslist(c["allow"])))
+            ok = Logging.with_logger(Logging.NullLogger()) do
+                try
+                    build_model_spec(real, data; family = fam, REML = reml, allow_families = allow)
+                    true
+                catch
+                    false
+                end
+            end
+            @test ok == c["expect"]["ok"]
+        end
+        @test n_same == count(c -> Int(c["stage"]) <= SPEC_STAGE, cases)
+    end
+
     @testset "the comparison catches deliberate faults" begin
         # 1. swapped columns
         c, out = outcomes["fx_sex_age"]

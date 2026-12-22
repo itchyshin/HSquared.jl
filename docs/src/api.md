@@ -40,6 +40,16 @@ HSquared.relmat
 HSquared.precision
 HSquared.GaussianFamily
 HSquared.HSData
+HSquared.hs_data
+HSquared.build_model_spec
+HSquared.build_payload
+HSquared.HSModelSpec
+HSquared.HSPayload
+HSquared.HSPedigreeSpec
+HSquared.HSSpecList
+HSquared.HSMatrix
+HSquared.HSFactor
+HSquared.HSquaredError
 HSquared.HSDataIDMap
 HSquared.HSMarkerMapSpec
 HSquared.HSGenotypeMarkerSpec
