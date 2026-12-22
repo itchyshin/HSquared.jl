@@ -249,6 +249,8 @@ export AMDGPUBackend,
     multi_effect_sum_ratio_interval,
     variance_components
 
+export HSGwas, gwas, lod_scores, gwas_plot_data
+
 include("backends.jl")
 include("control.jl")
 include("errors.jl")
@@ -288,5 +290,6 @@ export HSTable, HSNamed, HSMatrix, HSList, HSquaredError, HSquaredFit, HSquaredF
     maternal_proportion_interval, covariance_standard_errors, lod_scores, rr_covariance,
     random_coefficients, direct_heritability, direct_variance, partner_variance,
     direct_maternal_covariance, total_heritability, rr_correlation
+include("hs_gwas.jl")
 
 end
