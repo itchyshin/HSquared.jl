@@ -1,0 +1,153 @@
+# From R formula text and raw data to every result, against the saved R answers.
+# R calls the same engine, so agreement checks the user layer, not the statistics.
+using HSquared, Test
+isdefined(@__MODULE__, :r_oracle_load) || include(joinpath(@__DIR__, "r_oracle_utils.jl"))
+
+module HSEndToEnd
+using HSquared, JSON3
+import ..r_oracle_path
+
+na(x) = x === nothing ? missing : x isa AbstractString && x in ("NaN", "Inf", "-Inf") ? parse(Float64, x) : x
+
+function column(c)
+    c.type == "factor" && return HSquared.HSFactor(Union{Missing,String}[na(v) for v in c.values]; levels = collect(String, c.levels), ordered = "ordered" in get(c, :class, ()))
+    v = map(na, collect(c.values))
+    c.type == "double" && return any(ismissing, v) ? Union{Missing,Float64}[ismissing(x) ? x : Float64(x) for x in v] : Float64.(v)
+    return any(ismissing, v) ? Vector{Union{Missing,mapreduce(typeof, promote_type, skipmissing(v); init = Union{})}}(v) : identity.(v)
+end
+table(t) = (; (Symbol(c.name) => column(c) for c in t.columns)...)
+
+# Differences between a Julia value and R's typed description, as text.
+function differences(value, want, path, rtol)
+    want isa JSON3.Object || return compare(value isa AbstractVector ? value : [value],
+        want isa AbstractVector ? want : [want], path, rtol)
+    out = String[]
+    kind = String(want.kind)
+    if kind == "data.frame"
+        value isa HSTable || return ["$path: expected a table, got $(typeof(value))"]
+        names = [String(c.name) for c in want.columns]
+        have = [String(first(c)) for c in getfield(value, :columns)]
+        have == names || return ["$path: columns $have, R has $names"]
+        for (c, r) in zip(getfield(value, :columns), want.columns)
+            append!(out, compare(collect(last(c)), r.values, "$path\$$(r.name)", rtol))
+        end
+    elseif kind == "named_vector"
+        value isa HSNamed || return ["$path: expected a named vector, got $(typeof(value))"]
+        value.names == collect(String, want.names) || push!(out, "$path: names $(value.names), R has $(want.names)")
+        append!(out, compare(value.values, want.values, path, rtol))
+    elseif kind == "vector"
+        append!(out, compare(value isa AbstractVector ? value : [value], want.values, path, rtol))
+    elseif kind == "list"
+        have = String.(collect(keys(value)))
+        have == collect(String, want.names) || return ["$path: fields $have, R has $(want.names)"]
+        for (k, r) in zip(keys(value), want.elements)
+            append!(out, differences(value[k], r, "$path\$$k", rtol))
+        end
+    elseif kind == "object"
+        haskey(want, :names) && value isa AbstractDict && (String.(collect(keys(value))) == collect(String, want.names) ||
+            push!(out, "$path: fields differ"))
+    end
+    return out
+end
+
+function compare(have, want, path, rtol)
+    length(have) == length(want) || return ["$path: length $(length(have)), R has $(length(want))"]
+    for (i, (h, w0)) in enumerate(zip(have, want))
+        w = na(w0)
+        h === nothing && (h = missing)
+        ok = ismissing(w) || ismissing(h) ? ismissing(w) && ismissing(h) :
+            w isa Bool || h isa Bool ? w == h :
+            w isa Number && h isa Number ? (isnan(w) && isnan(h)) || isapprox(h, w; rtol, atol = rtol) :
+            string(h) == string(w)
+        ok || return ["$path[$i]: $h, R has $w"]
+    end
+    return String[]
+end
+
+const DATA = Dict{String,Any}()
+data(ref) = get!(() -> JSON3.read(read(r_oracle_path("fit", "_data", ref * ".json"), String)), DATA, ref)
+
+function fit(inputs)
+    d = data(String(inputs.data_ref))
+    ped = table(d.pedigree)
+    formula = HSquared.parse_r_formula(String(inputs.formula))
+    lookup = Dict{Any,Function}(:ped => () -> ped)
+    formula = HSFormula(formula.lhs, formula.rhs, formula.source, lookup)
+    c = inputs.control
+    plain(x::JSON3.Object) = (; (Symbol(k) => plain(v) for (k, v) in x)...)
+    plain(x) = x isa AbstractVector && isempty(x) ? (;) : x   # R writes an empty list as []
+    control = hs_control(; (Symbol(k) => plain(v) for (k, v) in c)...)
+    return hsquared(formula, table(d.data); family = Symbol(inputs.family), REML = inputs.REML, control)
+end
+end
+
+# Plots need a drawing package and are checked with the plotting extension.
+const HS_E2E_ELSEWHERE = ("autoplot", "plot", "print", "summary")
+
+@testset "R formula to results: $(case)" for case in
+        [String(e.name) for e in r_oracle_manifest().files if String(e.kind) == "fit"]
+    want = r_oracle_load("fit", case)
+    a = want.answers
+    if a.fit_outcome == "refused"
+        err = try HSEndToEnd.fit(want.inputs); nothing catch e; e end
+        @test err isa HSquaredError
+        @test String(err.class) in a.error.class
+        @test occursin("iterations", err.message)
+        continue
+    end
+    fit = @test_logs min_level = Base.CoreLogging.Error HSEndToEnd.fit(want.inputs)
+    problems = String[]
+    have = String.(collect(keys(fit.result)))
+    have == collect(String, a.names_result) || push!(problems, "result keys $have, R has $(a.names_result)")
+    for (k, w) in pairs(a.result_entries)
+        haskey(fit.result, k) && append!(problems, HSEndToEnd.differences(fit.result[k], w, "result\$$k", 4e-6))
+    end
+    length(fit.warnings) == length(a.warnings) || push!(problems, "$(length(fit.warnings)) warnings, R gave $(length(a.warnings))")
+    missing_functions = String[]
+    for (name, w) in pairs(a.functions)
+        String(name) in HS_E2E_ELSEWHERE && continue
+        if !isdefined(HSquared, name)
+            push!(missing_functions, String(name)); continue
+        end
+        got = try (value = getfield(HSquared, name)(fit),) catch e; e end
+        if w.outcome == "error"
+            got isa Exception || push!(problems, "$name(): returned a value, R stops")
+            got isa Union{MethodError,UndefVarError,KeyError} && push!(problems, "$name(): $(typeof(got)) instead of R's message")
+        elseif got isa Exception
+            push!(problems, "$name(): $(first(sprint(showerror, got), 160))")
+        else
+            append!(problems, HSEndToEnd.differences(got.value, w.value, "$name()", 4e-6))
+        end
+    end
+    isempty(problems) || println(case, "\n  ", join(problems, "\n  "))
+    isempty(missing_functions) || println(case, " not in Julia yet: ", join(missing_functions, ", "))
+    @test isempty(problems)
+    @test isempty(missing_functions)
+end
+
+@testset "the comparison catches deliberate faults" begin
+    want = r_oracle_load("fit", "ai_reml_interior")
+    entries = want.answers.result_entries
+    check(fit, key) = HSEndToEnd.differences(fit.result[key], entries[key], String(key), 4e-6)
+    fit = HSEndToEnd.fit(want.inputs)
+    @test isempty(check(fit, :variance_components))
+
+    column(t, k) = last(only(filter(c -> first(c) == k, getfield(t, :columns))))
+    column(fit.result[:variance_components], :estimate)[1] *= 1 + 1e-4
+    @test !isempty(check(fit, :variance_components))
+    column(fit.result[:heritability_interval], :lower)[1] = 0
+    @test !isempty(check(fit, :heritability_interval))
+    reverse!(column(fit.result[:breeding_values], :id))
+    @test !isempty(check(fit, :breeding_values))
+
+    # The other standard-error method, and a shuffled response, must not pass as R's answer.
+    d = HSEndToEnd.data("sim200")
+    ped, dat = HSEndToEnd.table(d.pedigree), HSEndToEnd.table(d.data)
+    formula = @hs(y ~ sex + age + animal(1 | id, pedigree = ped))
+    observed = hsquared(formula, dat; control = hs_control(se_method = "observed"))
+    @test !isempty(check(observed, :variance_component_se))
+    shuffled = hsquared(formula, merge(dat, (y = circshift(dat.y, 1),)))
+    @test !isempty(check(shuffled, :variance_components))
+    releveled = hsquared(formula, merge(dat, (sex = HSquared.HSFactor(String.(string.(dat.sex)); levels = ["m", "f"]),)))
+    @test !isempty(check(releveled, :fixed_effects))
+end
