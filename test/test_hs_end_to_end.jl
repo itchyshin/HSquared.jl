@@ -35,6 +35,16 @@ function differences(value, want, path, rtol)
         value isa HSNamed || return ["$path: expected a named vector, got $(typeof(value))"]
         value.names == collect(String, want.names) || push!(out, "$path: names $(value.names), R has $(want.names)")
         append!(out, compare(value.values, want.values, path, rtol))
+    elseif kind == "matrix"
+        value isa AbstractMatrix || return ["$path: expected a matrix, got $(typeof(value))"]
+        size(value) == (want.nrow, want.ncol) || return ["$path: size $(size(value)), R has $((want.nrow, want.ncol))"]
+        for (side, r) in ((:rownames, get(want, :rownames, nothing)), (:colnames, get(want, :colnames, nothing)))
+            have = value isa HSMatrix ? getfield(value, side) : nothing
+            have == (r === nothing ? nothing : collect(String, r)) || push!(out, "$path: $side $have, R has $r")
+        end
+        for i in 1:want.nrow
+            append!(out, compare(collect(value[i, :]), want.rows[i] isa AbstractVector ? want.rows[i] : [want.rows[i]], "$path[$i,]", rtol))
+        end
     elseif kind == "vector"
         append!(out, compare(value isa AbstractVector ? value : [value], want.values, path, rtol))
     elseif kind == "list"
@@ -109,7 +119,14 @@ const HS_E2E_ELSEWHERE = ("autoplot", "plot", "print", "summary")
         if !isdefined(HSquared, name)
             push!(missing_functions, String(name)); continue
         end
-        got = try (value = getfield(HSquared, name)(fit),) catch e; e end
+        got = Base.CoreLogging.with_logger(Base.CoreLogging.NullLogger()) do   # warning text: test_hs_results.jl
+            try (value = getfield(HSquared, name)(fit),) catch e; e end
+        end
+        if name === :BIC && a.functions.AIC.outcome == "error"
+            # Recorded difference: R's BIC() answers where its own AIC() refuses the fit; here both refuse.
+            got isa HSquaredError || push!(problems, "BIC(): returned a value although AIC() is refused")
+            continue
+        end
         if w.outcome == "error"
             got isa Exception || push!(problems, "$name(): returned a value, R stops")
             got isa Union{MethodError,UndefVarError,KeyError} && push!(problems, "$name(): $(typeof(got)) instead of R's message")

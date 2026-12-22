@@ -53,7 +53,47 @@ simulate_animal <- function(seed, sigma_a2, sigma_e2 = 0.6, n = 200L, n_founders
   list(data = data.frame(id = ids, y = round(y, 6), sex = sex, age = age, stringsAsFactors = FALSE),
        pedigree = data.frame(id = ids, sire = sire, dam = dam, stringsAsFactors = FALSE))
 }
+# Family data for the models with a second effect or two traits: 90 animals, `records` rows each,
+# with dam, litter and cage columns, one trait y and a correlated pair t1, t2.
+simulate_family <- function(seed, sigma_a2 = 0.5, records = 1L, n = 90L, n_founders = 24L) {
+  set.seed(seed)
+  ids <- sprintf("f%02d", seq_len(n))
+  sire <- dam <- rep(NA_character_, n)
+  half <- n_founders / 2L
+  for (i in (n_founders + 1L):n) {
+    young <- i > n_founders + 33L                       # a third generation, so dams have records
+    pool <- if (young) (n_founders + 1L):(n_founders + 33L) else seq_len(n_founders)
+    males <- pool[pool %% 2L == 1L]; females <- pool[pool %% 2L == 0L]
+    sire[i] <- ids[sample(males, 1L)]; dam[i] <- ids[sample(females, 1L)]
+  }
+  genetic <- function(v) {
+    a <- numeric(n); a[seq_len(n_founders)] <- rnorm(n_founders, 0, sqrt(v))
+    for (i in (n_founders + 1L):n)
+      a[i] <- 0.5 * (a[match(sire[i], ids)] + a[match(dam[i], ids)]) + rnorm(1L, 0, sqrt(0.5 * v))
+    a
+  }
+  a1 <- genetic(sigma_a2); a2 <- 0.5 * a1 + genetic(0.5 * sigma_a2); am <- genetic(0.3)
+  pe1 <- rnorm(n, 0, 0.5); pe2 <- 0.4 * pe1 + rnorm(n, 0, 0.4)
+  row <- rep(seq_len(n), each = records)
+  m <- length(row)
+  sex <- factor(rep(sample(c("f", "m"), n, TRUE), each = records), levels = c("f", "m"))
+  known <- !is.na(dam[row])
+  dam_col <- ifelse(known, dam[row], ids[row %% n_founders + 1L])  # founders get a stand-in dam label
+  litter <- paste0("L", (row - 1L) %/% 5L + 1L); cage <- paste0("C", sample.int(12L, m, TRUE))
+  lit <- rnorm(length(unique(litter)), 0, 0.5); cg <- rnorm(12L, 0, 0.5)
+  shared <- (sex == "m") + lit[match(litter, unique(litter))] + cg[as.integer(sub("C", "", cage))] + am[match(dam_col, ids)]
+  t1 <- 5 + (sex == "m") + a1[row] + pe1[row] + rnorm(m, 0, 0.7)
+  t2 <- 8 - 0.5 * (sex == "m") + a2[row] + pe2[row] + rnorm(m, 0, 0.7)
+  y <- 10 + shared + a1[row] + pe1[row] + rnorm(m, 0, 0.7)
+  list(data = data.frame(id = ids[row], y = round(y, 6), t1 = round(t1, 6), t2 = round(t2, 6), sex = sex,
+                         dam = dam_col, litter = litter, cage = cage, stringsAsFactors = FALSE),
+       pedigree = data.frame(id = ids, sire = sire, dam = dam, stringsAsFactors = FALSE))
+}
 DATASETS <- list(
+  family = list(seed = 20261230L, sigma_a2 = 0.5, make = "simulate_family", records = 1L,
+    note = "90 animals over three generations, one record each; dam, litter and cage effects; correlated traits t1 and t2."),
+  family_repeated = list(seed = 20261231L, sigma_a2 = 0.5, make = "simulate_family", records = 3L,
+    note = "same layout with three records per animal, for the permanent-environment models."),
   sim200 = list(seed = 20261222L, sigma_a2 = 0.4,
     note = "200 animals (40 founders, 160 offspring of founder pairs); true h2 = 0.4 on the residual scale (0.4 / (0.4 + 0.6)); fixed effects sex (m = +1) and age (+0.3)."),
   sim200_h0 = list(seed = 20261224L, sigma_a2 = 1e-8,
@@ -64,8 +104,9 @@ load_dataset <- function(name) {
   path <- file.path(datadir, paste0(name, ".json"))
   spec <- DATASETS[[name]]
   if (!file.exists(path)) {
-    s <- simulate_animal(spec$seed, spec$sigma_a2)
-    txt <- to_js(list(name = name, recipe = "simulate_animal() in tools/r_oracle/fit_cases.R",
+    maker <- if (is.null(spec$make)) "simulate_animal" else spec$make
+    s <- do.call(maker, c(list(spec$seed, spec$sigma_a2), if (!is.null(spec$records)) list(records = spec$records)))
+    txt <- to_js(list(name = name, recipe = paste0(maker, "() in tools/r_oracle/fit_cases.R"),
       seed = spec$seed, sigma_a2 = spec$sigma_a2, sigma_e2 = 0.6, note = spec$note,
       data = df_to_js(s$data), pedigree = df_to_js(s$pedigree)))
     con <- file(path, "wb"); writeBin(charToRaw(paste0(txt, "\n")), con); close(con)
@@ -111,6 +152,18 @@ add_case("engine_fit_se_ai", "sim200", ctl("fit", NULL, se_method = "ai"))
 add_case("engine_fit_se_observed", "sim200", ctl("fit", NULL, se_method = "observed"))
 add_case("ai_reml_se_observed", "sim200", ctl("julia", "ai_reml", se_method = "observed"))
 add_case("sparse_reml_se_observed", "sim200", ctl("julia", "sparse_reml", se_method = "observed"))
+
+# Models with a second effect, and two traits.
+A <- "animal(1 | id, pedigree = ped)"
+add_case("repeatability", "family_repeated", ctl("julia", "repeatability"), paste("y ~ sex +", A, "+ permanent(1 | id)"))
+add_case("two_effect_common_env", "family", ctl("julia", "two_effect"), paste("y ~ sex +", A, "+ common_env(1 | litter)"))
+add_case("two_effect_maternal", "family", ctl("julia", "two_effect"), paste("y ~ sex +", A, "+ maternal_genetic(1 | dam)"))
+add_case("multi_effect", "family_repeated", ctl("julia", "multi_effect"), paste("y ~ sex +", A, "+ (1 | litter) + (1 | cage)"))
+add_case("direct_maternal", "family", ctl("julia", "direct_maternal"), paste("y ~ sex +", A, "+ maternal_genetic(1 | dam)"))
+add_case("multivariate_default", "family", ctl("fit"), paste("cbind(t1, t2) ~ sex +", A))
+add_case("multivariate_diagonal", "family", ctl("julia", "multivariate", genetic_structure = "diagonal"), paste("cbind(t1, t2) ~ sex +", A))
+add_case("multivariate_repeatability", "family_repeated", ctl("julia", "multivariate_repeatability"),
+         paste("cbind(t1, t2) ~ sex +", A, "+ permanent(1 | id)"))
 
 # ---------------------------------------------------------------------------
 # Which functions are called on every fit
