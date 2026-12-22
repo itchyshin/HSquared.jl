@@ -140,7 +140,7 @@ end
 _pget(p, k::Symbol) = p isa AbstractDict ? p[k] : getproperty(p, k)
 _phas(p, k::Symbol) = p isa AbstractDict ? haskey(p, k) : hasproperty(p, k)
 _parent_for_julia(x) = [(ismissing(v) || v === nothing || v == "") ? "0" : string(v) for v in x]
-_fixed_names(payload) = String.(_pget(_pget(payload, :metadata), :fixed_colnames))
+_fixed_names(payload) = String.(_vec(_pget(_pget(payload, :metadata), :fixed_colnames)))
 _sparse(Z) = Z isa SparseMatrixCSC ? Z : sparse(Z)
 
 # The pedigree numerator inverse and diag(A) = 1 + F that R builds on every pedigree route.
@@ -1038,6 +1038,503 @@ function _route_snp_blup(payload, ec)
     return (native = snp, result = result, spec = spec, warnings = String[])
 end
 
+# ---- multivariate (R: hs_fit_julia_multivariate_payload / hs_normalize_multivariate_result) -------------
+
+_has_payload_field(payload, k::Symbol) = _phas(payload, k) && _pget(payload, k) !== nothing
+
+# R's `hs_y_matrix_for_julia`: a numeric matrix, NA as NaN.
+_ymatrix(Y) = Float64[(ismissing(v) || v === nothing) ? NaN : Float64(v) for v in Y] |> v -> reshape(v, size(Y))
+
+# R: hs_validate_genetic_structure_control. Returns the structure name.
+function _validate_genetic_structure(ec::Dict{Symbol,Any}, target::Symbol)
+    value = _ctl(ec, :genetic_structure, nothing)
+    value === nothing && return "unstructured"
+    (value isa AbstractString && !ismissing(value)) ||
+        _plain_error("`engine_control\$genetic_structure` must be a single string.")
+    value = String(value)
+    value in ("unstructured", "diagonal", "lowrank", "factor_analytic") ||
+        _unsupported("`engine_control\$genetic_structure` must be one of \"unstructured\", \"diagonal\", \"lowrank\", or \"factor_analytic\".")
+    target === :multivariate ||
+        _unsupported("`engine_control\$genetic_structure` is only planned for the `target = \"multivariate\"` bridge. ",
+            "Remove `genetic_structure`, or use `target = \"multivariate\"` with a `cbind(...)` response.")
+    rank = _ctl(ec, :rank, nothing)
+    if rank !== nothing
+        ok = rank isa Real && !(rank isa Bool) && isfinite(rank) && rank >= 1 && rank == floor(rank)
+        ok || _plain_error("`engine_control\$rank` must be a single positive integer.")
+    end
+    if value == "lowrank"
+        _unsupported("`genetic_structure = \"lowrank\"` is planned, not activated on the R bridge. ",
+            "Use `\"unstructured\"`, `\"diagonal\"`, or the bounded four-trait rank-one `\"factor_analytic\"` opt-in.")
+    end
+    if value == "factor_analytic"
+        (rank !== nothing && Int(rank) == 1) ||
+            _unsupported("The R `genetic_structure = \"factor_analytic\"` opt-in requires `engine_control\$rank = 1L` (rank = 1); higher ranks remain closed.")
+    elseif rank !== nothing
+        _unsupported("`engine_control\$rank` is only used with the bounded `genetic_structure = \"factor_analytic\"` opt-in; ",
+            "remove `rank` for unstructured or diagonal G0.")
+    end
+    return value
+end
+
+# R: hs_validate_initial_covariance
+function _validate_initial_covariance(x, name::AbstractString, nt::Int)
+    m = try
+        x isa AbstractMatrix ? Matrix{Float64}(x) : x isa Real ? fill(Float64(x), 1, 1) : nothing
+    catch
+        nothing
+    end
+    (m !== nothing && size(m) == (nt, nt)) ||
+        _plain_error("`", name, "` must be a numeric ", nt, " x ", nt, " covariance matrix.")
+    all(isfinite, m) || _plain_error("`", name, "` must contain only finite values.")
+    denom = sum(abs, m)
+    (denom == 0 ? 0.0 : sum(abs, m .- m') / denom) <= 1e-8 || _plain_error("`", name, "` must be symmetric.")
+    pd = isposdef(Symmetric((m .+ m') ./ 2))
+    pd || _plain_error("`", name, "` must be positive definite.")
+    return m
+end
+
+_named_keys(x) = x === nothing ? Symbol[] : Symbol.(collect(keys(x)))
+
+# R: hs_validate_multivariate_initial. `nothing` means the identity matrices.
+function _validate_mv_initial(initial, nt::Int, gs::AbstractString)
+    initial === nothing && (initial = (G0 = Matrix{Float64}(I, nt, nt), R0 = Matrix{Float64}(I, nt, nt)))
+    nms = _named_keys(initial)
+    (initial isa Union{NamedTuple,AbstractDict} && :G0 in nms && :R0 in nms) ||
+        _plain_error("`initial` for the multivariate target must be a named list with `G0` and `R0` covariance matrices.")
+    if gs == "factor_analytic"
+        unsupported = setdiff(nms, [:G0, :R0])
+        isempty(unsupported) || _unsupported("FA `initial` currently accepts only `G0` and `R0`; ",
+            join(string.("`", unsupported, "`"), ", "), " would otherwise be silently ignored. Remove those fields.")
+    end
+    G0 = _validate_initial_covariance(initial[:G0], "initial\$G0", nt)
+    R0 = _validate_initial_covariance(initial[:R0], "initial\$R0", nt)
+    return (G0 = G0, R0 = R0)
+end
+
+# R: hs_validate_covariance_correlation
+function _validate_covariance_correlation(cov::Matrix{Float64}, cor::Matrix{Float64}, label::AbstractString; allow_semidefinite::Bool = false)
+    all(isfinite, cov) || _plain_error(label, " covariance contains non-finite values.")
+    n = size(cov, 1)
+    mv = diag(cov)
+    (all(isfinite, mv) && all(>(0), mv)) || _plain_error(label, " covariance must have positive marginal variances.")
+    sd = sqrt.(mv)
+    sc = cov ./ sd ./ sd'
+    all(isfinite, sc) || _plain_error(label, " covariance has invalid scaled geometry.")
+    ctol = 100 * eps() * n * max(1.0, maximum(abs, sc))
+    maximum(abs, sc .- sc') > ctol && _plain_error(label, " covariance must be symmetric.")
+    sym = sc .+ (sc' .- sc) ./ 2
+    ev = eigvals(Symmetric(sym))
+    etol = 100 * eps() * n * max(1.0, maximum(abs, ev))
+    minimum(ev) < -etol && _plain_error(label, " covariance must be positive semidefinite.")
+    (!allow_semidefinite && minimum(ev) <= 0) && _plain_error(label, " covariance must be positive definite.")
+    all(isfinite, cor) || _plain_error(label, " correlation contains non-finite values.")
+    maximum(abs, cor .- cor') > 100 * eps() * n * maximum(abs, cor) && _plain_error(label, " correlation must be symmetric.")
+    ctol2 = 100 * eps() * n
+    maximum(abs, diag(cor) .- 1) > ctol2 && _plain_error(label, " correlation must have a unit diagonal.")
+    maximum(abs, cor) > 1 + ctol2 && _plain_error(label, " correlation entries must be between -1 and 1.")
+    maximum(abs, cor .- sym) > ctol2 && _plain_error(label, " correlation is inconsistent with ", label, " covariance.")
+    return true
+end
+
+_long_matrix(M, ids, traits) = (id = repeat(String.(ids), length(traits)), trait = repeat(String.(traits), inner = length(ids)), value = Float64.(vec(M)))
+_labelled(M, traits) = HSMatrix(Matrix{Float64}(M), traits, traits)
+_trait_names(payload, nt) = begin
+    tn = _phas(payload, :metadata) && _hasprop(_pget(payload, :metadata), :trait_names) ? _pget(_pget(payload, :metadata), :trait_names) : nothing
+    tn === nothing ? ["trait$(i)" for i in 1:nt] : String.(_vec(tn))
+end
+
+# Genetic-correlation and PCA plot data (R: hs_julia_attach_multivariate_plot_data + hs_attach_multivariate_plot_data).
+function _mv_plot_data(fit, traits, be::_BridgeErrors)
+    out = NamedTuple()
+    g = _guard(() -> genetic_correlation_plot_data(fit.genetic_covariance; traits = String.(collect(fit.traits)),
+        heritabilities = collect(Float64, fit.heritability)), be, "genetic_correlation_plot_data")
+    if g !== nothing && g.genetic_correlations isa AbstractMatrix && size(g.genetic_correlations, 1) == size(g.genetic_correlations, 2)
+        tn = String.(collect(g.traits))
+        length(tn) == size(g.genetic_correlations, 1) || (tn = ["trait_$(i)" for i in 1:size(g.genetic_correlations, 1)])
+        d = (traits = tn, genetic_correlations = HSMatrix(Matrix{Float64}(g.genetic_correlations), tn, tn),
+             rotation_invariant = g.rotation_invariant === true)
+        g.heritabilities !== nothing && length(g.heritabilities) == length(tn) && (d = _with(d, :heritabilities, Float64.(collect(g.heritabilities))))
+        out = _with(out, :genetic_correlation_plot_data, d)
+    end
+    p = _guard(() -> genetic_pca_plot_data(fit.genetic_covariance), be, "genetic_pca_plot_data")
+    if p !== nothing
+        ev = Float64.(collect(p.eigenvalues))
+        d = (eigenvalues = ev, rotation_invariant = p.rotation_invariant === true,
+             is_eigenstructure_not_loadings = p.is_eigenstructure_not_loadings === true)
+        _hasprop(p, :variance_explained) && length(p.variance_explained) == length(ev) && (d = _with(d, :variance_explained, Float64.(collect(p.variance_explained))))
+        _hasprop(p, :axis_labels) && length(p.axis_labels) == length(ev) && (d = _with(d, :axis_labels, String.(collect(p.axis_labels))))
+        out = _with(out, :genetic_pca_plot_data, d)
+    end
+    return out
+end
+
+# R: hs_warn_cbind_experimental_once. R warns once a session; the caller decides about "once".
+const _CBIND_WARNING = "This cbind() model fitted; multivariate is covered at validation scale (experimental).\nReport point estimates for t=2 unstructured G0/R0 only; intervals are not coverage-calibrated."
+const _MV_CAVEAT = "Experimental dense validation-scale path; the Julia engine inverts Ainv internally, so deep-inbreeding/high-condition-number pedigrees remain a twin-side hardening item."
+const _FA_CAVEAT = "At four traits, rank-one FA is locally identifiable up to sign only for a regular loading pattern with sufficiently nonzero entries. Sparse or weak loadings and boundary fits can leave Psi poorly identified. Interpret G, genetic correlations, and Psi cautiously; no loadings or standard errors are reported."
+
+_nan_or(x) = x === nothing ? NaN : Float64(x)
+
+function _fa_start_fields(fit, nt::Int, traits)
+    fa = fit.fa_start_diagnostics
+    st = fa.starts
+    names_ = String.([s.name for s in st])
+    n = Int(fa.starts_attempted)
+    (length(names_) == n && n >= 1 && length(unique(names_)) == n && all(!isempty, names_)) ||
+        _plain_error("FA start vectors must have the same length as `fa_start_starts_attempted`.")
+    selected = String(fa.selected_start)
+    selected in names_ || _plain_error("FA selected start must name one of the returned starts.")
+    valid = Bool[s.valid for s in st]
+    valid[findfirst(==(selected), names_)] || _plain_error("FA selected start must be valid.")
+    loglik = Float64[_nan_or(s.loglik) for s in st]
+    minu = Float64[_nan_or(s.minimum_uniqueness) for s in st]
+    floord = Float64[_nan_or(s.uniqueness_floor_distance) for s in st]
+    its = Int[Int(s.iterations) for s in st]
+    conv = Bool[s.converged for s in st]
+    all(i -> !valid[i] || (isfinite(loglik[i]) && isfinite(minu[i]) && isfinite(floord[i])), 1:n) ||
+        _plain_error("Valid FA starts must have finite numeric diagnostics.")
+    return (
+        fa_start_strategy = String(fa.strategy), fa_start_starts_attempted = n, fa_start_selected_start = selected,
+        fa_start_objective_range = _nan_or(fa.objective_range),
+        fa_start_g_relative_disagreement = _nan_or(fa.g_relative_disagreement),
+        fa_start_r_relative_disagreement = _nan_or(fa.r_relative_disagreement),
+        fa_start_better_nonconverged_start = fa.better_nonconverged_start === true,
+        fa_start_minimum_uniqueness = Float64(fa.minimum_uniqueness),
+        fa_start_uniqueness_floor_distance = Float64(fa.uniqueness_floor_distance),
+        fa_start_near_uniqueness_floor = fa.near_uniqueness_floor === true,
+        fa_start_loglik = loglik, fa_start_valid = valid, fa_start_converged = conv, fa_start_iterations = its,
+        fa_start_minimum_uniqueness_by_start = minu, fa_start_uniqueness_floor_distance_by_start = floord,
+        fa_start_starts = (name = names_, loglik = loglik, valid = valid, converged = conv, iterations = its,
+                           minimum_uniqueness = minu, uniqueness_floor_distance = floord))
+end
+
+function _route_multivariate(payload, ec, gs::String; message_target::Symbol = :multivariate)
+    _has_payload_field(payload, :Y) && _pget(payload, :Y) isa AbstractMatrix ||
+        _plain_error("Internal bridge error: the multivariate payload is missing its `Y` response matrix.")
+    _has_payload_field(payload, :pedigree) ||
+        _plain_error("Internal bridge error: the multivariate target requires a pedigree animal-model payload.")
+    Y = _ymatrix(_pget(payload, :Y))
+    nt = size(Y, 2)
+    initial = _ctl(ec, :initial, nothing)
+    (gs != "factor_analytic" || initial !== nothing) && (initial = _validate_mv_initial(initial, nt, gs))
+    iterations = _validate_iterations(_ctl(ec, :iterations, 2000))
+    mdc = _validate_max_dense_cells(_ctl(ec, :max_dense_cells, 1e6))
+    traits = _trait_names(payload, nt)
+    rank = _ctl(ec, :rank, nothing)
+    be = _BridgeErrors()
+    X, Z = Matrix{Float64}(_pget(payload, :X)), _sparse(_pget(payload, :Z))
+    ids_payload = String.(_vec(_pget(payload, :ids)))
+    ped = nothing; Ainv = nothing
+    fit = _julia_fit(_DENSE_SCALE_HINT) do
+        pd = _pget(payload, :pedigree)
+        ped = normalize_pedigree(String.(_pget(pd, :id)), _parent_for_julia(_pget(pd, :sire)), _parent_for_julia(_pget(pd, :dam)))
+        string.(ped.ids) == ids_payload || error("Multivariate pedigree ID order changed across bridge")
+        Ainv = pedigree_inverse(ped)
+        kw = (initial = initial, iterations = iterations, max_dense_cells = Int(mdc), ids = ped.ids, traits = traits,
+              genetic_structure = Symbol(gs))
+        gs == "factor_analytic" && (kw = merge(kw, (rank = Int(rank),)))
+        fit_multivariate_reml(Y, X, Z, Ainv; kw...)
+    end
+    structured = nothing
+    if fit.genetic_structure == :factor_analytic
+        structured = structured_genetic_payload(fit)
+    end
+    mvse = nothing
+    if fit.genetic_structure == :unstructured
+        mvse = _guard(() -> multivariate_covariance_standard_errors(fit, Y, X, Z, Ainv), be, "multivariate_covariance_standard_errors")
+    end
+    plots = _mv_plot_data(fit, traits, be)
+    result = _normalize_multivariate(fit, structured, mvse, plots, payload, Y, traits)
+    spec = (method = "REML", family = (family = String(_pget(payload, :family)), link = "identity"), target = "multivariate")
+    return (native = fit, result = result, spec = spec, warnings = _bridge_warnings(be))
+end
+
+function _normalize_multivariate(fit, structured, mvse, plots, payload, Y, expected_traits)
+    gstruct = String(fit.genetic_structure)
+    traits = String.(collect(fit.traits))
+    if gstruct == "factor_analytic"
+        (hasproperty(fit, :traits) && hasproperty(fit.breeding_values, :traits) && hasproperty(fit.breeding_values, :ids)) ||
+            _plain_error("Julia factor-analytic result is missing required order metadata: traits, breeding_traits, breeding_ids.")
+    end
+    traits == expected_traits || _plain_error("Julia multivariate result has a different trait order from the payload.")
+    String.(collect(fit.breeding_values.traits)) == traits ||
+        _plain_error("Julia breeding values have a different breeding-trait order from the covariance result.")
+    nt = length(traits)
+    fnames = _fixed_names(payload)
+    expected_ids = String.(_vec(_pget(payload, :ids)))
+    ids = String.(collect(fit.breeding_values.ids))
+    (length(expected_ids) > 0 && ids != expected_ids) &&
+        _plain_error("Julia breeding values have a different pedigree ID order from the payload.")
+    mat(x, nr, nc, label) = begin
+        out = Matrix{Float64}(x)
+        size(out) == (nr, nc) || (length(out) == nr * nc ? (out = reshape(vec(out), nr, nc)) :
+            _plain_error("The Julia multivariate result returned ", label, " with unexpected dimensions."))
+        out
+    end
+    G0 = mat(fit.genetic_covariance, nt, nt, "genetic covariance")
+    R0 = mat(fit.residual_covariance, nt, nt, "residual covariance")
+    Gcor = mat(fit.genetic_correlation, nt, nt, "genetic correlation")
+    Rcor = mat(fit.residual_correlation, nt, nt, "residual correlation")
+    _validate_covariance_correlation(G0, Gcor, "genetic")
+    _validate_covariance_correlation(R0, Rcor, "residual")
+    beta = mat(fit.beta, length(fnames), nt, "fixed effects")
+    fixed_effects = (term = repeat(fnames, nt), trait = repeat(traits, inner = length(fnames)), estimate = vec(beta))
+    bv = _long_matrix(mat(fit.breeding_values.values, length(ids), nt, "breeding values"), ids, traits)
+    converged = fit.converged === true
+    p = size(_pget(payload, :X), 2)
+    n_genetic_params = hasproperty(fit, :n_genetic_params) ? Int(fit.n_genetic_params) :
+        gstruct == "diagonal" ? nt :
+        gstruct == "factor_analytic" ? nt * (Int(structured.genetic_rank) + 1) : nt * (nt + 1) ÷ 2
+    n_cov = n_genetic_params + nt * (nt + 1) ÷ 2
+    nobs = count(!isnan, Y)
+    fa = gstruct == "factor_analytic"
+    diag_ = (target = "multivariate", variance_components = "estimated_multivariate_reml",
+        optimizer_status = converged ? "converged" : "not_converged", iterations = Int(fit.iterations), n_traits = nt,
+        n_records = size(Y, 1), n_observed_trait_records = nobs, dense_validation_path = true,
+        conditioning_caveat = _MV_CAVEAT, genetic_structure = gstruct,
+        genetic_rank = fa ? Int(structured.genetic_rank) : nothing, identifiability_caveat = fa ? _FA_CAVEAT : nothing)
+    result = (
+        variance_components = (component = repeat(["genetic", "residual"], inner = nt), trait = repeat(traits, 2),
+                               estimate = vcat(diag(G0), diag(R0))),
+        heritability = (term = traits, trait = traits, estimate = Float64.(collect(fit.heritability))),
+        genetic_covariance = _labelled(G0, traits), residual_covariance = _labelled(R0, traits),
+        genetic_correlation = _labelled(Gcor, traits), residual_correlation = _labelled(Rcor, traits),
+        breeding_values = bv, fixed_effects = fixed_effects, random_effects = (animal = bv,),
+        nobs = nobs, converged = converged, diagnostics = diag_)
+    if converged
+        result = _with(result, :loglik, Float64(fit.loglik))
+        result = _with(result, :df, p * nt + n_cov)
+    end
+    result = _with(result, :genetic_structure, gstruct)
+    result = _with(result, :n_genetic_params, n_genetic_params)
+    if fa
+        String(structured.genetic_uniqueness_identification) == "not_assessed_by_fit" ||
+            _plain_error("FA bridge result must declare `genetic_uniqueness_identification = 'not_assessed_by_fit'`.")
+        psi = Float64.(collect(structured.genetic_uniqueness))
+        (length(psi) == nt && all(isfinite, psi) && all(>(0), psi)) ||
+            _plain_error("FA bridge result must contain positive `genetic_uniqueness` for every trait.")
+        result = _with(result, :genetic_uniqueness, _route_named(traits, psi))
+        d = _with(result.diagnostics, :genetic_uniqueness_identification, "not_assessed_by_fit")
+        for (k, v) in pairs(_fa_start_fields(fit, nt, traits))
+            d = _with(d, k, v)
+        end
+        result = _with(result, :diagnostics, d)
+    end
+    if !fa && mvse !== nothing
+        result = _with(result, :covariance_standard_errors, (
+            genetic_covariance = _labelled(mvse.genetic_covariance, traits), residual_covariance = _labelled(mvse.residual_covariance, traits),
+            genetic_correlation = _labelled(mvse.genetic_correlation, traits), residual_correlation = _labelled(mvse.residual_correlation, traits),
+            heritability = _route_named(traits, collect(mvse.heritability))))
+    end
+    for (k, v) in pairs(plots)
+        result = _with(result, k, v)
+    end
+    return result
+end
+
+# ---- multivariate_repeatability (R: hs_fit_julia_multivariate_repeatability_payload) --------------------
+
+# R: hs_validate_multivariate_repeatability_initial
+function _validate_mvr_initial(initial, nt::Int)
+    if initial === nothing
+        eye = Matrix{Float64}(I, nt, nt)
+        return (G0 = eye, P0 = copy(eye), R0 = copy(eye))
+    end
+    nms = _named_keys(initial)
+    (initial isa Union{NamedTuple,AbstractDict} && all(k -> k in nms, (:G0, :P0, :R0))) ||
+        _plain_error("`initial` for the multivariate_repeatability target must be a named list with `G0`, `P0`, and `R0` covariance matrices.")
+    return (G0 = _validate_initial_covariance(initial[:G0], "initial\$G0", nt),
+            P0 = _validate_initial_covariance(initial[:P0], "initial\$P0", nt),
+            R0 = _validate_initial_covariance(initial[:R0], "initial\$R0", nt))
+end
+
+function _check_labels(value, expected, field)
+    value === nothing && _plain_error("The Julia multivariate-repeatability result is missing `", field, "` labels.")
+    labels = String.(collect(value))
+    (any(isempty, labels) || length(unique(labels)) != length(labels)) &&
+        _plain_error("The Julia multivariate-repeatability result `", field, "` labels must be unique, nonmissing and nonempty.")
+    labels == expected || _plain_error("The Julia multivariate-repeatability result `", field, "` labels must match the request in the same order.")
+    return labels
+end
+
+function _route_multivariate_repeatability(payload, ec)
+    _has_payload_field(payload, :Y) && _pget(payload, :Y) isa AbstractMatrix ||
+        _plain_error("Internal bridge error: the multivariate-repeatability payload is missing its `Y` response matrix.")
+    _has_payload_field(payload, :pedigree) ||
+        _plain_error("Internal bridge error: the multivariate-repeatability target requires a pedigree animal-model payload.")
+    "permanent" in _random_block_names(payload) ||
+        _plain_error("Internal bridge error: cbind() + permanent() payload is missing the iid `permanent` random-effects block.")
+    Y = _ymatrix(_pget(payload, :Y))
+    nt = size(Y, 2)
+    user_initial = _ctl(ec, :initial, nothing) !== nothing
+    initial = _validate_mvr_initial(_ctl(ec, :initial, nothing), nt)
+    iterations = _validate_iterations(_ctl(ec, :iterations, 2000))
+    mdc = _validate_max_dense_cells(_ctl(ec, :max_dense_cells, 1e6))
+    traits = _trait_names(payload, nt)
+    X, Z = Matrix{Float64}(_pget(payload, :X)), _sparse(_pget(payload, :Z))
+    ped, Ainv, _ = _pedigree_parts(payload)
+    fit = _julia_fit(_DENSE_SCALE_HINT) do
+        kw = (iterations = iterations, max_dense_cells = Int(mdc), ids = ped.ids, traits = traits)
+        user_initial && (kw = merge((initial = initial,), kw))
+        fit_multivariate_repeatability_reml(Y, X, Z, Ainv; kw...)
+    end
+    result = _normalize_mvr(fit, payload, Y, traits)
+    spec = (method = "REML", family = (family = String(_pget(payload, :family)), link = "identity"), target = "multivariate_repeatability")
+    return (native = fit, result = result, spec = spec, warnings = String[])
+end
+
+function _normalize_mvr(fit, payload, Y, expected_traits)
+    expected_ids = String.(_vec(_pget(payload, :ids)))
+    (length(expected_traits) != size(Y, 2) || any(isempty, expected_traits) || length(unique(expected_traits)) != length(expected_traits)) &&
+        _plain_error("Internal bridge error: multivariate-repeatability request trait labels must be unique, nonmissing, nonempty and match Y's columns.")
+    (isempty(expected_ids) || any(isempty, expected_ids) || length(unique(expected_ids)) != length(expected_ids)) &&
+        _plain_error("Internal bridge error: multivariate-repeatability request animal IDs must be unique, nonmissing and nonempty.")
+    traits = _check_labels(fit.traits, expected_traits, "traits")
+    ids = _check_labels(fit.breeding_values.ids, expected_ids, "breeding_ids")
+    pe_ids = _check_labels(fit.permanent_effects.ids, expected_ids, "pe_ids")
+    _check_labels(fit.breeding_values.traits, expected_traits, "breeding_traits")
+    _check_labels(fit.permanent_effects.traits, expected_traits, "pe_traits")
+    nt = length(traits)
+    fnames = _fixed_names(payload)
+    mat(x, nr, nc, label) = begin
+        out = Matrix{Float64}(x)
+        size(out) == (nr, nc) || (length(out) == nr * nc ? (out = reshape(vec(out), nr, nc)) :
+            _plain_error("The Julia multivariate result returned ", label, " with unexpected dimensions."))
+        out
+    end
+    G0 = mat(fit.genetic_covariance, nt, nt, "genetic covariance")
+    P0 = mat(fit.permanent_covariance, nt, nt, "permanent-environment covariance")
+    R0 = mat(fit.residual_covariance, nt, nt, "residual covariance")
+    Gc = mat(fit.genetic_correlation, nt, nt, "genetic correlation")
+    Pc = mat(fit.permanent_correlation, nt, nt, "permanent-environment correlation")
+    Rc = mat(fit.residual_correlation, nt, nt, "residual correlation")
+    beta = mat(fit.beta, length(fnames), nt, "fixed effects")
+    bv = _long_matrix(mat(fit.breeding_values.values, length(ids), nt, "breeding values"), ids, traits)
+    pe = _long_matrix(mat(fit.permanent_effects.values, length(pe_ids), nt, "permanent-environment effects"), pe_ids, traits)
+    converged = fit.converged === true
+    p = size(_pget(payload, :X), 2)
+    comps = String.(collect(fit.component_names))
+    nobs = count(!isnan, Y)
+    result = (
+        variance_components = (component = repeat(comps, inner = nt), trait = repeat(traits, length(comps)),
+                               estimate = vcat(diag(G0), diag(P0), diag(R0))),
+        heritability = (term = traits, trait = traits, estimate = Float64.(collect(fit.heritability))),
+        repeatability = (term = traits, trait = traits, estimate = Float64.(collect(fit.repeatability))),
+        genetic_covariance = _labelled(G0, traits), permanent_covariance = _labelled(P0, traits), residual_covariance = _labelled(R0, traits),
+        genetic_correlation = _labelled(Gc, traits), permanent_correlation = _labelled(Pc, traits), residual_correlation = _labelled(Rc, traits),
+        breeding_values = bv, permanent_effects = pe,
+        fixed_effects = (term = repeat(fnames, nt), trait = repeat(traits, inner = length(fnames)), estimate = vec(beta)),
+        random_effects = (animal = bv, permanent = pe),
+        nobs = nobs, converged = converged,
+        diagnostics = (target = String(fit.estimator), variance_components = "estimated_multivariate_repeatability_reml",
+            optimizer_status = converged ? "converged" : "not_converged", iterations = Int(fit.iterations), n_traits = nt,
+            n_records = size(Y, 1), n_observed_trait_records = nobs, dense_validation_path = true,
+            claim_level = "experimental", status = "experimental", component_names = comps))
+    if converged
+        result = _with(result, :loglik, Float64(fit.loglik))
+        result = _with(result, :df, p * nt + 3 * nt * (nt + 1) ÷ 2)
+    end
+    return result
+end
+
+# ---- spec-level checks and warnings R runs in hsquared() before it dispatches --------------------------
+# R: hs_validate_fa_optin_spec, hs_warn_unmodelled_repeated_records, hs_warn_rr_response_scale.
+
+# R's as.character(signif(x, 3)): the shorter of fixed and scientific notation.
+function _r_signif3(x::Real)
+    x == 0 && return "0"
+    r = round(abs(Float64(x)); sigdigits = 3)
+    e = Int(floor(log10(r)))
+    m = round(Int, r / 10.0^(e - 2))
+    m >= 1000 && (m = div(m, 10); e += 1)
+    digits = rstrip(string(m), '0'); isempty(digits) && (digits = "0")
+    nd = length(digits)
+    neg = x < 0 ? "-" : ""
+    sci = string(neg, digits[1], nd > 1 ? "." * digits[2:end] : "", "e", e < 0 ? "-" : "+", lpad(abs(e), 2, '0'))
+    body = e >= 0 ? (nd - 1 <= e ? digits * "0"^(e - nd + 1) : digits[1:e+1] * "." * digits[e+2:end]) :
+                    "0." * "0"^(-e - 1) * digits
+    fixed = neg * body
+    return length(fixed) <= length(sci) ? fixed : sci
+end
+
+_random_block_names(payload) = _has_payload_field(payload, :random_effects) ?
+    String[String(_pget(b, :name)) for b in _vec(_pget(payload, :random_effects))] : String[]
+
+function _validate_fa_optin(payload, engine::String, ec::Dict{Symbol,Any})
+    gs = _ctl(ec, :genetic_structure, nothing)
+    gs == "factor_analytic" || return
+    julia_target = engine == "julia" ? String(_ctl(ec, :target, "fit_animal_model")) : nothing
+    (engine == "julia" && julia_target == "multivariate" && _ctl(ec, :target, nothing) == "multivariate") ||
+        _unsupported("Factor-analytic G requires explicit `hs_control(engine = \"julia\", ",
+            "engine_control = list(target = \"multivariate\", genetic_structure = \"factor_analytic\", rank = 1L, julia_project = ...))`.")
+    project = _ctl(ec, :julia_project, nothing)
+    (project isa AbstractString && !isempty(project)) ||
+        _unsupported("The factor-analytic opt-in requires an explicit `julia_project` path.")
+    _validate_genetic_structure(ec, :multivariate)
+    Y = _has_payload_field(payload, :Y) ? _pget(payload, :Y) : nothing
+    ok = Y isa AbstractMatrix && size(Y, 2) == 4 && !any(v -> ismissing(v) || v === nothing || (v isa AbstractFloat && isnan(v)), Y) &&
+         _random_block_names(payload) == ["animal"] && String(_pget(payload, :family)) == "gaussian" &&
+         size(_pget(payload, :X), 2) == 1 && _fixed_names(payload) == ["(Intercept)"]
+    ok || _unsupported("The factor-analytic R opt-in currently fits only complete Gaussian `cbind()` responses with exactly four traits, ",
+        "a pedigree `animal()` effect, trait intercepts only, and unstructured residual covariance.")
+    return
+end
+
+function _warn_unmodelled_repeated(payload)
+    blocks = _random_block_names(payload)
+    (isempty(blocks) || blocks[1] != "animal" || length(blocks) > 1) && return String[]
+    Z = _sparse(_pget(payload, :Z))
+    n_records = size(Z, 1)
+    n_ids = count(>(0), vec(sum(abs, Z, dims = 1)))
+    n_records <= n_ids && return String[]
+    preamble = string("The data have repeated records per individual (", n_records, " records for ", n_ids,
+        " individuals), but the model has no `permanent(1 | ...)` term. The additive variance will ABSORB the ",
+        "permanent-environment variance, so `animal` and the heritability derived from it are inflated -- they are not ",
+        "narrow-sense quantities here.\n")
+    if _has_payload_field(payload, :Y)
+        return [string(preamble, "To identify Va vs Vpe on a multi-trait repeated-measures model, add `permanent(1 | <id>)` to the cbind() formula ",
+            "(hsquared#237; experimental; public_covered_count stays 7):\n  hsquared(\n",
+            "    cbind(<t1>, <t2>) ~ <fixed> + animal(1 | <id>, pedigree = ped) + permanent(1 | <id>),\n    data = <data>\n  )\n",
+            "That route calls HSquared.fit_multivariate_repeatability_reml (HSquared.jl#398). If this checkout lacks the export, the call names the ",
+            "missing fitter instead of absorbing PE into G0. Univariate `target = \"repeatability\"` remains the covered-scale PE path. See ",
+            "https://github.com/itchyshin/hsquared/blob/main/docs/design/57-mv-pe-cbind-permanent-237.md.\n",
+            "Suppress with suppressWarnings() if the animal-only cbind model is intended.")]
+    end
+    return [string(preamble, "To separate them, add a permanent-environment effect:\n  hsquared(\n",
+        "    <response> ~ <fixed> + animal(1 | <id>, pedigree = ped) + permanent(1 | <id>),\n    data = <data>,\n",
+        "    control = hs_control(engine = \"julia\", engine_control = list(\n      target = \"repeatability\", scale_method = \"auto\"))\n  )\n",
+        "Suppress with suppressWarnings() if the single-effect model is intended.")]
+end
+
+function _warn_rr_response_scale(payload)
+    y = _has_payload_field(payload, :y) ? Float64.(_vec(_pget(payload, :y))) : nothing
+    (y === nothing || length(y) < 2) && return String[]
+    sd_y = sqrt(sum(abs2, y .- sum(y) / length(y)) / (length(y) - 1))
+    (!isfinite(sd_y) || sd_y <= 0 || (sd_y >= 0.1 && sd_y <= 10)) && return String[]
+    name = string(_pget(_pget(payload, :metadata), :response))
+    return [string("The response `", name, "` has standard deviation ", _r_signif3(sd_y), ", far from unit scale. The random-regression fit can ",
+        "stop short of the REML optimum on such a response and still report `converged = TRUE` (hsquared#299). Rescale the response to about unit ",
+        "variance by dividing it by its sample standard deviation. To return to the original response units, multiply fixed-effect coefficients by ",
+        "the original standard deviation and variance components (K_g, residual) by the original standard deviation squared. h2(t) is unchanged.")]
+end
+
+"""
+    spec_checks(payload, control) -> Vector{String}
+
+What R's `hsquared()` checks on the model before it dispatches: the factor-analytic opt-in gate
+(an error), the repeated-records-without-`permanent()` warning, and the random-regression
+response-scale warning. `control` has `engine` and `engine_control`. Call it before
+`resolve_target`; the returned texts come first in the fit's warnings, as in R.
+"""
+function spec_checks(payload, control)
+    engine = String(_nt(control, :engine, "fit"))
+    ec = _control_dict(_nt(control, :engine_control, nothing))
+    _validate_fa_optin(payload, engine, ec)
+    warns = _warn_unmodelled_repeated(payload)
+    engine == "julia" && _ctl(ec, :target, "fit_animal_model") == "random_regression" && append!(warns, _warn_rr_response_scale(payload))
+    return warns
+end
+
 # ---- fit_payload ------------------------------------------------------------------------------------
 
 """
@@ -1059,6 +1556,15 @@ function fit_payload(payload, target::Symbol; engine_control = (;), se_method = 
             join(string.("`", ignored, "`"), ", "), ". The default path fits by AI-REML (or the dense multivariate ",
             "fitter for `cbind()`) and would ignore that key. Use `engine = \"julia\"` to set `target` or ",
             "`variance_components`, or omit it.")
+        if _has_payload_field(payload, :Y)      # R: a cbind() response goes to the dense multivariate fitters
+            if "permanent" in _random_block_names(payload)
+                out = _route_multivariate_repeatability(payload, ec)
+                return merge(out, (warnings = vcat([_CBIND_WARNING], out.warnings),))
+            end
+            gs = _validate_genetic_structure(ec, :multivariate)
+            out = _route_multivariate(payload, ec, gs)
+            return merge(out, (warnings = vcat([_CBIND_WARNING], out.warnings),))
+        end
         return _route_sparse_ai(payload, ec, se, :ai_reml; default_iterations = 100)
     end
     target in _ROUTE_TARGETS || _unsupported("`engine_control\$target` must be one of ",
@@ -1075,6 +1581,8 @@ function fit_payload(payload, target::Symbol; engine_control = (;), se_method = 
     target in (:single_step_construct, :metafounder_single_step) && return _route_single_step_construct(payload, ec, target)
     target === :snp_blup && return _route_snp_blup(payload, ec)
     target === :direct_maternal && return _route_direct_maternal(payload, ec)
+    target === :multivariate_repeatability && return _route_multivariate_repeatability(payload, ec)
+    target === :multivariate && return _route_multivariate(payload, ec, _validate_genetic_structure(ec, :multivariate))
     _unsupported("target `", target, "` is not routed yet.")
 end
 
@@ -1088,16 +1596,91 @@ const _EFFECT_TARGETS = Dict{Symbol,Vector{Symbol}}(
     :single_step => [:single_step, :single_step_construct, :metafounder_single_step],
     :relmat => [:relmat], :precision => [:precision])
 
+# R: hs_second_effect_target
+const _SECOND_EFFECT_TARGET = Dict{Symbol,Symbol}(
+    :permanent => :repeatability, :common_env => :two_effect, :maternal_genetic => :two_effect,
+    :iid_effects => :multi_effect, :metafounder => :metafounder, :genomic => :genomic,
+    :single_step => :single_step, :relmat => :relmat, :precision => :precision)
+
 _nt(x, k, default) = x === nothing ? default : (_hasprop(x, k) ? getproperty(x, k) : default)
+
+# R: hs_format_next_call. The formula text and data name come from the summary when the caller has them.
+function _format_next_call(summary, target)
+    f = String(_nt(summary, :formula, "<formula>"))
+    d = String(_nt(summary, :data_name, "<data>"))
+    return string("  hsquared(\n    ", f, ",\n    data = ", d, ",\n    control = hs_control(\n",
+        "      engine = \"julia\",\n      engine_control = list(target = \"", target, "\")\n    )\n  )")
+end
+
+# R: hs_opt_in_route_note
+function _opt_in_route_note(type::Symbol)
+    type === :common_env && return "That route is covered for point estimates only (validation-scale, common-environment leg). Intervals are experimental."
+    type === :permanent && return "That route is experimental. Do not report these numbers from hsquared alone."
+    type === :maternal_genetic && return "`target = \"two_effect\"` is experimental (independent maternal). `target = \"direct_maternal\"` is covered for point estimates only (validation-scale Willham triple: h2_direct, m2, r_am -- not a scalar h2). Intervals are experimental."
+    type === :random_regression && return "That route is covered for point estimates only (validation-scale, k = 2). Higher order is experimental."
+    return "That route is experimental and opt-in. See formula_status()."
+end
+
+_opt_in_term_label(type::Symbol) = type === :iid_effects ? "(1 | group)" : type === :random_regression ? "rr(...)" : string(type, "()")
+
+# R: hs_abort_opt_in_next_call
+function _abort_opt_in_next_call(type::Symbol, summary)
+    target = type === :random_regression ? :random_regression : _SECOND_EFFECT_TARGET[type]
+    extra = type === :maternal_genetic ?
+        string("\n\nCovered alternative (Willham triple, not a scalar h2):\n\n", _format_next_call(summary, :direct_maternal)) : ""
+    _unsupported("`", _opt_in_term_label(type), "` is not on the default path.\n\nClosest working call:\n\n",
+        _format_next_call(summary, target), extra, "\n\n", _opt_in_route_note(type),
+        "\nSee: current-limits article, formula_status().")
+end
+
+const _MATERNAL_ALLOWED_NOTE = " `target = \"direct_maternal\"` is covered (correlated 2x2 G / Willham triple, not a scalar h2); `target = \"two_effect\"` is experimental (independent maternal)."
+const _SINGLE_STEP_ALLOWED_NOTE = " Ordinary/default single-step stays held. Julia `V2-SSHINV` is engine-covered; that is not an R-public ordinary-path promotion. public_covered_count stays 7."
+
+# The default-path refusals R gives a non-default random effect (R/hsquared.R, engine = "fit").
+function _abort_default_path_effect(effect::Symbol, summary)
+    effect === :maternal_genetic && _unsupported("`maternal_genetic()` is not on the default path. ",
+        "Two opt-in targets fit this formula; neither is auto-routed.\n\n",
+        "Closest working call (covered correlated 2x2 G / Willham triple, not a scalar h2):\n\n",
+        "  control = hs_control(engine = \"julia\", engine_control = list(target = \"direct_maternal\"))\n\n",
+        "Experimental alternative (independent maternal):\n\n",
+        "  control = hs_control(engine = \"julia\", engine_control = list(target = \"two_effect\"))\n\n",
+        "See formula_status() and the current-limits article.")
+    effect === :single_step && _unsupported("`single_step()` is not on the default `engine = \"fit\"` path. ",
+        "R single-step remains experimental and opt-in. Ordinary/default single-step stays held. Julia `V2-SSHINV` is engine-covered ",
+        "(HSquared.jl cf2a9bbf / #301); that is not an R-public ordinary-path promotion. public_covered_count stays 7.\n\n",
+        "For a supplied inverse, use `single_step(1 | id, Hinv = Hinv)` with `control = hs_control(engine = \"julia\", engine_control = list(",
+        "target = \"single_step\"))`.\n\n",
+        "For engine-built H^-1, use `single_step(1 | id, pedigree = ped, markers = M)` with `control = hs_control(engine = \"julia\", engine_control = list(",
+        "target = \"single_step_construct\"))` (or the matching `hs_data()` bundle). Neither route is a covered default R formula path.\n\n",
+        "See: current-limits article, formula_status().")
+    effect === :genomic && _unsupported("`genomic()` is not on the default `engine = \"fit\"` path.\n\n",
+        "Ordinary-call / default-route genomic activation remains held (design-44 G5; sealed BOUNDARY_HOLDOUT_FAIL). ",
+        "Covered genomic GREML stays explicit opt-in only; this is not a silent ordinary-route promotion and public_covered_count stays 7.\n\n",
+        "Closest working call (validation-scale GREML; report `genomic_variance_ratio`, not a bare pedigree h2):\n\n",
+        _format_next_call(summary, :genomic), "\n\n",
+        "For marker-effect SNP-BLUP use the same `genomic(1 | id, markers = M)` formula with `target = \"snp_blup\"` instead. ",
+        "Intervals and SE accessors remain unavailable on the genomic GREML route.\n\nSee: current-limits article, formula_status().")
+    effect in (:common_env, :permanent) && _abort_opt_in_next_call(effect, summary)
+    label = effect === :iid_effects ? "bare `(1 | group)` i.i.d. random-effect (multi-effect)" : string("`", effect, "`")
+    _unsupported("The ", label, " model is experimental and opt-in; the default `engine = \"fit\"` path fits the single-effect Gaussian ",
+        "animal model only. Use `control = hs_control(engine = \"julia\", engine_control = list(target = \"",
+        _SECOND_EFFECT_TARGET[effect], "\"))`.")
+end
+
+const _TARGET_LIST_TEXT = "`engine_control\$target` must be one of \"fit_animal_model\", \"henderson_mme\", \"sparse_reml\", \"ai_reml\", " *
+    "\"repeatability\", \"metafounder\", \"two_effect\", \"multi_effect\", \"genomic\", \"single_step\", \"single_step_construct\", " *
+    "\"metafounder_single_step\", \"snp_blup\", \"relmat\", \"precision\", \"multivariate\", \"multivariate_repeatability\", " *
+    "\"random_regression\", \"nongaussian\", \"genetic_gllvm\", or \"direct_maternal\"."
 
 """
     resolve_target(spec_summary, control) -> Symbol
 
 Pick the engine target as R does. `spec_summary` has `random` (effect names, `:animal` first),
-`multivariate`, `random_regression`, `family` and `reml`. `control` has `engine` ("fit" or "julia"),
+`multivariate`, `random_regression`, `family` and `reml`; `formula` and `data_name` (text) are
+used in R's "Closest working call" blocks. `control` has `engine` ("fit" or "julia"),
 `engine_control` and `se_method`. `engine = "fit"` gives `:fit`. With `engine = "julia"`, an
 explicit `target` wins; else R's default `:fit_animal_model` where it fits; else the one valid
-target; else an error listing the choices.
+target; else an error listing the choices. Refusals follow R's order and wording.
 """
 function resolve_target(spec_summary, control)
     engine = String(_nt(control, :engine, "fit"))
@@ -1109,20 +1692,20 @@ function resolve_target(spec_summary, control)
     family = String(_nt(spec_summary, :family, "gaussian"))
     reml = _nt(spec_summary, :reml, true) === true
     permanent = :permanent in random
+    if get(ec, :target, nothing) == "genetic_gllvm" && engine != "julia"
+        _unsupported("Genetic GLLVM requires explicit engine = \"julia\".")
+    end
     if engine == "fit"
         for k in (:target, :variance_components)
             haskey(ec, k) && _plain_error("`engine = \"fit\"` does not use `engine_control` `", k, "`. ",
                 "The default path fits by AI-REML (or the dense multivariate fitter for `cbind()`) and would ",
                 "ignore that key. Use `engine = \"julia\"` to set `target` or `variance_components`, or omit it.")
         end
-        rr && _unsupported("An `animal(rr(...) | id)` term needs `target = \"random_regression\"` with `engine = \"julia\"`.")
+        rr && _abort_opt_in_next_call(:random_regression, spec_summary)
         reml || _unsupported("The v0.1 default fit path estimates variance components by REML ",
             "(average-information REML). ML estimation (`REML = FALSE`) is not yet implemented on the fit path; use `REML = TRUE` (the default).")
-        if !isempty(extra) && !(mv && permanent)
-            _unsupported("The `", extra[1], "` model is experimental and opt-in; the default `engine = \"fit\"` ",
-                "path fits the single-effect Gaussian animal model only. Use `engine = \"julia\"` with `target = \"",
-                _EFFECT_TARGETS[extra[1]][1], "\"`.")
-        end
+        !isempty(extra) && !(mv && permanent) && _abort_default_path_effect(extra[1], spec_summary)
+        mv && !permanent && _validate_genetic_structure(ec, :multivariate)
         return :fit
     end
     engine == "julia" || _plain_error("`engine` must be \"fit\", \"julia\" or \"validate\".")
@@ -1135,17 +1718,19 @@ function resolve_target(spec_summary, control)
                 "(V1-MATFREE-REML) stays engine-only for experimental 0.9.0. Closest live R paths: `target = \"ai_reml\"` / ",
                 "`\"sparse_reml\"` for the univariate animal model, or `target = \"multi_effect\"` / `\"repeatability\"` ",
                 "with `scale_method = \"auto\"` for the related experimental large-scale Monte-Carlo route. public_covered_count stays 7.")
-        Symbol(t) in _ROUTE_TARGETS || _unsupported("`engine_control\$target` must be one of ",
-            join(string.("\"", _ROUTE_TARGETS, "\""), ", "), ".")
+        Symbol(t) in _ROUTE_TARGETS || _unsupported(_TARGET_LIST_TEXT)
         target = Symbol(t)
     else
         target = _default_target(extra, mv, rr, family, permanent)
     end
+    target === :genetic_gllvm && return target
     # R: a multivariate response with the animal-model target auto-selects the multivariate target.
     if mv && target === :fit_animal_model
         target = permanent ? :multivariate_repeatability : :multivariate
     end
     mv && permanent && target === :multivariate && (target = :multivariate_repeatability)
+    _validate_genetic_structure(ec, target)
+    _check_honoured(ec, target)
     if mv && !(target in (:multivariate, :multivariate_repeatability))
         _unsupported("A `cbind(...)` multivariate response requires the multivariate Julia engine path; the `", target,
             "` target fits a univariate response.")
@@ -1166,9 +1751,11 @@ function resolve_target(spec_summary, control)
         allowed = _EFFECT_TARGETS[extra[1]]
         target in allowed || _unsupported("The formula has a ", extra[1] === :iid_effects ? "bare `(1 | group)` i.i.d. random" : string("`", extra[1], "(...)`"),
             " term, so it needs `target = \"", allowed[1], "\"`", length(allowed) > 1 ? string(" (or \"", allowed[2], "\")") : "",
-            ". The `", target, "` target fits the single additive-genetic effect only.")
+            ". The `", target, "` target fits the single additive-genetic effect only.",
+            extra[1] === :maternal_genetic ? _MATERNAL_ALLOWED_NOTE : extra[1] === :single_step ? _SINGLE_STEP_ALLOWED_NOTE : "",
+            "\n\nClosest working call:\n\n",
+            _format_next_call(spec_summary, extra[1] === :maternal_genetic ? :direct_maternal : allowed[1]))
     end
-    _check_honoured(ec, target)
     return target
 end
 
