@@ -165,6 +165,25 @@ DATA$gl <- simulate_counts(20262001L)
 DATA$gl_zero <- local({ d <- DATA$gl; d$data$c3 <- 0L; d })
 DATA$gl_rep <- local({ d <- DATA$gl; d$data <- rbind(d$data, d$data[1:10, ]); d })
 
+# Count, binary and binomial responses on the pedigree animals (latent additive effect, intercept only).
+simulate_ng <- function(seed, sigma_a2 = 0.8, n = 60L, n_founders = 16L) {
+  base <- simulate_animal(seed, 1, n = n, n_founders = n_founders)
+  ped <- base$pedigree; ids <- ped$id
+  set.seed(seed + 3L)
+  a <- numeric(n)
+  for (i in seq_len(n)) a[i] <- if (i <= n_founders) rnorm(1, 0, sqrt(sigma_a2)) else 0.5 * (a[match(ped$sire[i], ids)] + a[match(ped$dam[i], ids)]) + rnorm(1, 0, sqrt(0.5 * sigma_a2))
+  nt <- sample(4:8, n, TRUE)
+  p <- plogis(0.3 + a)
+  s2 <- rbinom(n, nt, p)
+  d <- data.frame(id = ids, sex = base$data$sex, y = rpois(n, exp(0.8 + a)), b = rbinom(n, 1, p),
+                  s = rbinom(n, 6, p), f = 0L, s2 = s2, f2 = nt - s2, stringsAsFactors = FALSE)
+  d$f <- 6L - d$s
+  list(data = d, pedigree = ped)
+}
+DATA$ng <- simulate_ng(20262101L)
+DATA$ng_big <- simulate_ng(20262103L, sigma_a2 = 1.5, n = 240L, n_founders = 60L)
+DATA$ng_boundary <- simulate_ng(20262102L, sigma_a2 = 1e-8)
+
 CASES <- list()
 add_case <- function(target, case, data, control, formula = "y ~ sex + animal(1 | id, pedigree = ped)",
                      family = "gaussian", REML = TRUE) {
@@ -352,6 +371,33 @@ add_case("genetic_gllvm", "two_traits_refused", "gl", glc(), formula = "cbind(c1
 add_case("genetic_gllvm", "all_zero_trait_refused", "gl_zero", glc(), formula = F_GL, family = "poisson")
 add_case("genetic_gllvm", "repeated_rows_refused", "gl_rep", glc(), formula = F_GL, family = "poisson")
 add_case("genetic_gllvm", "fit_engine_refused", "gl", ctl("fit", target = "genetic_gllvm"), formula = F_GL, family = "poisson")
+
+# --- group 7: nongaussian ------------------------------------------------------------------------------
+NG <- function(f, ...) ctl("julia", "nongaussian", ...)
+F_P <- "y ~ 1 + animal(1 | id, pedigree = ped)"
+F_B <- "b ~ 1 + animal(1 | id, pedigree = ped)"
+F_N <- "cbind(s, f) ~ 1 + animal(1 | id, pedigree = ped)"
+F_NV <- "cbind(s2, f2) ~ 1 + animal(1 | id, pedigree = ped)"
+add_case("nongaussian", "poisson", "ng", NG(), formula = F_P, family = "poisson")
+add_case("nongaussian", "poisson_variational", "ng", NG(marginal = "variational"), formula = F_P, family = "poisson")
+add_case("nongaussian", "poisson_alias_va", "ng", NG(marginal = "VA"), formula = F_P, family = "poisson")
+add_case("nongaussian", "poisson_initial", "ng", NG(initial = list(sigma_a2 = 0.5)), formula = F_P, family = "poisson")
+add_case("nongaussian", "poisson_restart_check", "ng", NG(restart_check = TRUE), formula = F_P, family = "poisson")
+add_case("nongaussian", "poisson_boundary_refused", "ng_boundary", NG(), formula = F_P, family = "poisson")
+add_case("nongaussian", "poisson_iterations_1_refused", "ng", NG(iterations = 1L), formula = F_P, family = "poisson")
+add_case("nongaussian", "bernoulli", "ng_big", NG(), formula = F_B, family = "binomial")
+add_case("nongaussian", "bernoulli_boundary_refused", "ng", NG(), formula = F_B, family = "binomial")
+add_case("nongaussian", "binomial_common_trials", "ng", NG(), formula = F_N, family = "binomial")
+add_case("nongaussian", "binomial_varying_trials", "ng", NG(), formula = F_NV, family = "binomial")
+add_case("nongaussian", "binomial_varying_variational", "ng", NG(marginal = "variational"), formula = F_NV, family = "binomial")
+add_case("nongaussian", "bad_marginal", "ng", NG(marginal = "pql"), formula = F_P, family = "poisson")
+add_case("nongaussian", "bad_initial", "ng", NG(initial = list(sigma_e2 = 1)), formula = F_P, family = "poisson")
+add_case("nongaussian", "bad_initial_value", "ng", NG(initial = list(sigma_a2 = -1)), formula = F_P, family = "poisson")
+add_case("nongaussian", "bad_restart_check", "ng", NG(restart_check = "yes"), formula = F_P, family = "poisson")
+add_case("nongaussian", "bad_key", "ng", NG(scale_method = "auto"), formula = F_P, family = "poisson")
+add_case("nongaussian", "fixed_effect_refused", "ng", NG(), formula = "y ~ sex + animal(1 | id, pedigree = ped)", family = "poisson")
+add_case("nongaussian", "proportions_refused", "ng", NG(), formula = "y ~ 1 + animal(1 | id, pedigree = ped)", family = "binomial")
+add_case("nongaussian", "gaussian_refused", "ng", NG(), formula = F_P, family = "gaussian")
 
 # ---- run -------------------------------------------------------------------------------------
 payload_js <- function(p) {

@@ -14,7 +14,7 @@ const ROUTE_DIR = joinpath(@__DIR__, "fixtures", "r_oracle", "route")
 const ROUTE_FILES_ALL = ["fit_animal_model", "sparse_reml", "ai_reml", "fit", "repeatability", "two_effect", "multi_effect", "direct_maternal",
                      "genomic", "relmat", "precision", "single_step",
                      "henderson_mme", "metafounder", "single_step_construct", "metafounder_single_step", "snp_blup",
-                     "multivariate", "multivariate_repeatability", "random_regression", "genetic_gllvm"]
+                     "multivariate", "multivariate_repeatability", "random_regression", "genetic_gllvm", "nongaussian"]
 
 # limits (absolute for h2 / log-likelihood, relative otherwise)
 # ROUTE_ONLY="multivariate,nongaussian" runs just those fixture files while you work.
@@ -166,7 +166,7 @@ function animal_summary(case)
         occursin(pat, f) && push!(random, nm)
     end
     occursin(r"\+\s*\(1 \|", f) && push!(random, :iid_effects)
-    return (random = random, multivariate = occursin("cbind(", f), random_regression = occursin("rr(", f),
+    return (random = random, multivariate = occursin("cbind(", f) && String(get(case, :family, "gaussian")) == "gaussian", random_regression = occursin("rr(", f),
             family = String(get(case, :family, "gaussian")), reml = case.REML === true,
             formula = String(case.formula), data_name = "ds\$data")
 end
