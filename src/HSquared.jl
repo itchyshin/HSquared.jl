@@ -235,6 +235,8 @@ export AMDGPUBackend,
     multi_effect_sum_ratio_interval,
     variance_components
 
+export HSGwas, gwas, lod_scores, gwas_plot_data
+
 include("backends.jl")
 include("control.jl")
 include("errors.jl")
@@ -258,5 +260,6 @@ include("bridge_payload_v2.jl")
 include("placeholders.jl")
 include("plotting_ext.jl")
 include("gpu_ext.jl")
+include("hs_gwas.jl")
 
 end
