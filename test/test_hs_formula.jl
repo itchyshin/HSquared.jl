@@ -48,10 +48,15 @@ function thrown(f)
     end
     return nothing
 end
-# the hs"..." text a refusal prints
+# the hs"..." text a refusal prints: the last line that starts with hs", read the way Julia reads
+# the literal, so the result is exactly the text the macro would receive
 function replacement(err)
-    m = match(r"hs\"\"\"(.*?)\"\"\"|hs\"(.*)\"\s*$"s, err.msg)
-    m === nothing ? nothing : something(m.captures[1], m.captures[2])
+    lines = split(err.msg, '\n')
+    k = findlast(l -> startswith(strip(l), "hs\""), lines)
+    k === nothing && return nothing
+    ex = try Meta.parse(strip(lines[k])) catch; return nothing end
+    (ex isa Expr && ex.head === :macrocall && length(ex.args) == 3 && ex.args[3] isa String) || return nothing
+    ex.args[3]
 end
 # what @hs does with formula text, as the macro would see it: Julia's parse, then the converter
 function via_macro(text)
@@ -286,5 +291,175 @@ end
         @test thrown(dollar(Dict(:other => 1))[1].lookup[key]) isa KeyError
         @test thrown(dollar(HSFrameLike("x"))[1].lookup[Expr(:call, Symbol("\$"), :fx, :ped)]) === nothing
         @test length(dollar((; ped = 1))[1].lookup) == length(dollar((; ped = 1))[2].lookup) == 3   # :fx, :id, the `fx\$ped` value
+    end
+end
+
+# ---------------------------------------------------------------------------------------------
+# Faults found by an independent check of the reader (each reproduced against R first)
+# ---------------------------------------------------------------------------------------------
+@testset "hs formula reader: independent-check fixes" begin
+    macroexpand_err(ex) = thrown(() -> macroexpand(@__MODULE__, ex))
+    parse_err(t) = thrown(() -> HSquared.parse_r_formula(t))
+    works(t) = parse_err(t) === nothing
+
+    @testset "numbers before L in @hs" begin
+        for ex in (:(@hs(y ~ f(1e3L))), :(@hs(y ~ f(1.0L))), :(@hs(y ~ f(1e9L))), :(@hs(y ~ f(1L))),
+                   :(@hs(y ~ f(1.5L))), :(@hs(y ~ f(2147483648L))), :(@hs(y ~ f(-3L))))
+            err = macroexpand_err(ex)
+            @test err isa HSFormulaError
+            rep = err isa HSFormulaError ? replacement(err) : nothing
+            @test rep !== nothing && works(rep)           # the printed text can be pasted
+        end
+        @test tree(replacement(macroexpand_err(:(@hs(y ~ f(1e3L)))))).args[3].args[2] === 1000   # R: 1000L
+        @test tree(replacement(macroexpand_err(:(@hs(y ~ f(1e9L)))))).args[3].args[2] === 1_000_000_000
+        @test tree(replacement(macroexpand_err(:(@hs(y ~ f(-3L)))))) == tree("y ~ f(-3L)")
+        # the text form: R reads 1.5L as 1.5 with a warning; the reader refuses it
+        @test parse_err("y ~ f(1.5L)") isa HSFormulaError
+        @test parse_err("y ~ f(2147483648L)") isa HSFormulaError
+    end
+
+    @testset "backticked argument names" begin
+        f = @hs(y ~ f(`a b` = 1, `T` = 2, z = 3))
+        @test f.rhs == Expr(:call, :f, Expr(:kw, Symbol("a b"), 1), Expr(:kw, :T, 2), Expr(:kw, :z, 3))
+        @test f.source == "y ~ f(`a b` = 1, T = 2, z = 3)"
+        @test same(tree(f.source), HSquared._hs_root(f))
+        @test macroexpand_err(:(@hs(y ~ f(TRUE = 1)))) isa HSFormulaError          # R: syntax error
+        @test macroexpand_err(:(@hs(y ~ f(NULL = 1)))) isa HSFormulaError
+    end
+
+    @testset "errors beside non-ASCII text carry a position, never a StringIndexError" begin
+        for t in ("y ~ f(é", "y ~ x é\n+ z", "y ~ (é", "y ~ é )", "é )", "y ~ x +\n é é\n", "y ~ f(é\n")
+            e = parse_err(t)
+            @test e isa HSFormulaError
+            e isa HSFormulaError && @test occursin("line ", e.msg)
+        end
+        @test occursin("y ~ f(é", parse_err("y ~ f(é").msg)
+    end
+
+    @testset "numbers that overflow" begin
+        @test HSquared.parse_r_formula("y ~ f(1e400)").rhs.args[2] === Inf        # R: Inf
+        @test HSquared.parse_r_formula("y ~ 1e400").rhs === Inf
+        @test HSquared.parse_r_formula("y ~ f(1e-400)").rhs.args[2] === 0.0
+        @test HSquared.parse_r_formula("y ~ f(" * "9"^400 * ")").rhs.args[2] === Inf
+        @test HSquared.parse_r_formula("y ~ f(1e308)").rhs.args[2] === 1e308
+    end
+
+    @testset "string escapes" begin
+        rhs(t) = HSquared.parse_r_formula(t).rhs.args[2]
+        @test rhs("y ~ f(\"\\01\")") == "\x01"                  # R: octal escapes take up to 3 digits
+        @test rhs("y ~ f(\"\\012\")") == "\n"
+        @test rhs("y ~ f(\"\\101\")") == "A"
+        @test rhs("y ~ f(\"\\1011\")") == "A1"
+        @test rhs("y ~ f(\"a\\tb\")") == "a\tb"                  # a tab, not a space
+        @test rhs("y ~ f(\"\\n\\r\\\\\")") == "\n\r\\"
+        for bad in ("\\0", "\\00", "\\000", "\\400", "\\377", "\\a", "\\x41", "\\q")
+            @test parse_err("y ~ f(\"" * bad * "\")") isa HSFormulaError          # R: NUL not allowed; others unsupported here
+        end
+    end
+
+    @testset "typed NA constants and a NULL left side" begin
+        for na in ("NA_integer_", "NA_real_", "NA_character_", "NA_complex_")
+            @test ismissing(HSquared.parse_r_formula("y ~ f($na)").rhs.args[2])
+        end
+        @test ismissing(@hs(y ~ f(NA_integer_)).rhs.args[2])
+        e = parse_err("NULL ~ x")
+        @test e isa HSFormulaError && occursin("NULL", e.msg)
+        @test macroexpand_err(:(@hs(NULL ~ x))) isa HSFormulaError
+        @test HSquared.parse_r_formula("y ~ NULL").rhs === nothing
+        @test HSquared.parse_r_formula("~ x").lhs === nothing
+    end
+
+    @testset "what @hs cannot see is written down" begin
+        # Julia folds a sign into a literal and drops a trailing comma before @hs runs; the values agree
+        @test @hs(y ~ f(+1)).rhs == Expr(:call, :f, 1)
+        @test hs"y ~ f(+1)".rhs == Expr(:call, :f, Expr(:call, :+, 1))
+        @test @hs(y ~ f(a,)).rhs == Expr(:call, :f, :a)
+        @test parse_err("y ~ f(a,)") isa HSFormulaError
+        @test @hs(y ~ x #= note =# + z).rhs == Expr(:call, :+, :x, :z)             # Julia block comment
+        # the docstrings sit in src/formula.jl; read the text there (the doc-lookup API differs between Julia versions)
+        src = read(joinpath(@__DIR__, "..", "src", "formula.jl"), String)
+        doctext(sym) = (m = match(Regex("\"\"\"\n((?:(?!\"\"\").)*?)\"\"\"\n(?:macro " * String(sym)[2:end] * "\\b)", "s"), src); m === nothing ? "" : m.captures[1])
+        doc = doctext(Symbol("@hs"))
+        @test occursin("#=", doc) && occursin("trailing comma", doc) && occursin("sign", doc)
+        @test occursin("backslash", doctext(Symbol("@hs_str")))
+    end
+
+    @testset "`a <- b` in @hs" begin
+        err = macroexpand_err(:(@hs(y ~ a <- b)))
+        @test err isa HSFormulaError && occursin("<-", err.msg)
+        rep = err isa HSFormulaError ? replacement(err) : nothing
+        @test rep !== nothing && works(rep)
+        @test parse_err("y ~ a <- b") isa HSFormulaError
+        @test same_mod_parens(via_macro("y ~ a < b")[2], tree("y ~ a < b"))
+    end
+
+    @testset "the printed hs\"...\" text reads back as the same formula" begin
+        for text in ("y ~ x + a:b + f(lab = \"say \\\"hi\\\"\")", "y ~ x + a:b + \"s\"", "y ~ x + a:b + f(\"a\\\\\")",
+                     "y ~ a:b + `my fun`(x)", "y ~ x + a:b + f(\"a\\\\\\\"b\")", "y ~ x + a:b + \"\\\"\"",
+                     "y ~ a:b + f(k = \"tab\\there\") + g(\"back\\\\slash\")")
+            how, err = via_macro(text)
+            @test how === :refused
+            how === :refused || continue
+            rep = replacement(err)
+            @test rep !== nothing
+            rep === nothing && continue
+            @test works(rep)
+            @test same_mod_parens(tree(rep), tree(text))       # the printed text IS the R formula
+        end
+        @test HSquared._hs_literal("y ~ x") == "hs\"y ~ x\""
+    end
+
+    @testset "each evaluation gives a fresh tree" begin
+        make() = hs"y ~ a + b"
+        makem() = @hs(y ~ a + b)
+        for mk in (make, makem)
+            f1 = mk(); f2 = mk()
+            @test f1.rhs !== f2.rhs
+            f1.rhs.args[2] = :z
+            @test mk().rhs.args[2] === :a && f1.source == "y ~ a + b"
+        end
+    end
+
+    @testset "operator values of named arguments are refused" begin
+        for body in ("a = A * B", "b = A ^ 2", "c = v == w", "d = v < w", "e = x %in% y", "f = 7 %/% 2", "g = !v", "h = (A * B)", "k = f(A + B)")
+            err = macroexpand_err(Expr(:macrocall, Symbol("@hs_str"), LineNumberNode(1), "y ~ rr(x, $body)"))
+            @test err isa HSFormulaError
+            err isa HSFormulaError && @test occursin("operator", err.msg)
+        end
+        @test macroexpand_err(:(@hs(y ~ rr(x, a = A * B)))) isa HSFormulaError
+        # names, literals, `\$`, a negative number and a plain call are still fine
+        ok = hs"y ~ rr(x, a = A, b = 2, c = -1, d = fx$ped, e = 'q', f = TRUE, g = (kk))"
+        @test ok isa HSquared.HSFormula
+        # operators in positional arguments are terms, not values, so they stay
+        @test hs"y ~ animal(1 | id, pedigree = ped)" isa HSquared.HSFormula
+    end
+
+    @testset "survivors of the mutation check" begin
+        # `$` looks the Symbol key first, then the String key
+        d = Dict{Any,Any}(:ped => "sym", "ped" => "str")
+        @test HSquared._hs_dollar(d, :ped) == "sym"
+        @test parse_err("y ~ a != b != c") isa HSFormulaError
+        @test parse_err("y ~ a %in%\n% b") isa HSFormulaError
+        @test parse_err("y ~ f(1.5L)") isa HSFormulaError
+        @test @hs(y ~ f(-1.5)).rhs == Expr(:call, :f, Expr(:call, :-, 1.5))       # a negative literal is `-(1.5)` as in R
+        @test @hs(y ~ f(-2)).rhs == Expr(:call, :f, Expr(:call, :-, 2))
+        @test HSquared.parse_r_formula("y ~ f(\"a\\tb\")").rhs.args[2] != "a b"
+    end
+
+    @testset "R-rejected formulas are refused" begin
+        path = joinpath(@__DIR__, "fixtures", "r_oracle", "formula_rejects.json")
+        @test isfile(path)
+        rej = JSON3.read(read(path, String))
+        @test rej[:count] == length(rej[:rejected]) >= 20
+        for t in rej[:rejected]
+            e = parse_err(String(t))
+            e isa HSFormulaError || @info "R rejects, Julia text form does not" t e
+            @test e isa HSFormulaError
+        end
+    end
+
+    @testset "spaces: only ASCII whitespace separates tokens" begin
+        @test parse_err("y ~ x\u00a0+ z") isa HSFormulaError
+        @test HSquared.parse_r_formula("y ~ x\t+\r z").rhs == Expr(:call, :+, :x, :z)
     end
 end
