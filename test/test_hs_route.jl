@@ -14,7 +14,7 @@ const ROUTE_DIR = joinpath(@__DIR__, "fixtures", "r_oracle", "route")
 const ROUTE_FILES_ALL = ["fit_animal_model", "sparse_reml", "ai_reml", "fit", "repeatability", "two_effect", "multi_effect", "direct_maternal",
                      "genomic", "relmat", "precision", "single_step",
                      "henderson_mme", "metafounder", "single_step_construct", "metafounder_single_step", "snp_blup",
-                     "multivariate", "multivariate_repeatability"]
+                     "multivariate", "multivariate_repeatability", "random_regression", "genetic_gllvm"]
 
 # limits (absolute for h2 / log-likelihood, relative otherwise)
 # ROUTE_ONLY="multivariate,nongaussian" runs just those fixture files while you work.
@@ -176,7 +176,7 @@ function run_route(case, payloads)
     control = (engine = engine, engine_control = ec, se_method = se)
     pre = HSquared.spec_checks(payload, control)           # R's checks before it dispatches
     target = HSquared.resolve_target(animal_summary(case), control)
-    out = HSquared.fit_payload(payload, target; engine_control = Base.structdiff(ec, (target = 0,)),
+    out = HSquared.fit_payload(payload, target; engine_control = ec,
                                se_method = se)
     return target, merge(out, (warnings = vcat(pre, out.warnings),)), payload
 end

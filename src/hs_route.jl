@@ -1437,6 +1437,218 @@ function _normalize_mvr(fit, payload, Y, expected_traits)
     return result
 end
 
+# ---- random_regression (R: hs_fit_julia_random_regression_payload) --------------------------------------
+
+# R: hs_rr_response_scale -- the sample sd, or 1 when it is not a finite positive number.
+function _rr_response_scale(y)
+    length(y) > 1 || return 1.0
+    s = sqrt(sum(abs2, y .- sum(y) / length(y)) / (length(y) - 1))
+    return isfinite(s) && s > 0 ? s : 1.0
+end
+
+_unstandardize(t, lo, hi) = lo .+ (Float64.(t) .+ 1) .* (hi - lo) ./ 2
+
+function _rr_plot_data(fit, rr, be::_BridgeErrors)
+    out = NamedTuple()
+    lo, hi = Float64(rr.lower), Float64(rr.upper)
+    ts = collect(range(-1.0, 1.0; length = 25))
+    K = fit.variance_components.K_g
+    gv = _guard(() -> rr_genetic_variance_plot_data(K, ts; residual = fit.variance_components.sigma_e2), be, "rr_genetic_variance_plot_data")
+    if gv !== nothing
+        cov = _unstandardize(gv.covariate, lo, hi)
+        val = Float64.(collect(gv.genetic_variance))
+        if length(cov) == length(val)
+            d = (covariate = cov, value = val, genetic_variance = val)
+            gv.heritability !== nothing && length(gv.heritability) == length(cov) && (d = _with(d, :heritability, Float64.(collect(gv.heritability))))
+            d = _with(d, :basis_order, Int(gv.basis_order))
+            d = _with(d, :supplied, gv.supplied === true)
+            out = _with(out, :rr_genetic_variance_plot_data, d)
+        end
+    end
+    ef = _guard(() -> rr_eigenfunctions_plot_data(K, ts), be, "rr_eigenfunctions_plot_data")
+    if ef !== nothing
+        cov = _unstandardize(ef.covariate, lo, hi)
+        M = Matrix{Float64}(ef.eigenfunctions)
+        if size(M, 1) == length(cov)
+            k = size(M, 2)
+            d = (covariate = cov, eigenfunctions = M, rotation_invariant = ef.rotation_invariant === true)
+            length(ef.variance_explained) == k && (d = _with(d, :variance_explained, Float64.(collect(ef.variance_explained))))
+            out = _with(out, :rr_eigenfunctions_plot_data, d)
+        end
+    end
+    sf = _guard(() -> rr_covariance_surface_plot_data(K, ts), be, "rr_covariance_surface_plot_data")
+    if sf !== nothing
+        cov = _unstandardize(sf.covariate, lo, hi)
+        S = Matrix{Float64}(sf.surface)
+        size(S) == (length(cov), length(cov)) &&
+            (out = _with(out, :rr_covariance_surface_plot_data, (covariate = cov, surface = S, is_correlation = sf.is_correlation === true)))
+    end
+    return out
+end
+
+function _route_random_regression(payload, ec)
+    _has_payload_field(payload, :y) ||
+        _plain_error("Internal bridge error: the random-regression payload is missing its univariate `y` response vector.")
+    _has_payload_field(payload, :random_regression) ||
+        _plain_error("Internal bridge error: the random-regression target requires an `animal(rr(covariate, order = k) | id, ...)` payload.")
+    _has_payload_field(payload, :pedigree) ||
+        _plain_error("Internal bridge error: the random-regression target requires a pedigree animal-model payload.")
+    rr = _pget(payload, :random_regression)
+    iterations = _validate_iterations(_ctl(ec, :iterations, 2000))
+    order = Int(_pget(rr, :order))
+    y = Float64.(_vec(_pget(payload, :y)))
+    X, Z = Matrix{Float64}(_pget(payload, :X)), _sparse(_pget(payload, :Z))
+    age = Float64.(_vec(_pget(rr, :values)))
+    scale = _rr_response_scale(y)
+    be = _BridgeErrors()
+    ped, Ainv, _ = _pedigree_parts(payload)
+    fit = _julia_fit(_DENSE_SCALE_HINT) do
+        Phi = legendre_design(standardize_covariate(age), order)
+        f0 = fit_random_regression_reml(y ./ scale, X, Phi, Z, Ainv; iterations = iterations, ids = ped.ids)
+        merge(f0, (variance_components = (K_g = f0.variance_components.K_g .* scale^2, sigma_e2 = f0.variance_components.sigma_e2 * scale^2),
+                   beta = f0.beta .* scale,
+                   random_coefficients = (ids = f0.random_coefficients.ids, values = f0.random_coefficients.values .* scale),
+                   loglik = f0.loglik - (length(y) - size(X, 2)) * log(scale)))
+    end
+    rrn = (lower = Float64(_pget(rr, :lower)), upper = Float64(_pget(rr, :upper)))
+    plots = _rr_plot_data(fit, rrn, be)
+    result = _normalize_rr(fit, payload, rr, y, plots)
+    spec = (method = "REML", family = (family = String(_pget(payload, :family)), link = "identity"), target = "random_regression")
+    return (native = fit, result = result, spec = spec, warnings = _bridge_warnings(be))
+end
+
+function _normalize_rr(fit, payload, rr, y, plots)
+    fnames = _fixed_names(payload)
+    ids = String.(collect(fit.random_coefficients.ids))
+    k = Int(fit.basis.ncoef)
+    k < 1 && (k = Int(_pget(rr, :order)))
+    labels = ["legendre$(i)" for i in 0:(k - 1)]
+    K = Matrix{Float64}(fit.variance_components.K_g)
+    size(K) == (k, k) || _plain_error("The Julia multivariate result returned coefficient genetic covariance with unexpected dimensions.")
+    s2 = Float64(fit.variance_components.sigma_e2)
+    beta = Float64.(collect(fit.beta))
+    C = Matrix{Float64}(fit.random_coefficients.values)
+    size(C) == (length(ids), k) || _plain_error("The Julia multivariate result returned random-regression coefficients with unexpected dimensions.")
+    converged = fit.converged === true
+    p = size(_pget(payload, :X), 2)
+    lower, upper = Float64(_pget(rr, :lower)), Float64(_pget(rr, :upper))
+    covname = string(_pget(rr, :covariate))
+    result = (
+        variance_components = (component = vcat(["K_g_" * l for l in labels], ["residual"]), estimate = vcat(diag(K), [s2])),
+        coefficient_covariance = HSMatrix(K, labels, labels),
+        residual_variance = s2,
+        random_coefficients = (id = repeat(ids, k), coefficient = repeat(labels, inner = length(ids)), value = vec(C)),
+        fixed_effects = (term = fnames, estimate = beta),
+        nobs = length(y), converged = converged,
+        random_regression = (covariate = covname, order = k, lower = lower, upper = upper),
+        diagnostics = (target = "random_regression", variance_components = "estimated_random_regression_reml",
+            optimizer_status = converged ? "converged" : "not_converged", iterations = Int(fit.iterations),
+            n_coefficients = k, n_records = length(y), covariate = covname, covariate_range = [lower, upper],
+            dense_validation_path = true, residual_model = "homogeneous",
+            conditioning_caveat = "Experimental dense validation-scale path with a HOMOGENEOUS residual and NO permanent-environment term; both are planned. The Julia engine inverts Ainv internally, so deep-inbreeding/high-condition-number pedigrees remain a twin-side hardening item."))
+    if converged
+        result = _with(result, :loglik, Float64(fit.loglik))
+        result = _with(result, :df, p + k * (k + 1) ÷ 2 + 1)
+    end
+    for (kk, v) in pairs(plots)
+        result = _with(result, kk, v)
+    end
+    return result
+end
+
+# ---- genetic_gllvm (R: hs_validate_gllvm_optin_spec, hs_fit_julia_gllvm_payload) ----------------------
+
+const _GLLVM_NEEDS = "Genetic GLLVM requires explicit engine = \"julia\" and engine_control = list(target = \"genetic_gllvm\", " *
+    "genetic_structure = \"lowrank\", rank = 2L, experimental_gllvm = TRUE, julia_project = ...)."
+
+# Returns the row order that puts the records in pedigree order.
+function _validate_gllvm_optin(payload, ec::Dict{Symbol,Any})
+    rank = _ctl(ec, :rank, nothing)
+    project = _ctl(ec, :julia_project, nothing)
+    ok = _ctl(ec, :target, nothing) == "genetic_gllvm" && _ctl(ec, :genetic_structure, nothing) == "lowrank" &&
+         rank isa Real && !(rank isa Bool) && rank == 2 && _ctl(ec, :experimental_gllvm, nothing) === true &&
+         project isa AbstractString && !isempty(project)
+    ok || _unsupported(_GLLVM_NEEDS)
+    _check_honoured(ec, :genetic_gllvm)
+    (String(_pget(payload, :family)) == "poisson" && String(_pget(payload, :method)) == "REML") ||
+        _unsupported("Genetic GLLVM requires Poisson(log) and REML = TRUE; the objective integrates fixed effects under flat measure and is not ordinary ML.")
+    Yraw = _has_payload_field(payload, :Y) ? _pget(payload, :Y) : nothing
+    (_random_block_names(payload) == ["animal"] && _has_payload_field(payload, :pedigree) && Yraw isa AbstractMatrix && size(Yraw, 2) == 3 &&
+     size(_pget(payload, :X), 2) == 1 && _fixed_names(payload) == ["(Intercept)"]) ||
+        _unsupported("Genetic GLLVM requires exactly three traits in cbind(), a pedigree animal() effect, and trait intercepts only.")
+    anyna = any(v -> ismissing(v) || v === nothing || (v isa AbstractFloat && isnan(v)), Yraw)
+    Y = anyna ? nothing : Float64.(Yraw)
+    (Y === nothing || any(!isfinite, Y) || any(<(0), Y) || any(v -> v != floor(v), Y)) &&
+        _unsupported("Genetic GLLVM requires complete finite nonnegative integer counts.")
+    any(==(0), vec(sum(Y, dims = 1))) && _unsupported("An all-zero Poisson trait has no finite intercept mode; remove that trait.")
+    Z = _sparse(_pget(payload, :Z))
+    nids = length(_vec(_pget(payload, :ids)))
+    zok = size(Y, 1) == nids && size(Z, 1) == size(Y, 1) && size(Z, 2) == nids &&
+          all(==(1), vec(sum(Z, dims = 1))) && all(==(1), vec(sum(Z, dims = 2))) && all(v -> v == 0 || v == 1, nonzeros(Z))
+    zok || _unsupported("Genetic GLLVM requires one complete row per pedigree animal, including ancestors; repeated or unobserved pedigree animals are not supported.")
+    return Int[findfirst(!iszero, Z[:, j]) for j in 1:size(Z, 2)], Y
+end
+
+function _route_genetic_gllvm(payload, ec)
+    row_order, Y = _validate_gllvm_optin(payload, ec)
+    iterations = _validate_iterations(_ctl(ec, :iterations, 1000))
+    X = Matrix{Float64}(_pget(payload, :X))
+    traits = String.(_vec(_pget(_pget(payload, :metadata), :trait_names)))
+    ids = String.(_vec(_pget(payload, :ids)))
+    ped = nothing
+    fit = _julia_fit(_DENSE_SCALE_HINT) do
+        pd = _pget(payload, :pedigree)
+        ped = normalize_pedigree(String.(_pget(pd, :id)), _parent_for_julia(_pget(pd, :sire)), _parent_for_julia(_pget(pd, :dam)))
+        string.(ped.ids) == ids || error("Genetic GLLVM pedigree ID order changed across bridge")
+        fit_gllvm_laplace_reml(Y[row_order, :], pedigree_inverse(ped), PoissonResponse(); rank = 2, structure = :lowrank,
+            X = X[row_order, :], iterations = iterations, trait_names = traits)
+    end
+    result = _normalize_gllvm(fit, payload, Y, traits, ids)
+    spec = (target = "genetic_gllvm", method = "Laplace integrated fixed-effects objective", family = (family = "poisson", link = "log"))
+    warns = result.converged ? String[] : [result.diagnostics.failure_message]
+    return (native = fit, result = result, spec = spec, warnings = warns)
+end
+
+function _normalize_gllvm(fit, payload, Y, traits, ids)
+    String.(collect(fit.trait_names)) == traits || _plain_error("Genetic GLLVM result trait order does not match the input order.")
+    conv, optc, modec = fit.converged, fit.optimizer_converged, fit.mode_converged
+    (conv isa Bool && optc isa Bool && modec isa Bool) || _plain_error("Genetic GLLVM result has invalid convergence diagnostics.")
+    conv == (optc && modec) || _plain_error("Genetic GLLVM combined convergence flag does not match its optimizer and inner-mode flags.")
+    g = Float64(fit.mode_gradient_norm)
+    isfinite(g) || _plain_error("Genetic GLLVM inner-mode gradient norm must be one finite numeric value.")
+    (g >= 0 && fit.mode_iterations >= 0 && fit.mode_backtracks >= 0 && fit.iterations >= 0 && !isempty(string(fit.mode_stop_reason))) ||
+        _plain_error("Genetic GLLVM result has invalid optimizer or inner-mode diagnostics.")
+    G = Matrix{Float64}(fit.genetic_covariance)
+    Gc = Matrix{Float64}(fit.latent_structure.genetic_correlation)
+    U = Matrix{Float64}(fit.breeding_values)
+    beta = Matrix{Float64}(fit.beta)
+    (size(G) == (3, 3) && size(Gc) == (3, 3) && size(U) == (length(ids), 3) && length(beta) == 3) ||
+        _plain_error("The Julia multivariate result returned genetic covariance with unexpected dimensions.")
+    (all(isfinite, G) && all(isfinite, Gc) && all(isfinite, U) && all(isfinite, beta)) ||
+        _plain_error("Genetic GLLVM returned non-finite covariance or conditional modes.")
+    _validate_covariance_correlation(G, Gc, "genetic"; allow_semidefinite = true)
+    isfinite(Float64(fit.loglik)) || _plain_error("Genetic GLLVM log likelihood must be one finite numeric value.")
+    bv = merge(_long_matrix(U, ids, traits), (scale = fill("link", length(U)),))
+    reason = string(fit.mode_stop_reason)
+    failure = conv ? "" : string("Genetic GLLVM ", join(vcat(optc ? String[] : ["outer optimizer"], modec ? String[] : ["inner mode"]), " and "),
+        " did not converge; inner-mode stop reason was ", reason, ". Returned values are diagnostic only; inspect counts and increase",
+        " outer or inner iteration limits before interpretation.")
+    return (
+        genetic_covariance = HSMatrix(G, traits, traits), genetic_correlation = HSMatrix(Gc, traits, traits),
+        trait_names = traits, genetic_structure = "lowrank", genetic_rank = 2,
+        trait_genetic_modes = HSMatrix(U, ids, traits), breeding_values = bv, random_effects = (animal = bv,),
+        fixed_effects = (term = fill("(Intercept)", 3), trait = traits, estimate = vec(beta)),
+        variance_components = (component = fill("genetic", 3), trait = traits, estimate = diag(G), scale = fill("link", 3)),
+        nobs = length(Y), converged = conv,
+        diagnostics = (target = "genetic_gllvm", claim_level = "experimental", optimizer_status = optc ? "converged" : "not_converged",
+            optimizer_converged = optc, inner_mode_converged = modec, inner_mode_gradient_norm = g,
+            inner_mode_iterations = Int(fit.mode_iterations), inner_mode_stop_reason = reason, inner_mode_backtracks = Int(fit.mode_backtracks),
+            iterations = Int(fit.iterations), n_traits = 3, genetic_rank = 2, dense_validation_path = true, effect_scale = "link (log)",
+            effect_summary = "trait genetic conditional modes; not posterior means",
+            objective = "Laplace approximation integrating fixed effects under flat measure and genetic modes; not ordinary non-Gaussian ML",
+            laplace_objective = Float64(fit.loglik), failure_message = failure))
+end
+
 # ---- spec-level checks and warnings R runs in hsquared() before it dispatches --------------------------
 # R: hs_validate_fa_optin_spec, hs_warn_unmodelled_repeated_records, hs_warn_rr_response_scale.
 
@@ -1567,8 +1779,8 @@ function fit_payload(payload, target::Symbol; engine_control = (;), se_method = 
         end
         return _route_sparse_ai(payload, ec, se, :ai_reml; default_iterations = 100)
     end
-    target in _ROUTE_TARGETS || _unsupported("`engine_control\$target` must be one of ",
-        join(string.("\"", _ROUTE_TARGETS, "\""), ", "), ".")
+    target in _ROUTE_TARGETS || _unsupported(_TARGET_LIST_TEXT)
+    target === :genetic_gllvm && return _route_genetic_gllvm(payload, ec)
     _check_honoured(ec, target)
     target === :fit_animal_model && return _route_fit_animal_model(payload, ec)
     target === :sparse_reml && return _route_sparse_ai(payload, ec, se, :sparse_reml; default_iterations = 1000)
@@ -1582,6 +1794,7 @@ function fit_payload(payload, target::Symbol; engine_control = (;), se_method = 
     target === :snp_blup && return _route_snp_blup(payload, ec)
     target === :direct_maternal && return _route_direct_maternal(payload, ec)
     target === :multivariate_repeatability && return _route_multivariate_repeatability(payload, ec)
+    target === :random_regression && return _route_random_regression(payload, ec)
     target === :multivariate && return _route_multivariate(payload, ec, _validate_genetic_structure(ec, :multivariate))
     _unsupported("target `", target, "` is not routed yet.")
 end
