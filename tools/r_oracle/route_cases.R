@@ -67,6 +67,25 @@ simulate_repeated <- function(seed, sigma_a2 = 0.8, sigma_pe2 = 0.5, sigma_c2 = 
 DATA$rep <- simulate_repeated(20261303L)
 DATA$rep_boundary <- simulate_repeated(20261304L, sigma_pe2 = 1e-8, sigma_c2 = 1e-8)
 
+# Marker data for the relationship routes: 30 animals, 80 markers, a kernel, its inverse.
+simulate_genomic <- function(seed, sigma_a2 = 0.8, n = 30L, m = 80L) {
+  set.seed(seed)
+  ids <- sprintf("g%03d", seq_len(n))
+  M <- matrix(rbinom(n * m, 2L, 0.4), n, m, dimnames = list(ids, sprintf("m%03d", seq_len(m))))
+  p <- colMeans(M) / 2
+  W <- sweep(M, 2, 2 * p)
+  K <- tcrossprod(W) / (2 * sum(p * (1 - p))) + 0.01 * diag(n)
+  dimnames(K) <- list(ids, ids)
+  u <- drop(t(chol(K)) %*% rnorm(n)) * sqrt(sigma_a2)
+  sex <- factor(sample(c("f", "m"), n, TRUE), levels = c("f", "m"))
+  y <- round(10 + 1.0 * (sex == "m") + u + rnorm(n, 0, sqrt(0.6)), 6)
+  Q <- solve(K); dimnames(Q) <- list(ids, ids)
+  list(data = data.frame(id = ids, y = y, sex = sex, stringsAsFactors = FALSE), pedigree = NULL,
+       extra = list(mrk = M, Kmat = K, Qmat = Q, Ginv = Q, Hinv = Q))
+}
+DATA$gen <- simulate_genomic(20261305L)
+DATA$gen_h0 <- simulate_genomic(20261306L, sigma_a2 = 1e-8)
+
 CASES <- list()
 add_case <- function(target, case, data, control, formula = "y ~ sex + animal(1 | id, pedigree = ped)",
                      family = "gaussian", REML = TRUE) {
@@ -133,10 +152,30 @@ add_case("direct_maternal", "boundary", "rep_boundary", ctl("julia", "direct_mat
 add_case("direct_maternal", "iterations_1", "rep", ctl("julia", "direct_maternal", iterations = 1L), formula = F_MAT)
 add_case("direct_maternal", "bad_key", "rep", ctl("julia", "direct_maternal", scale_method = "auto"), formula = F_MAT)
 
+# --- group 3: relationship targets -------------------------------------------------------------
+F_GM <- "y ~ sex + genomic(1 | id, markers = mrk)"
+F_GG <- "y ~ sex + genomic(1 | id, Ginv = Ginv)"
+add_case("genomic", "markers_interior", "gen", ctl("julia", "genomic"), formula = F_GM)
+add_case("genomic", "markers_boundary", "gen_h0", ctl("julia", "genomic"), formula = F_GM)
+add_case("genomic", "ginv_interior", "gen", ctl("julia", "genomic"), formula = F_GG)
+add_case("genomic", "iterations_1", "gen", ctl("julia", "genomic", iterations = 1L), formula = F_GG)
+add_case("genomic", "se_observed", "gen", ctl("julia", "genomic", se_method = "observed"), formula = F_GG)
+add_case("genomic", "bad_key", "gen", ctl("julia", "genomic", skip_pev_reliability = TRUE), formula = F_GG)
+add_case("relmat", "interior", "gen", ctl("julia", "relmat"), formula = "y ~ sex + relmat(1 | id, K = Kmat)")
+add_case("relmat", "boundary", "gen_h0", ctl("julia", "relmat"), formula = "y ~ sex + relmat(1 | id, K = Kmat)")
+add_case("relmat", "se_observed", "gen", ctl("julia", "relmat", se_method = "observed"), formula = "y ~ sex + relmat(1 | id, K = Kmat)")
+add_case("relmat", "bad_key", "gen", ctl("julia", "relmat", em_warmup = 1L), formula = "y ~ sex + relmat(1 | id, K = Kmat)")
+add_case("precision", "interior", "gen", ctl("julia", "precision"), formula = "y ~ sex + precision(1 | id, Q = Qmat)")
+add_case("precision", "iterations_1", "gen", ctl("julia", "precision", iterations = 1L), formula = "y ~ sex + precision(1 | id, Q = Qmat)")
+add_case("single_step", "interior", "gen", ctl("julia", "single_step"), formula = "y ~ sex + single_step(1 | id, Hinv = Hinv)")
+add_case("single_step", "bad_key", "gen", ctl("julia", "single_step", variance_components = c(sigma_a2 = 1, sigma_e2 = 1)), formula = "y ~ sex + single_step(1 | id, Hinv = Hinv)")
+
 # ---- run -------------------------------------------------------------------------------------
 payload_js <- function(p) {
   p <- unclass(p)
-  compact(val_js(p[intersect(c("y", "X", "Z", "Z2", "effect2", "random_effects", "pedigree", "method", "family", "metadata"), names(p))]))
+  p <- p[!vapply(p, is.null, NA)]
+  p$relationship_provenance <- NULL
+  compact(val_js(p))
 }
 # Keep the files small: drop descriptive fields the Julia test does not read.
 compact <- function(x) {
@@ -155,6 +194,7 @@ jsonable <- function(x) {
 run_case <- function(cs) {
   ds <- DATA[[cs$data]]
   env <- new.env(parent = globalenv()); env$ped <- ds$pedigree
+  for (nm in names(ds$extra)) assign(nm, ds$extra[[nm]], envir = env)
   f <- stats::as.formula(cs$formula, env = env)
   ctrl <- do.call(hs_control, c(
     list(engine = cs$control$engine, engine_control = cs$control$engine_control),

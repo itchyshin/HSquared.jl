@@ -11,7 +11,8 @@ using HSquared
 
 const ROUTE_DIR = joinpath(@__DIR__, "fixtures", "r_oracle", "route")
 # Targets whose fixture must exist. Add a name when its group of routes lands.
-const ROUTE_FILES = ["fit_animal_model", "sparse_reml", "ai_reml", "fit", "repeatability", "two_effect", "multi_effect", "direct_maternal"]
+const ROUTE_FILES = ["fit_animal_model", "sparse_reml", "ai_reml", "fit", "repeatability", "two_effect", "multi_effect", "direct_maternal",
+                     "genomic", "relmat", "precision", "single_step"]
 
 # limits (absolute for h2 / log-likelihood, relative otherwise)
 const TOL_H2 = 4e-6

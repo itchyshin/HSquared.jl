@@ -736,6 +736,135 @@ function _route_direct_maternal(payload, ec)
     return (native = fit, result = result, spec = spec, warnings = _bridge_warnings(be))
 end
 
+# ---- relationship routes: genomic, single_step, relmat, precision (R: hs_fit_julia_genomic_payload) -----------
+
+_na_str(x) = (x === nothing || ismissing(x)) ? missing : string(x)
+_na_num(x) = (x === nothing || ismissing(x)) ? missing : Float64(x)
+
+function _normalize_boundary(raw)
+    raw isa NamedTuple || _plain_error("Internal bridge error: genomic boundary metadata is missing.")
+    g(k) = _hasprop(raw, k) ? getproperty(raw, k) : nothing
+    out = (status = _na_str(g(:status)), reason = _na_str(g(:reason)), profile_ratio = _na_num(g(:profile_ratio)),
+           numerical_ratio = _na_num(g(:numerical_ratio)), boundary_epsilon = _na_num(g(:boundary_epsilon)),
+           profile_loglik = _na_num(g(:profile_loglik)),
+           lower_derivative_per_observation = _na_num(g(:lower_derivative_per_observation)),
+           upper_derivative_per_observation = _na_num(g(:upper_derivative_per_observation)))
+    (!ismissing(out.status) && out.status in ("boundary_lower", "boundary_upper", "interior", "interior_rescued", "boundary_unresolved")) ||
+        _plain_error("Internal bridge error: unknown genomic boundary status.")
+    isequal(out.boundary_epsilon, 1e-7) || _plain_error("Internal bridge error: genomic boundary epsilon drift.")
+    if out.status != "boundary_unresolved"
+        req = (out.profile_ratio, out.numerical_ratio, out.profile_loglik, out.lower_derivative_per_observation, out.upper_derivative_per_observation)
+        all(x -> !ismissing(x) && isfinite(x), req) || _plain_error("Internal bridge error: resolved genomic boundary metadata is non-finite.")
+    end
+    out.status == "boundary_lower" && !(isequal(out.profile_ratio, 0.0) && isequal(out.numerical_ratio, 1e-7)) &&
+        _plain_error("Internal bridge error: lower-boundary ratio contract drift.")
+    out.status == "boundary_upper" && !(isequal(out.profile_ratio, 1.0) && isequal(out.numerical_ratio, 1 - 1e-7)) &&
+        _plain_error("Internal bridge error: upper-boundary ratio contract drift.")
+    return out
+end
+
+function _normalize_provenance(raw)
+    raw isa NamedTuple || _plain_error("Internal bridge error: genomic relationship provenance is missing.")
+    s(k) = _hasprop(raw, k) ? _na_str(getproperty(raw, k)) : missing
+    n(k) = _hasprop(raw, k) ? _na_num(getproperty(raw, k)) : missing
+    out = (relationship_source = s(:relationship_source), relationship_method = s(:relationship_method),
+           allele_frequency_source = s(:allele_frequency_source), ridge = n(:ridge), scale_denominator = n(:scale_denominator),
+           relationship_scale = s(:relationship_scale), id_order_fingerprint = s(:id_order_fingerprint),
+           marker_content_fingerprint = s(:marker_content_fingerprint), kernel_fingerprint = s(:kernel_fingerprint),
+           precision_fingerprint = s(:precision_fingerprint))
+    (!ismissing(out.relationship_source) && out.relationship_source in ("markers", "supplied_Ginv")) ||
+        _plain_error("Internal bridge error: genomic provenance source must be exactly `markers` or `supplied_Ginv`.")
+    markers = out.relationship_source == "markers"
+    req = markers ? [out.id_order_fingerprint, out.precision_fingerprint, out.marker_content_fingerprint, out.kernel_fingerprint] :
+                    [out.id_order_fingerprint, out.precision_fingerprint]
+    all(x -> !ismissing(x) && occursin(r"^[0-9a-f]{64}$", x), req) ||
+        _plain_error("Internal bridge error: genomic provenance fingerprints must be lowercase SHA-256 values.")
+    if markers
+        ok = !ismissing(out.relationship_method) && !ismissing(out.allele_frequency_source) && !ismissing(out.ridge) &&
+             !ismissing(out.scale_denominator) && out.relationship_method == "vanraden1" && out.allele_frequency_source == "sample" &&
+             isapprox(out.ridge, 0.01) && isfinite(out.scale_denominator) && out.scale_denominator > 0 && isequal(out.relationship_scale, "K_lambda")
+        ok || _plain_error("Internal bridge error: marker provenance does not match the frozen VanRaden-1/sample-p/ridge-0.01 contract.")
+    else
+        ok = all(ismissing, (out.relationship_method, out.allele_frequency_source, out.ridge, out.scale_denominator,
+                             out.marker_content_fingerprint, out.kernel_fingerprint)) && isequal(out.relationship_scale, "inverse_of_supplied_precision")
+        ok || _plain_error("Internal bridge error: supplied-Ginv provenance must leave its construction method, allele frequencies, ridge, denominator, and kernel unknown.")
+    end
+    return out
+end
+
+_rename_col(col, from, to) = [x == from ? to : x for x in col]
+_drop(nt::NamedTuple, ks...) = Base.structdiff(nt, NamedTuple{ks}(ntuple(_ -> 0, length(ks))))
+
+function _route_genomic(payload, ec, se::Symbol, rel::Symbol)
+    initial = _validate_initial_variances(_ctl(ec, :initial, (sigma_a2 = 1.0, sigma_e2 = 1.0)))
+    iterations = _validate_iterations(_ctl(ec, :iterations, 100))
+    from_markers = _phas(payload, :relationship_source) && _pget(payload, :relationship_source) == "markers"
+    (_phas(payload, :Ginv) && _pget(payload, :Ginv) !== nothing) || from_markers ||
+        _plain_error("Internal bridge error: the genomic payload is missing its `Ginv`.")
+    from_markers && !(_phas(payload, :markers) && _pget(payload, :markers) !== nothing) &&
+        _plain_error("Internal bridge error: the genomic payload is missing its `markers`.")
+    be = _BridgeErrors()
+    y, X, Z = Float64.(_pget(payload, :y)), Matrix{Float64}(_pget(payload, :X)), _sparse(_pget(payload, :Z))
+    ids = String.(_vec(_pget(payload, :ids)))
+    relname = String(rel)
+    if from_markers
+        mn = _phas(payload, :marker_names) && _pget(payload, :marker_names) !== nothing ? String.(_vec(_pget(payload, :marker_names))) : nothing
+        cons = _genomic_activation_construction(Matrix{Float64}(_pget(payload, :markers)), ids; marker_names = mn, ridge = Float64(_pget(payload, :ridge)))
+        Ginvs, prov, kernel = sparse(cons.Q), cons.provenance, cons.K
+    else
+        G = _pget(payload, :Ginv)
+        Ginvs = sparse(Matrix{Float64}(G))
+        prov = relname == "genomic" ? _genomic_precision_provenance(Matrix{Float64}(G), ids) : nothing
+        kernel = nothing
+    end
+    with_inference = relname in ("relmat", "genomic")
+    eligible = relname == "genomic" && size(Z, 1) == size(Z, 2) && size(Z, 1) <= 2000 &&
+               isapprox(Matrix(Z), Matrix(1.0I, size(Z, 1), size(Z, 1)); rtol = 1e-12, atol = 1e-12)
+    init = (sigma_a2 = initial.sigma_a2, sigma_e2 = initial.sigma_e2)
+    boundary_result = nothing
+    fit = _julia_fit(_DENSE_SCALE_HINT) do
+        spec = animal_model_spec(y, X, Z, Ginvs; ids = ids, method = :REML)
+        if eligible
+            boundary_result = _fit_ai_reml_genomic_boundary(spec; provenance = prov, kernel = kernel, initial = init, iterations = iterations)
+            boundary_result.fit
+        else
+            fit_ai_reml(spec; initial = init, iterations = iterations)
+        end
+    end
+    raw = result_payload(fit)
+    with_inference && (raw = _merge_inference(raw, fit, se, be))
+    raw = _attach_plot_data(raw, fit, be)
+    result = _normalize_result(raw, payload)
+    with_inference && (result = _stamp_se_method(result, se))
+    rename(nt) = merge(nt, (component = _rename_col(nt.component, "animal", relname),))
+    result = _with(result, :variance_components, rename(result.variance_components))
+    result = _with(result, :heritability, (term = _rename_col(result.heritability.term, "animal", relname), estimate = result.heritability.estimate))
+    re = result.random_effects
+    result = _with(result, :random_effects, NamedTuple{Tuple(k === :animal ? Symbol(relname) : k for k in keys(re))}(values(re)))
+    haskey(result, :variance_component_se) && (result = _with(result, :variance_component_se, rename(result.variance_component_se)))
+    result = _with(result, :diagnostics, _with(result.diagnostics, :variance_components, string("estimated_", relname, "_ai_reml")))
+    if relname == "genomic"
+        pv = _normalize_provenance(prov isa NamedTuple ? prov : nothing)
+        result = _with(result, :relationship_provenance, pv)
+        h = result.heritability
+        h = merge(h, (component = ["genomic_variance_ratio"], relationship_scale = [pv.relationship_scale], relationship_source = [pv.relationship_source],
+                      relationship_method = [pv.relationship_method], allele_frequency_source = [pv.allele_frequency_source], ridge = [pv.ridge]))
+        if eligible
+            bd = _normalize_boundary(boundary_result.boundary)
+            result = _with(result, :genomic_boundary, bd)
+            h = merge(h, (numerical_estimate = [bd.numerical_ratio],))
+            ismissing(bd.profile_ratio) || (h = merge(h, (estimate = [bd.profile_ratio],)))
+        end
+        result = _with(result, :heritability, h)
+        if haskey(result, :genomic_boundary) && result.genomic_boundary.status in ("boundary_lower", "boundary_upper")
+            result = _drop(result, :breeding_values, :breeding_values_plot_data, :random_effects, :predictions, :prediction_error_variance,
+                           :reliability, :variance_component_se, :heritability_se, :heritability_interval)
+        end
+    end
+    spec = (method = "REML", family = (family = String(_pget(payload, :family)), link = "identity"), target = relname)
+    return (native = fit, result = result, spec = spec, warnings = _bridge_warnings(be))
+end
+
 # ---- fit_payload ------------------------------------------------------------------------------------
 
 """
@@ -768,6 +897,7 @@ function fit_payload(payload, target::Symbol; engine_control = (;), se_method = 
     target === :repeatability && return _route_repeatability(payload, ec, se)
     target === :two_effect && return _route_two_effect(payload, ec)
     target === :multi_effect && return _route_multi_effect(payload, ec)
+    target in (:genomic, :single_step, :relmat, :precision) && return _route_genomic(payload, ec, se, target)
     target === :direct_maternal && return _route_direct_maternal(payload, ec)
     _unsupported("target `", target, "` is not routed yet.")
 end
