@@ -660,7 +660,7 @@ include("test_aqua.jl")
         @test !occursin("no genomic prediction", sprint(showerror, err))
     end
 
-    @test_throws Phase0NotImplementedError hsquared(nothing)
+    @test_throws HSquaredError hsquared(nothing)
     @test_throws Phase0NotImplementedError fit_animal_model(nothing)
 end
 
