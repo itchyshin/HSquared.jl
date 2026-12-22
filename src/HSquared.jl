@@ -23,6 +23,7 @@ export AMDGPUBackend,
     GaussianLikelihoodResult,
     HendersonMMEResult,
     HSControl,
+    HSFormula,
     HSAnnotationSpec,
     HSData,
     HSDataExpressionStatusRow,
@@ -42,6 +43,8 @@ export AMDGPUBackend,
     ThreadsBackend,
     ValidationStatus,
     ValidationStatusRow,
+    @hs,
+    @hs_str,
     accuracy,
     animal_model_spec,
     backend_info,
@@ -256,6 +259,7 @@ include("planned_terms.jl")
 include("validation_status.jl")
 include("bridge_payload_v2.jl")
 include("placeholders.jl")
+include("formula.jl")
 include("plotting_ext.jl")
 include("gpu_ext.jl")
 
