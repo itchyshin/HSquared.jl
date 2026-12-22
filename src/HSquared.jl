@@ -215,6 +215,8 @@ export AMDGPUBackend,
     repeatability_mme,
     result_payload,
     parse_payload_v2,
+    fit_payload,
+    resolve_target,
     fit_payload_v2,
     result_payload_v2,
     single_marker_scan,
@@ -258,5 +260,6 @@ include("bridge_payload_v2.jl")
 include("placeholders.jl")
 include("plotting_ext.jl")
 include("gpu_ext.jl")
+include("hs_route.jl")
 
 end

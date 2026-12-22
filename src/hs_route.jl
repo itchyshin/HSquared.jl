@@ -1,0 +1,480 @@
+# Routing: the Julia equivalent of R's fit dispatch (R/hsquared.R, R/julia-bridge.R).
+#
+#   resolve_target(spec_summary, control) -> Symbol
+#   fit_payload(payload, target; engine_control, se_method) -> (native, result, spec, warnings)
+#
+# Each route calls the same engine function, with the same start values, iteration caps and
+# SE calls, as R's `hs_fit_julia_*_payload`, and returns the list R puts in `fit$result`:
+# tables are NamedTuples of column vectors (R's NA is `missing`, NaN stays NaN), named
+# vectors are `(names = ..., values = ...)`. No estimator is added or changed here.
+
+# ---- errors, control keys --------------------------------------------------------------
+
+# R's condition class travels with the message. HSquaredError (src/hs_fit.jl) is used when
+# it is loaded; before that an ErrorException carries "class: message".
+function _route_error(class::Symbol, msg::AbstractString)
+    isdefined(@__MODULE__, :HSquaredError) && throw(getfield(@__MODULE__, :HSquaredError)(class, String(msg)))
+    throw(ErrorException(string(class, ": ", msg)))
+end
+_unsupported(msg...) = _route_error(:hsquared_unsupported_syntax, string(msg...))
+_plain_error(msg...) = _route_error(:error, string(msg...))
+
+# R's `hs_julia_fit`: any engine error becomes an `hsquared_julia_error`, with a hint line.
+function _julia_fit(f, hint = nothing)
+    try
+        return f()
+    catch err
+        msg = sprint(showerror, err)
+        hint !== nothing && !isempty(hint) && (msg = string(msg, "\n", hint))
+        _route_error(:hsquared_julia_error, msg)
+    end
+end
+const _DENSE_ROUTE_HINT = "raise max_dense_cells in engine_control or use a sparse route"
+const _DENSE_SCALE_HINT = "this route is dense and validation-scale (n <= ~1000); reduce the problem size or use a sparse target"
+
+# Keys each target honours besides `target` and `julia_project` (R: hs_engine_control_honoured_keys).
+const _HONOURED_KEYS = Dict{Symbol,Vector{Symbol}}(
+    :fit_animal_model => [:initial, :max_dense_cells, :skip_pev_reliability],
+    :henderson_mme => [:variance_components],
+    :metafounder => [:variance_components],
+    :sparse_reml => [:initial, :iterations, :skip_pev_reliability],
+    :ai_reml => [:initial, :iterations, :em_warmup, :skip_pev_reliability],
+    :repeatability => [:initial, :iterations, :max_dense_cells, :scale_method],
+    :two_effect => [:initial, :iterations],
+    :multi_effect => [:initial, :iterations, :scale_method],
+    :direct_maternal => [:initial, :iterations],
+    :genomic => [:initial, :iterations],
+    :single_step => [:initial, :iterations],
+    :single_step_construct => [:initial, :iterations],
+    :metafounder_single_step => [:initial, :iterations],
+    :snp_blup => [:variance_components],
+    :relmat => [:initial, :iterations],
+    :precision => [:initial, :iterations],
+    :genetic_gllvm => [:iterations, :genetic_structure, :rank, :experimental_gllvm],
+    :multivariate => [:initial, :iterations, :genetic_structure, :rank, :max_dense_cells],
+    :multivariate_repeatability => [:initial, :iterations, :max_dense_cells],
+    :random_regression => [:iterations],
+    :nongaussian => [:marginal, :iterations, :initial, :restart_check],
+)
+const _ROUTE_TARGETS = [:fit_animal_model, :henderson_mme, :metafounder, :sparse_reml, :ai_reml,
+    :repeatability, :two_effect, :multi_effect, :genomic, :single_step, :single_step_construct,
+    :metafounder_single_step, :snp_blup, :relmat, :precision, :multivariate,
+    :multivariate_repeatability, :random_regression, :nongaussian, :genetic_gllvm, :direct_maternal]
+_known_control_names() = sort!(String.(unique(vcat(collect(values(_HONOURED_KEYS))..., [:target, :julia_project]))))
+
+# An `engine_control` as a Dict{Symbol,Any}, with R's `hs_control()` checks: unknown names error.
+function _control_dict(ec)
+    d = Dict{Symbol,Any}()
+    ec === nothing && return d
+    for (k, v) in pairs(ec)
+        d[Symbol(k)] = v
+    end
+    known = Symbol.(_known_control_names())
+    unknown = sort!(String.(setdiff(collect(keys(d)), known)))
+    if !isempty(unknown)
+        many = length(unknown) > 1
+        _plain_error("`engine_control` name", many ? "s " : " ", join(string.("`", unknown, "`"), ", "),
+            many ? " are" : " is", " not recognised. A typo would fall back to the default and be ",
+            "ignored. Recognised names are ", join(string.("`", _known_control_names(), "`"), ", "), ".")
+    end
+    haskey(d, :max_dense_cells) && _validate_max_dense_cells(d[:max_dense_cells])
+    return d
+end
+
+# R: hs_engine_control_forwarding -- a key the target does not honour is an error naming it.
+function _check_honoured(ec::Dict{Symbol,Any}, target::Symbol)
+    honoured = _HONOURED_KEYS[target]
+    unsupported = sort!(String.(setdiff(collect(keys(ec)), vcat(honoured, [:target, :julia_project]))))
+    isempty(unsupported) && return
+    many = length(unsupported) > 1
+    _unsupported("`engine_control` key", many ? "s " : " ", join(string.("`", unsupported, "`"), ", "),
+        many ? " are" : " is", " not honoured by `target = \"", target, "\"`. ",
+        "Supported keys (besides `target`/`julia_project`): ",
+        isempty(honoured) ? "(none)" : join(string.("`", honoured, "`"), ", "), ".")
+end
+
+_ctl(ec, name, default) = haskey(ec, name) ? ec[name] : default
+
+# ---- R's validators -------------------------------------------------------------------
+
+function _validate_initial_variances(initial)
+    names_ = initial === nothing ? Symbol[] : Symbol.(collect(keys(initial)))
+    (:sigma_a2 in names_ && :sigma_e2 in names_) || _plain_error("`initial` must include `sigma_a2` and `sigma_e2`.")
+    a, e = Float64(initial[:sigma_a2]), Float64(initial[:sigma_e2])
+    (isfinite(a) && isfinite(e) && a > 0 && e > 0) || _plain_error("`initial` variance values must be positive and finite.")
+    return (sigma_a2 = a, sigma_e2 = e)
+end
+
+function _validate_skip_pev(x)
+    x isa Bool || _plain_error("`engine_control\$skip_pev_reliability` must be a single TRUE/FALSE value.")
+    return x
+end
+
+function _validate_iterations(x)
+    ok = x isa Real && !(x isa Bool) && isfinite(x) && x > 0 && x <= typemax(Int32) && x == floor(x)
+    ok || _plain_error("`iterations` must be a single positive integer.")
+    return Int(x)
+end
+
+function _validate_em_warmup(x)
+    ok = x isa Real && !(x isa Bool) && isfinite(x) && x >= 0 && x <= typemax(Int32) && x == floor(x)
+    ok || _plain_error("`em_warmup` must be a single non-negative integer.")
+    return Int(x)
+end
+
+function _validate_max_dense_cells(x)
+    v = x isa Real && !(x isa Bool) ? Float64(x) : NaN
+    (isfinite(v) && v == floor(v) && v > 0) ||
+        _plain_error("`engine_control\$max_dense_cells` must be a single positive integer.")
+    return v
+end
+
+function _validate_se_method(se_method)
+    s = Symbol(se_method)
+    s in (:ai, :observed) || _plain_error("`se_method` must be one of \"ai\", \"observed\".")
+    return s
+end
+
+# ---- payload access ---------------------------------------------------------------------
+
+_pget(p, k::Symbol) = p isa AbstractDict ? p[k] : getproperty(p, k)
+_phas(p, k::Symbol) = p isa AbstractDict ? haskey(p, k) : hasproperty(p, k)
+_parent_for_julia(x) = [(ismissing(v) || v === nothing || v == "") ? "0" : string(v) for v in x]
+_fixed_names(payload) = String.(_pget(_pget(payload, :metadata), :fixed_colnames))
+_sparse(Z) = Z isa SparseMatrixCSC ? Z : sparse(Z)
+
+# The pedigree numerator inverse and diag(A) = 1 + F that R builds on every pedigree route.
+function _pedigree_parts(payload)
+    pd = _pget(payload, :pedigree)
+    ped = normalize_pedigree(String.(_pget(pd, :id)), _parent_for_julia(_pget(pd, :sire)), _parent_for_julia(_pget(pd, :dam)))
+    return ped, pedigree_inverse(ped), 1 .+ inbreeding_coefficients(ped)
+end
+
+# ---- result building (R: hs_normalize_julia_result and friends) ----------------------------
+
+_table(pairs...) = NamedTuple(pairs)
+_named(names_, values_) = (names = String.(names_), values = Float64.(values_))
+_id_values(x) = (id = String.(x.ids), value = Float64.(x.values))
+_hasprop(x, k) = x isa NamedTuple ? haskey(x, k) : hasproperty(x, k)
+
+function _normalize_interval(hi)
+    se = _hasprop(hi, :se) ? Float64(hi.se) : missing
+    return (estimate = [Float64(hi.heritability)], lower = [Float64(hi.lower)], upper = [Float64(hi.upper)],
+            level = [Float64(hi.level)], se = Union{Missing,Float64}[se], method = [string(hi.method)])
+end
+
+_normalize_vc_se(s) = (component = ["animal", "residual"], se = [Float64(s.sigma_a2), Float64(s.sigma_e2)])
+
+function _normalize_vc_plot_data(pd)
+    term = string.(pd.term)
+    est = Float64.(pd.estimate)
+    length(term) == length(est) || return nothing
+    n = length(term)
+    out = (term = term, estimate = est)
+    for k in (:lo, :hi)
+        _hasprop(pd, k) && length(getfield(pd, k)) == n && (out = merge(out, NamedTuple{(k,)}((Float64.(getfield(pd, k)),))))
+    end
+    _hasprop(pd, :panel) && length(pd.panel) == n && (out = merge(out, (panel = string.(pd.panel),)))
+    _hasprop(pd, :interval_status) && (out = merge(out, (interval_status = string(pd.interval_status),)))
+    _hasprop(pd, :interval_method) && (out = merge(out, (interval_method = string(pd.interval_method),)))
+    return out
+end
+
+function _normalize_bv_plot_data(pd)
+    id = string.(pd.id)
+    value = Float64.(pd.value)
+    length(id) == length(value) || return nothing
+    n = length(id)
+    out = (id = id, value = value)
+    if _hasprop(pd, :trait) && length(pd.trait) == n
+        tr = string.(pd.trait)
+        u = unique(tr)
+        (length(u) == 1 && u[1] in ("1", "trait_1")) || (out = merge(out, (trait = tr,)))
+    end
+    _hasprop(pd, :pev) && length(pd.pev) == n && (out = merge(out, (pev = Float64.(pd.pev),)))
+    _hasprop(pd, :pev_scale) && (out = merge(out, (pev_scale = string(pd.pev_scale),)))
+    return out
+end
+
+# R: hs_normalize_julia_result. `raw` is the engine's result_payload (plus merged slots).
+function _normalize_result(raw::NamedTuple, payload)
+    fixed = Float64.(raw.fixed_effects)
+    fnames = _fixed_names(payload)
+    fixed_nv = length(fixed) == length(fnames) ? _named(fnames, fixed) : (names = nothing, values = fixed)
+    r = (
+        variance_components = (component = ["animal", "residual"],
+                               estimate = [Float64(raw.variance_components.sigma_a2), Float64(raw.variance_components.sigma_e2)]),
+        heritability = (term = ["animal"], estimate = [Float64(raw.heritability)]),
+        breeding_values = (id = String.(raw.breeding_values.ids), value = Float64.(raw.breeding_values.values)),
+        fixed_effects = fixed_nv,
+        random_effects = (animal = (id = String.(raw.random_effects.animal.ids), value = Float64.(raw.random_effects.animal.values)),),
+        loglik = Float64(raw.loglik),
+        df = Int(raw.df),
+        nobs = Int(raw.nobs),
+        predictions = NamedTuple{(Symbol(".fitted"),)}((Float64.(raw.predictions),)),
+        diagnostics = raw.diagnostics,
+        converged = raw.converged === true,
+    )
+    _hasprop(raw, :prediction_error_variance) && (r = merge(r, (prediction_error_variance = _id_values(raw.prediction_error_variance),)))
+    _hasprop(raw, :reliability) && (r = merge(r, (reliability = _id_values(raw.reliability),)))
+    _hasprop(raw, :heritability_interval) && (r = merge(r, (heritability_interval = _normalize_interval(raw.heritability_interval),)))
+    _hasprop(raw, :variance_component_se) && (r = merge(r, (variance_component_se = _normalize_vc_se(raw.variance_component_se),)))
+    _hasprop(raw, :heritability_se) && (r = merge(r, (heritability_se = Float64(raw.heritability_se),)))
+    if _hasprop(raw, :variance_components_plot_data)
+        pd = _normalize_vc_plot_data(raw.variance_components_plot_data)
+        pd === nothing || (r = merge(r, (variance_components_plot_data = pd,)))
+    end
+    if _hasprop(raw, :breeding_values_plot_data)
+        pd = _normalize_bv_plot_data(raw.breeding_values_plot_data)
+        pd === nothing || (r = merge(r, (breeding_values_plot_data = pd,)))
+    end
+    return r
+end
+
+# Engine post-fit calls run inside a `try` (R: hsq_bridge_errors): a failure is recorded under
+# the engine function's name, the slot stays absent, and one warning lists what failed.
+struct _BridgeErrors
+    errors::Dict{String,String}
+end
+_BridgeErrors() = _BridgeErrors(Dict{String,String}())
+function _guard(f, be::_BridgeErrors, name::AbstractString)
+    try
+        return f()
+    catch err
+        be.errors[String(name)] = sprint(showerror, err)
+        return nothing
+    end
+end
+function _bridge_warnings(be::_BridgeErrors)
+    isempty(be.errors) && return String[]
+    keys_ = sort!(collect(keys(be.errors)))
+    n = length(keys_)
+    lines = [string("  - ", k, "(): ", first(be.errors[k], 200)) for k in keys_]
+    return [string("The fit succeeded, but ", n, " post-fit ", n == 1 ? "quantity" : "quantities",
+        " could not be computed and ", n == 1 ? "is" : "are", " absent from the fit. The engine threw:\n",
+        join(lines, "\n"), "\nFull messages: attr(fit, \"bridge_errors\").")]
+end
+
+_with(nt::NamedTuple, k::Symbol, v) = merge(nt, NamedTuple{(k,)}((v,)))
+
+# Engine SE / interval slots merged into the result payload (R: hs_julia_merge_inference_slots).
+function _merge_inference(raw::NamedTuple, fit, se_method::Symbol, be::_BridgeErrors)
+    ikw = (information = se_method,)
+    hi = _guard(() -> heritability_interval(fit; ikw...), be, "heritability_interval")
+    hi === nothing || (raw = _with(raw, :heritability_interval, hi))
+    vcse = _guard(() -> variance_component_standard_errors(fit; ikw...), be, "variance_component_standard_errors")
+    vcse === nothing || (raw = _with(raw, :variance_component_se, vcse))
+    h2se = _guard(() -> heritability_standard_error(fit; ikw...), be, "heritability_standard_error")
+    h2se === nothing || (raw = _with(raw, :heritability_se, h2se))
+    return raw
+end
+
+# Plot data (R: hs_julia_attach_standard_plot_data); it takes no `information`, so it is :ai.
+function _attach_plot_data(raw::NamedTuple, fit, be::_BridgeErrors; breeding_values::Bool = true)
+    vcpd = _guard(() -> variance_components_plot_data(fit), be, "variance_components_plot_data")
+    vcpd === nothing || (raw = _with(raw, :variance_components_plot_data, vcpd))
+    if breeding_values
+        bvpd = _guard(() -> breeding_values_plot_data(fit), be, "breeding_values_plot_data")
+        bvpd === nothing || (raw = _with(raw, :breeding_values_plot_data, bvpd))
+    end
+    return raw
+end
+
+# R: hs_stamp_se_method -- recorded only when the result carries SEs or an interval.
+function _stamp_se_method(result::NamedTuple, se_method::Symbol)
+    has = haskey(result, :variance_component_se) || haskey(result, :heritability_se) || haskey(result, :heritability_interval)
+    has || return result
+    result = _with(result, :se_method, String(se_method))
+    return _with(result, :diagnostics, _with(result.diagnostics, :se_method, String(se_method)))
+end
+
+function _mark_skipped_pev(result::NamedTuple, skip::Bool)
+    skip || return result
+    return _with(result, :diagnostics, _with(result.diagnostics, :skip_pev_reliability, true))
+end
+
+# ---- the animal-model routes -------------------------------------------------------------------
+
+# fit_animal_model (R: hs_fit_julia_payload): dense ML/REML optimiser, no SEs.
+function _route_fit_animal_model(payload, ec)
+    initial = _validate_initial_variances(_ctl(ec, :initial, (sigma_a2 = 1.0, sigma_e2 = 1.0)))
+    skip = _validate_skip_pev(_ctl(ec, :skip_pev_reliability, false))
+    mdc = _validate_max_dense_cells(_ctl(ec, :max_dense_cells, 1e6))
+    be = _BridgeErrors()
+    ped, Ainv, rdiag = _pedigree_parts(payload)
+    fit = _julia_fit(_DENSE_ROUTE_HINT) do
+        fit_animal_model(Float64.(_pget(payload, :y)), Matrix{Float64}(_pget(payload, :X)), _sparse(_pget(payload, :Z)), Ainv;
+            ids = ped.ids, method = Symbol(_pget(payload, :method)), relationship_diag = rdiag,
+            initial = initial, max_dense_cells = Int(mdc))
+    end
+    raw = result_payload(fit; skip_pev_reliability = skip)
+    raw = _attach_plot_data(raw, fit, be; breeding_values = !skip)
+    result = _mark_skipped_pev(_normalize_result(raw, payload), skip)
+    spec = (method = String(_pget(payload, :method)), family = (family = String(_pget(payload, :family)), link = "identity"))
+    return (native = fit, result = result, spec = spec, warnings = _bridge_warnings(be))
+end
+
+# sparse_reml and ai_reml (R: hs_fit_julia_sparse_reml_payload / hs_fit_julia_ai_reml_payload).
+function _route_sparse_ai(payload, ec, se_method::Symbol, target::Symbol; default_iterations::Int)
+    initial = _validate_initial_variances(_ctl(ec, :initial, (sigma_a2 = 1.0, sigma_e2 = 1.0)))
+    skip = _validate_skip_pev(_ctl(ec, :skip_pev_reliability, false))
+    iterations = _validate_iterations(_ctl(ec, :iterations, default_iterations))
+    em = target === :ai_reml ? _validate_em_warmup(_ctl(ec, :em_warmup, 0)) : 0
+    be = _BridgeErrors()
+    ped, Ainv, rdiag = _pedigree_parts(payload)
+    fit = _julia_fit(_DENSE_SCALE_HINT) do
+        spec = animal_model_spec(Float64.(_pget(payload, :y)), Matrix{Float64}(_pget(payload, :X)), _sparse(_pget(payload, :Z)), Ainv;
+            ids = ped.ids, method = :REML, relationship_diag = rdiag)
+        target === :ai_reml ? fit_ai_reml(spec; initial = initial, iterations = iterations, em_warmup = em) :
+                              fit_sparse_reml(spec; initial = initial, iterations = iterations)
+    end
+    raw = result_payload(fit; skip_pev_reliability = skip)
+    raw = _merge_inference(raw, fit, se_method, be)
+    raw = _attach_plot_data(raw, fit, be; breeding_values = !skip)
+    result = _normalize_result(raw, payload)
+    result = _with(result, :diagnostics, _with(result.diagnostics, :variance_components,
+        target === :ai_reml ? "estimated_ai_reml" : "estimated_sparse_reml"))
+    result = _mark_skipped_pev(_stamp_se_method(result, se_method), skip)
+    spec = (method = "REML", family = (family = String(_pget(payload, :family)), link = "identity"), target = String(target))
+    return (native = fit, result = result, spec = spec, warnings = _bridge_warnings(be))
+end
+
+# ---- fit_payload ------------------------------------------------------------------------------------
+
+"""
+    fit_payload(payload, target::Symbol; engine_control = (;), se_method = :ai)
+        -> (native, result, spec, warnings)
+
+Send a parsed model to the engine call R would make for `target` and return R's result list.
+`target = :fit` is R's default engine (`engine = "fit"`): the AI-REML animal model with
+100 iterations. Unknown or unused `engine_control` keys are errors that list the valid ones.
+`native` is the engine's own fit object; `result` has the keys, labels and column order of R's
+`fit\$result`; `warnings` are the texts R would warn with.
+"""
+function fit_payload(payload, target::Symbol; engine_control = (;), se_method = :ai)
+    se = _validate_se_method(se_method)
+    ec = _control_dict(engine_control)
+    if target === :fit
+        ignored = [k for k in (:target, :variance_components) if haskey(ec, k)]
+        isempty(ignored) || _plain_error("`engine = \"fit\"` does not use `engine_control` ",
+            join(string.("`", ignored, "`"), ", "), ". The default path fits by AI-REML (or the dense multivariate ",
+            "fitter for `cbind()`) and would ignore that key. Use `engine = \"julia\"` to set `target` or ",
+            "`variance_components`, or omit it.")
+        return _route_sparse_ai(payload, ec, se, :ai_reml; default_iterations = 100)
+    end
+    target in _ROUTE_TARGETS || _unsupported("`engine_control\$target` must be one of ",
+        join(string.("\"", _ROUTE_TARGETS, "\""), ", "), ".")
+    _check_honoured(ec, target)
+    target === :fit_animal_model && return _route_fit_animal_model(payload, ec)
+    target === :sparse_reml && return _route_sparse_ai(payload, ec, se, :sparse_reml; default_iterations = 1000)
+    target === :ai_reml && return _route_sparse_ai(payload, ec, se, :ai_reml; default_iterations = 100)
+    _unsupported("target `", target, "` is not routed yet.")
+end
+
+# ---- resolve_target ---------------------------------------------------------------------------------
+
+# Which targets fit a second random effect (R: hs_effect_targets).
+const _EFFECT_TARGETS = Dict{Symbol,Vector{Symbol}}(
+    :permanent => [:repeatability, :multivariate_repeatability], :common_env => [:two_effect],
+    :maternal_genetic => [:two_effect, :direct_maternal], :iid_effects => [:multi_effect],
+    :metafounder => [:metafounder], :genomic => [:genomic, :snp_blup],
+    :single_step => [:single_step, :single_step_construct, :metafounder_single_step],
+    :relmat => [:relmat], :precision => [:precision])
+
+_nt(x, k, default) = x === nothing ? default : (_hasprop(x, k) ? getproperty(x, k) : default)
+
+"""
+    resolve_target(spec_summary, control) -> Symbol
+
+Pick the engine target as R does. `spec_summary` has `random` (effect names, `:animal` first),
+`multivariate`, `random_regression`, `family` and `reml`. `control` has `engine` ("fit" or "julia"),
+`engine_control` and `se_method`. `engine = "fit"` gives `:fit`. With `engine = "julia"`, an
+explicit `target` wins; else R's default `:fit_animal_model` where it fits; else the one valid
+target; else an error listing the choices.
+"""
+function resolve_target(spec_summary, control)
+    engine = String(_nt(control, :engine, "fit"))
+    ec = _control_dict(_nt(control, :engine_control, nothing))
+    random = Symbol.(collect(_nt(spec_summary, :random, [:animal])))
+    extra = setdiff(random, [:animal])
+    mv = _nt(spec_summary, :multivariate, false) === true
+    rr = _nt(spec_summary, :random_regression, false) === true
+    family = String(_nt(spec_summary, :family, "gaussian"))
+    reml = _nt(spec_summary, :reml, true) === true
+    permanent = :permanent in random
+    if engine == "fit"
+        for k in (:target, :variance_components)
+            haskey(ec, k) && _plain_error("`engine = \"fit\"` does not use `engine_control` `", k, "`. ",
+                "The default path fits by AI-REML (or the dense multivariate fitter for `cbind()`) and would ",
+                "ignore that key. Use `engine = \"julia\"` to set `target` or `variance_components`, or omit it.")
+        end
+        rr && _unsupported("An `animal(rr(...) | id)` term needs `target = \"random_regression\"` with `engine = \"julia\"`.")
+        reml || _unsupported("The v0.1 default fit path estimates variance components by REML ",
+            "(average-information REML). ML estimation (`REML = FALSE`) is not yet implemented on the fit path; use `REML = TRUE` (the default).")
+        if !isempty(extra) && !(mv && permanent)
+            _unsupported("The `", extra[1], "` model is experimental and opt-in; the default `engine = \"fit\"` ",
+                "path fits the single-effect Gaussian animal model only. Use `engine = \"julia\"` with `target = \"",
+                _EFFECT_TARGETS[extra[1]][1], "\"`.")
+        end
+        return :fit
+    end
+    engine == "julia" || _plain_error("`engine` must be \"fit\", \"julia\" or \"validate\".")
+    explicit = haskey(ec, :target)
+    if explicit
+        t = ec[:target]
+        (t isa AbstractString && !ismissing(t)) || _plain_error("`engine_control\$target` must be a single string.")
+        t in ("matrix_free", "matrix_free_reml", "matfree", "matrix_free_mc_em_reml") &&
+            _unsupported("`engine_control\$target = \"", t, "\"` is not an R bridge target. HSquared.jl `fit_matrix_free_reml` ",
+                "(V1-MATFREE-REML) stays engine-only for experimental 0.9.0. Closest live R paths: `target = \"ai_reml\"` / ",
+                "`\"sparse_reml\"` for the univariate animal model, or `target = \"multi_effect\"` / `\"repeatability\"` ",
+                "with `scale_method = \"auto\"` for the related experimental large-scale Monte-Carlo route. public_covered_count stays 7.")
+        Symbol(t) in _ROUTE_TARGETS || _unsupported("`engine_control\$target` must be one of ",
+            join(string.("\"", _ROUTE_TARGETS, "\""), ", "), ".")
+        target = Symbol(t)
+    else
+        target = _default_target(extra, mv, rr, family, permanent)
+    end
+    # R: a multivariate response with the animal-model target auto-selects the multivariate target.
+    if mv && target === :fit_animal_model
+        target = permanent ? :multivariate_repeatability : :multivariate
+    end
+    mv && permanent && target === :multivariate && (target = :multivariate_repeatability)
+    if mv && !(target in (:multivariate, :multivariate_repeatability))
+        _unsupported("A `cbind(...)` multivariate response requires the multivariate Julia engine path; the `", target,
+            "` target fits a univariate response.")
+    end
+    if target in (:multivariate, :multivariate_repeatability) && !mv
+        _unsupported("`target = \"", target, "\"` requires a `cbind(trait1, trait2, ...)` response with `animal(1 | id, pedigree = ped)`.")
+    end
+    target === :multivariate_repeatability && !permanent &&
+        _unsupported("`target = \"multivariate_repeatability\"` requires `cbind(...) ~ ... + animal(1 | id, pedigree = ped) + permanent(1 | id)`.")
+    rr && target !== :random_regression && _unsupported("An `animal(rr(...) | id)` random-regression term requires the opt-in ",
+        "`target = \"random_regression\"` Julia engine path. The `", target, "` target fits a random-intercept response.")
+    target === :random_regression && !rr && _unsupported("`target = \"random_regression\"` requires an ",
+        "`animal(rr(covariate, order = k) | id, pedigree = ped)` term in the formula.")
+    supplied = target === :snp_blup && haskey(ec, :variance_components) && ec[:variance_components] !== nothing
+    exempt = target in (:henderson_mme, :metafounder) || supplied
+    reml || exempt || _unsupported("ML estimation (`REML = FALSE`) is not implemented; the v0.1 fit path estimates variance components by REML. Use `REML = TRUE`.")
+    if !isempty(extra)
+        allowed = _EFFECT_TARGETS[extra[1]]
+        target in allowed || _unsupported("The formula has a ", extra[1] === :iid_effects ? "bare `(1 | group)` i.i.d. random" : string("`", extra[1], "(...)`"),
+            " term, so it needs `target = \"", allowed[1], "\"`", length(allowed) > 1 ? string(" (or \"", allowed[2], "\")") : "",
+            ". The `", target, "` target fits the single additive-genetic effect only.")
+    end
+    _check_honoured(ec, target)
+    return target
+end
+
+# No explicit target: R's default `fit_animal_model` where the model allows it, else the one
+# target that does, else an error listing the choices.
+function _default_target(extra, mv, rr, family, permanent)
+    mv && return permanent ? :multivariate_repeatability : :multivariate
+    rr && return :random_regression
+    family == "gaussian" || return :nongaussian
+    isempty(extra) && return :fit_animal_model
+    choices = _EFFECT_TARGETS[extra[1]]
+    mv || (choices = filter(!=(:multivariate_repeatability), choices))
+    length(choices) == 1 && return choices[1]
+    _unsupported("The `", extra[1], "` model can be fitted by more than one target: ",
+        join(string.("\"", choices, "\""), ", "), ". Set `engine_control = list(target = ...)` to choose one.")
+end
