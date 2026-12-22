@@ -184,6 +184,31 @@ DATA$ng <- simulate_ng(20262101L)
 DATA$ng_big <- simulate_ng(20262103L, sigma_a2 = 1.5, n = 240L, n_founders = 60L)
 DATA$ng_boundary <- simulate_ng(20262102L, sigma_a2 = 1e-8)
 
+# Direct-maternal data with a real maternal-genetic effect: 8 sires, 24 dams, many offspring per dam, so the
+# direct, maternal and covariance parts all have curvature (the repeated-record data above leave the covariance flat).
+simulate_dm <- function(seed, n_sire = 8L, n_dam = 24L, per_dam = 7L, sa = 0.8, sm = 0.5, rdm = -0.3, se = 0.6) {
+  set.seed(seed)
+  nf <- n_sire + n_dam; nk <- n_dam * per_dam; n <- nf + nk
+  ids <- sprintf("a%03d", seq_len(n))
+  sire <- dam <- rep(NA_character_, n)
+  par <- rep(seq_len(n_dam), each = per_dam)
+  sire[(nf + 1L):n] <- ids[sample.int(n_sire, nk, TRUE)]
+  dam[(nf + 1L):n] <- ids[n_sire + par]
+  Gm <- matrix(c(sa, rdm * sqrt(sa * sm), rdm * sqrt(sa * sm), sm), 2)
+  Lg <- t(chol(Gm)); A <- M <- numeric(n)
+  for (i in seq_len(n)) {
+    if (i <= nf) { v <- Lg %*% rnorm(2) }
+    else { v <- 0.5 * c(A[match(sire[i], ids)] + A[match(dam[i], ids)], M[match(sire[i], ids)] + M[match(dam[i], ids)]) + sqrt(0.5) * Lg %*% rnorm(2) }
+    A[i] <- v[1]; M[i] <- v[2]
+  }
+  sex <- factor(sample(c("f", "m"), n, TRUE), levels = c("f", "m"))
+  y <- 10 + 1.0 * (sex == "m") + A + ifelse(is.na(dam), 0, M[match(dam, ids)]) + rnorm(n, 0, sqrt(se))
+  list(data = data.frame(id = ids, y = round(y, 6), sex = sex, dam = ifelse(is.na(dam), ids[n_sire + 1L], dam), stringsAsFactors = FALSE),
+       pedigree = data.frame(id = ids, sire = sire, dam = dam, stringsAsFactors = FALSE))
+}
+DATA$dm <- simulate_dm(20262201L)
+DATA$dm_boundary <- simulate_dm(20262202L, sm = 1e-8, rdm = 0)
+
 CASES <- list()
 add_case <- function(target, case, data, control, formula = "y ~ sex + animal(1 | id, pedigree = ped)",
                      family = "gaussian", REML = TRUE) {
@@ -245,9 +270,12 @@ add_case("multi_effect", "auto", "rep", ctl("julia", "multi_effect", scale_metho
 add_case("multi_effect", "initial", "rep", ctl("julia", "multi_effect", initial = c(0.5, 0.5, 0.5, 0.5)), formula = F_IID2)
 add_case("multi_effect", "bad_key", "rep", ctl("julia", "multi_effect", max_dense_cells = 10), formula = F_IID)
 add_case("multi_effect", "bad_initial", "rep", ctl("julia", "multi_effect", initial = c(1, 1)), formula = F_IID2)
-add_case("direct_maternal", "interior", "rep", ctl("julia", "direct_maternal"), formula = F_MAT)
-add_case("direct_maternal", "boundary", "rep_boundary", ctl("julia", "direct_maternal"), formula = F_MAT)
-add_case("direct_maternal", "iterations_1", "rep", ctl("julia", "direct_maternal", iterations = 1L), formula = F_MAT)
+add_case("direct_maternal", "interior", "dm", ctl("julia", "direct_maternal"), formula = F_MAT)
+add_case("direct_maternal", "boundary", "dm_boundary", ctl("julia", "direct_maternal"), formula = F_MAT)
+# The start value carries a clearly non-zero direct-maternal covariance: the engine's finite-difference step is
+# relative to each component, so a start near zero (the default) makes the covariance step tiny and the SEs
+# round-off limited (1e-2 relative, differs between Julia 1.10 and 1.13).
+add_case("direct_maternal", "iterations_1", "dm", ctl("julia", "direct_maternal", iterations = 1L, initial = list(G_dm = matrix(c(0.8, -0.2, -0.2, 0.5), 2), sigma_e2 = 0.6)), formula = F_MAT)
 add_case("direct_maternal", "bad_key", "rep", ctl("julia", "direct_maternal", scale_method = "auto"), formula = F_MAT)
 
 # --- group 3: relationship targets -------------------------------------------------------------
