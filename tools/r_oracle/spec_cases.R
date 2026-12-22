@@ -18,8 +18,8 @@ out_path <- if (length(args) >= 2L) args[[2L]] else "test/fixtures/r_oracle/spec
 
 suppressMessages(pkgload::load_all(r_repo, quiet = TRUE))
 # String sorting (factor levels of character columns) depends on the locale;
-# the Julia builder sorts like the C locale, so the oracle runs in it.
-invisible(Sys.setlocale("LC_COLLATE", "C"))
+# the Julia builder sorts like an ordinary English session, so the oracle runs in one.
+stopifnot(nzchar(Sys.setlocale("LC_COLLATE", "en_US.UTF-8")), capabilities("ICU"))
 
 r_commit <- system2("git", c("-C", r_repo, "rev-parse", "HEAD"), stdout = TRUE)
 

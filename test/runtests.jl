@@ -10,7 +10,6 @@ using JSON3   # P0.5 payload-v2 cross-lane parity testset
 
 include(joinpath(@__DIR__, "..", "comparator", "prepare_blupf90_multitrait.jl"))
 include("test_selinv_trace_contracts.jl")
-include("test_parity_spec.jl")
 include("test_pedigree_inbred_known_parent.jl")
 include("test_ordered_probit_cutpoint_rails.jl")
 include("test_ai_reml_em_warmup_posdef.jl")
@@ -36,12 +35,15 @@ include("test_issue_416_sibling_fitters_warning.jl")
 include("test_issue_407_docs_note.jl")
 include("test_issue_412_monotone_ai_reml.jl")
 include("test_issue_275_mixedmodels_surface.jl")
-include("test_r_oracle_files.jl")  # R answer files for the R-like API: every file present, hashes match
-include("test_hs_formula.jl")
-include("test_hs_gwas.jl")
-include("test_hs_results.jl")
-include("test_hs_route.jl")
-include("test_hs_end_to_end.jl")  # R formula text to every result, against R
+
+# The R-like API, each file in its own module so its helpers stay out of the tests below.
+for file in ("test_r_oracle_files", "test_parity_spec", "test_hs_formula", "test_hs_gwas",
+             "test_hs_results", "test_hs_route", "test_hs_end_to_end")
+    sandbox = Module(Symbol(file))
+    Core.eval(sandbox, :(include(path) = Base.include($sandbox, path)))
+    Core.eval(sandbox, :(using HSquared, Test, LinearAlgebra, SparseArrays, Random, Statistics))
+    Base.include(sandbox, joinpath(@__DIR__, file * ".jl"))
+end
 
 # dense NRM helper lives in src now: HSquared._numerator_relationship (src/pedigree.jl)
 

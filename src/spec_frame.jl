@@ -12,6 +12,23 @@ _spec_warn(class::Symbol, parts...) = @warn string(parts...) _class = class
 
 # ------------------------------------------------------ factors and matrices
 
+# R's factor() orders text levels by the session's language, not by character
+# code: "a" "A" "b" "B", not "A" "B" "a" "b". This follows the usual (ICU)
+# order of an English session: punctuation, digits, then letters; accents, then
+# lower before upper case, only break ties. An R session in the C locale differs.
+const _COLLATION_PUNCTUATION = "_-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~\$"
+function _collation_key(label::String)
+    # Letters with their accents removed, then the accents, then the case.
+    plain = Base.Unicode.normalize(label; stripmark = true)
+    primary = map(collect(lowercase(plain))) do c
+        isspace(c) && return (0, 0)
+        p = findfirst(c, _COLLATION_PUNCTUATION)
+        return p !== nothing ? (1, p) : isdigit(c) ? (2, Int(c)) : (3, Int(c))
+    end
+    accents = [Int(c) for c in lowercase(label)]
+    return (primary, accents, [isuppercase(c) for c in plain], label)
+end
+
 """
     HSFactor(values; levels = nothing, ordered = false)
 
@@ -31,7 +48,7 @@ end
 
 function HSFactor(values::AbstractVector; levels = nothing, ordered::Bool = false)
     labels = [ismissing(v) ? missing : string(v) for v in values]
-    lv = levels === nothing ? sort!(unique(String[v for v in labels if !ismissing(v)])) : String[string(l) for l in levels]
+    lv = levels === nothing ? sort!(unique(String[v for v in labels if !ismissing(v)]); by = _collation_key) : String[string(l) for l in levels]
     length(unique(lv)) == length(lv) || _stop("factor levels must be unique")
     idx = Dict(l => i for (i, l) in enumerate(lv))
     codes = [ismissing(v) ? 0 : get(idx, v, 0) for v in labels]

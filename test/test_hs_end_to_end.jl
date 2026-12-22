@@ -170,3 +170,11 @@ end
     @test length(first(values(scan.columns))) == 4
     @test any(c -> c isa AbstractVector{<:Real} && c ≈ direct.effects, values(scan.columns))
 end
+
+@testset "text factor levels are in R's order" begin
+    levels = String.(JSON3.read(read(r_oracle_path("collation", "levels.json"), String)).levels)
+    @test length(levels) >= 400
+    @test HSquared.HSFactor(reverse(levels)).levels == levels
+    @test sort(levels) != levels          # plain character order is a different answer
+    @test HSquared.HSFactor(["b", "A", "a", "B"]).levels == ["a", "A", "b", "B"]
+end
