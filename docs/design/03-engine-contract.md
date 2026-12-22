@@ -81,8 +81,9 @@ relationship/precision specs, or fitted models.
 `formula_status()` is a Julia-local, 20-row engine-term diagnostic with columns
 `term`, `category`, `phase`, `syntax_status`, `fitting_status`, and
 `current_behavior`. The R package owns public formula parsing and its status
-table has a broader inventory. Julia has no formula parser, so these rows do
-not mirror R syntax or report end-to-end R availability. Bounded Gaussian FA
+table has a broader inventory. R defines the formula grammar and Julia mirrors
+it through `hsquared(@hs(...), data)`, an experimental interface. A `parsed` row
+works there; it does not report end-to-end R availability. Bounded Gaussian FA
 and genetic GLLVM fits use separate expert-control routes; they are not
 activated by formula terms. See `validation_status()` and the capability
 records for their exact limits.

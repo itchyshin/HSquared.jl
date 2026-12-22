@@ -5,14 +5,14 @@ using Test
 
 @testset "validation_status_counts audited tally (HJ1)" begin
     # Pinned counts must match `tools/gen_status_json.jl` → `tools/status_cache.json`
-    # (refreshed from `validation_status()` on 2026-09-04). Update this test whenever
+    # (refreshed from `validation_status()` on 2026-12-22). Update this test whenever
     # `VALIDATION_STATUS_DATA` gains rows or changes status labels.
     ct = HSquared.validation_status_counts()
-    @test ct.rows == 56
+    @test ct.rows == 57
     @test ct.covered == 15
     @test ct.covered_external == 3
     @test ct.covered_incl_external == 18
-    @test ct.partial == 37
+    @test ct.partial == 38
     @test ct.planned == 1
     @test ct.covered + ct.covered_external + ct.partial + ct.planned == ct.rows
 

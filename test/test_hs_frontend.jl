@@ -69,3 +69,19 @@ end
     @test fit.bridge_errors isa Dict{String,String}
     @test isempty(fit.bridge_errors) == !any(w -> occursin("fit.bridge_errors", w), fit.warnings)
 end
+
+@testset "every spelling formula_status() calls parsed is accepted" begin
+    text = [row.term for row in formula_status() if row.syntax_status == "parsed"]
+    d = (; dat..., group = repeat(["g1", "g2", "g3"], 4), dam = repeat(["a3", "a4", "a8"], 4), y = Float64.(dat.y))
+    K = HSMatrix([i == j ? 1.0 : 0.0 for i in 1:12, j in 1:12]; rownames = ids, colnames = ids)
+    Q = Ginv = Hinv = K
+    parse_term(t) = HSquared.eval(Meta.parse("(ped, K, Q, Ginv, Hinv) -> hs" * repr("y ~ 1 + " * t)))
+    needs_animal(t) = any(startswith(t, p) for p in ("permanent", "common_env", "maternal_genetic"))
+    for t in text
+        full = needs_animal(t) ? "animal(1 | id, pedigree = ped) + " * t : t
+        f = Base.invokelatest(parse_term(full), ped, K, Q, Ginv, Hinv)
+        spec = quietly(() -> hsquared(f, d; control = hs_control(engine = "validate")))
+        @test spec isa HSquared.HSModelSpec
+    end
+    @test length(text) == 8
+end

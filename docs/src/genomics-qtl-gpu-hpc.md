@@ -164,7 +164,7 @@ Maternal, paternal, and common-environment model:
 fit <- hsquared(
   y ~ sex + age +
     animal(1 | id, pedigree = ped) +
-    maternal_genetic(1 | dam, pedigree = ped) +
+    maternal_genetic(1 | dam) +
     maternal_env(1 | dam) +
     paternal_genetic(1 | sire, pedigree = ped) +
     paternal_env(1 | sire) +
