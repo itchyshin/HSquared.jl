@@ -158,3 +158,24 @@ hsquared(::Any, args...; kwargs...) = throw(HSquaredError(:error,
 for f in (:evolvability, :conditional_evolvability, :autonomy, :respondability, :variance_along_gradient)
     @eval $f(fit::HSquaredFit) = $f(fit, nothing)
 end
+
+# What gwas() reads from a fit (R: object$payload and object$result).
+function gwas_inputs(fit::HSquaredFit)
+    p, r = fit.payload, fit.result
+    vc = get(r, :variance_components, nothing)
+    column(name) = vc isa HSTable ? last(only(c for c in getfield(vc, :columns) if first(c) === name)) : nothing
+    pedigree = _field(p, :pedigree)
+    return gwas_inputs((
+        family = _field(p, :family), converged = get(r, :converged, nothing),
+        optimizer_status = _field(get(r, :diagnostics, nothing), :optimizer_status),
+        y = _field(p, :y), X = _field(p, :X), Z = _field(p, :Z), ids = _field(p, :ids),
+        sire = _field(pedigree, :sire), dam = _field(pedigree, :dam),
+        components = column(:component), estimates = column(:estimate),
+    ))
+end
+
+# R refuses an unsuitable fit before it notices that the markers are missing.
+function gwas(fit::HSquaredFit)
+    _validate_gwas_fit(gwas_inputs(fit))
+    throw(HSquaredError("`gwas()` needs a marker matrix: `gwas(fit, markers; rownames = ids)`."))
+end

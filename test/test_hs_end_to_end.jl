@@ -112,9 +112,7 @@ const HS_E2E_ELSEWHERE = ("autoplot", "plot", "print", "summary")
         got = try (value = getfield(HSquared, name)(fit),) catch e; e end
         if w.outcome == "error"
             got isa Exception || push!(problems, "$name(): returned a value, R stops")
-            # A required argument left out is a MethodError in Julia; R says "is missing, with no default".
-            left_out = got isa MethodError && occursin("is missing, with no default", w.error.message)
-            !left_out && got isa Union{MethodError,UndefVarError,KeyError} && push!(problems, "$name(): $(typeof(got)) instead of R's message")
+            got isa Union{MethodError,UndefVarError,KeyError} && push!(problems, "$name(): $(typeof(got)) instead of R's message")
         elseif got isa Exception
             push!(problems, "$name(): $(first(sprint(showerror, got), 160))")
         else
@@ -152,4 +150,22 @@ end
     @test !isempty(check(shuffled, :variance_components))
     releveled = hsquared(formula, merge(dat, (sex = HSquared.HSFactor(String.(string.(dat.sex)); levels = ["m", "f"]),)))
     @test !isempty(check(releveled, :fixed_effects))
+end
+
+@testset "gwas() on a fit made from a formula" begin
+    d = HSEndToEnd.data("sim200")
+    ped, dat = HSEndToEnd.table(d.pedigree), HSEndToEnd.table(d.data)
+    fit = hsquared(@hs(y ~ sex + age + animal(1 | id, pedigree = ped)), dat)
+    ids = fit.payload.ids
+    M = Float64[(i^2 * (j + 3) + 5i * j + i ÷ 7) % 11 % 3 for i in eachindex(ids), j in 1:4]
+    scan = gwas(fit, M; rownames = ids)
+    # Row order must not matter: rows are matched to the pedigree by name.
+    @test gwas(fit, M[end:-1:1, :]; rownames = reverse(ids)).columns == scan.columns
+    vc = fit.result[:variance_components]
+    estimate = last(only(filter(c -> first(c) == :estimate, getfield(vc, :columns))))
+    marked = [findfirst(>(0), row) for row in eachrow(fit.payload.Z)]
+    direct = HSquared.mixed_model_marker_scan(fit.payload.y, fit.payload.X, fit.payload.Z,
+        HSquared.pedigree_inverse(HSquared.normalize_pedigree(ped.id, ped.sire, ped.dam)), M[marked, :], estimate[1], estimate[2])
+    @test length(first(values(scan.columns))) == 4
+    @test any(c -> c isa AbstractVector{<:Real} && c ≈ direct.effects, values(scan.columns))
 end
