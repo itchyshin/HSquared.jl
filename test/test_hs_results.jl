@@ -562,6 +562,33 @@ end
     @test !isempty(msgs)
 end
 
+@testset "R's argument forms" begin
+    mv = fit_from_file("multivariate")
+    t = size(mv.result[:genetic_covariance], 1)
+    d = Float64.(1:t)
+    message(f) = try f(); "no error" catch e; e isa HSquaredError ? sprint(showerror, e) : string(typeof(e)) end
+    family = (evolvability, respondability, conditional_evolvability, autonomy, variance_along_gradient)
+    for f in family
+        @test f(mv; direction = d) == f(mv, d)                               # by name, as in R
+        # R: is.numeric(c(TRUE, FALSE)) is FALSE; c(1, NA) is numeric but not finite
+        @test occursin("numeric vector with one entry per trait (length $t)", message(() -> f(mv, isodd.(1:t))))
+        @test occursin("only finite values", message(() -> f(mv, [missing; ones(t - 1)])))
+    end
+    # R uses isTRUE(normalize): anything but TRUE leaves the direction as given
+    raw = variance_along_gradient(mv, d; normalize = false)
+    @test raw != variance_along_gradient(mv, d)
+    @test all(variance_along_gradient(mv, d; normalize = v) == raw for v in (missing, 1, "yes"))
+
+    # refusals keep R's guidance whatever else is passed
+    fit = fit_from_file("default")
+    @test message(() -> confint(fit, "animal")) == message(() -> confint(fit; level = 0.9)) == message(() -> confint(fit))
+    @test message(() -> vcov(fit, 1)) == message(() -> vcov(fit; x = 1)) == message(() -> vcov(fit))
+    @test message(() -> profile(fit, "animal")) == message(() -> profile(fit))
+    @test message(() -> anova(fit, fit; test = "Chisq")) == message(() -> anova(fit))
+    @test occursin("Validated confidence intervals", message(() -> confint(fit)))
+    @test occursin("requires every model to be an `hsquared_fit`", message(() -> AIC(fit, 5)))
+end
+
 @testset "coverage: function x target" begin
     println()
     println("Coverage of the R extractors by the oracle (comparisons on live targets and derived cases):")

@@ -368,10 +368,14 @@ function _fit_genetic_G(fit::HSquaredFit; require_pd = false)
     G
 end
 
+# R's is.numeric(): numbers (missing allowed), but not logical values.
+_is_numeric_direction(d) = d isa AbstractVector && nonmissingtype(eltype(d)) <: Real && !(nonmissingtype(eltype(d)) <: Bool)
+_all_finite(d) = all(x -> !ismissing(x) && isfinite(x), d)
+
 function _normalize_direction(direction, t)
-    (direction isa AbstractVector{<:Real} && length(direction) == t) ||
+    (_is_numeric_direction(direction) && length(direction) == t) ||
         _fit_stop("`direction` must be a numeric vector with one entry per trait (length ", t, ").")
-    all(isfinite, direction) || _fit_stop("`direction` must contain only finite values.")
+    _all_finite(direction) || _fit_stop("`direction` must contain only finite values.")
     scale = maximum(abs, direction)
     scale <= 0 && _fit_stop("`direction` must be a nonzero direction.")
     s = Float64.(direction) ./ scale
@@ -421,13 +425,13 @@ function g_max(fit::HSquaredFit)
     e = _g_eigen(_fit_genetic_G(fit))
     HSList(:eigenvalue => e.values[1], :eigenvector => e.vectors[:, 1])
 end
-function variance_along_gradient(fit::HSquaredFit, direction; normalize::Bool = true)
+function variance_along_gradient(fit::HSquaredFit, direction; normalize = true)
     G = _fit_genetic_G(fit)
     t = size(G, 1)
-    if normalize
+    if normalize === true                 # R: isTRUE(normalize)
         b = _normalize_direction(direction, t)
     else
-        (direction isa AbstractVector{<:Real} && length(direction) == t && all(isfinite, direction)) ||
+        (_is_numeric_direction(direction) && length(direction) == t && _all_finite(direction)) ||
             _fit_stop("`direction` must be a finite numeric vector with one entry per trait (length ", t, ").")
         b = Float64.(direction)
     end
@@ -794,6 +798,8 @@ function AIC(fit::HSquaredFit, others::HSquaredFit...; k::Real = 2)
     length(fits) == 1 && return r.value[1]
     HSTable(:df => r.df, :AIC => r.value; rownames = ["model$i" for i in eachindex(fits)])
 end
+AIC(fit::HSquaredFit, others...; k = 2) = _fit_stop("AIC comparison through `hsquared_fit` requires every model to be an ",
+    "`hsquared_fit` object with a checked likelihood convention.")
 aic(fit::HSquaredFit; k::Real = 2) = AIC(fit; k)
 
 """
@@ -834,13 +840,14 @@ function _interval_sibling_hint(fit::HSquaredFit)
     "Experimental `heritability_interval()` and `variance_component_standard_errors()` exist when the engine returned those fields; they are not coverage-calibrated."
 end
 
-confint(fit::HSquaredFit; parm = nothing, level = 0.95) = _fit_stop("Validated confidence intervals for `hsquared_fit` quantities are not implemented. ",
+# Any further arguments get the same refusal, as in R.
+confint(fit::HSquaredFit, args...; kwargs...) = _fit_stop("Validated confidence intervals for `hsquared_fit` quantities are not implemented. ",
     _interval_sibling_hint(fit), " Point estimates remain `variance_components()`, `heritability()`, and `fit_diagnostics()`.")
-vcov(fit::HSquaredFit) = _fit_stop("A validated estimator variance-covariance matrix is not implemented for `hsquared_fit` objects. ",
+vcov(fit::HSquaredFit, args...; kwargs...) = _fit_stop("A validated estimator variance-covariance matrix is not implemented for `hsquared_fit` objects. ",
     _interval_sibling_hint(fit))
-profile(fit::HSquaredFit; kwargs...) = _fit_stop("Profile-likelihood intervals for `hsquared_fit` objects are planned, not implemented. ",
+profile(fit::HSquaredFit, args...; kwargs...) = _fit_stop("Profile-likelihood intervals for `hsquared_fit` objects are planned, not implemented. ",
     "v0.1 reports point estimates and convergence diagnostics only.")
-anova(fit::HSquaredFit, others...) = _fit_stop("Likelihood-ratio / ANOVA comparison for `hsquared_fit` objects is planned, not implemented. ",
+anova(fit::HSquaredFit, others...; kwargs...) = _fit_stop("Likelihood-ratio / ANOVA comparison for `hsquared_fit` objects is planned, not implemented. ",
     "v0.1 exposes `logLik()` and `AIC()` for converged fits, but does not yet validate LRT guidance.")
 
 # ---------------------------------------------------------------------------

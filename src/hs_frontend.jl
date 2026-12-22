@@ -154,9 +154,10 @@ hsquared(::Any, args...; kwargs...) = throw(HSquaredError(:error,
     "`hs\"y ~ sex + animal(1 | id, pedigree = ped)\"`."))
 
 # R checks for a multivariate fit before it notices a missing direction, so
-# these answer a one-argument call with R's guidance.
+# these answer a one-argument call with R's guidance. `direction` may also be
+# given by name, as in R.
 for f in (:evolvability, :conditional_evolvability, :autonomy, :respondability, :variance_along_gradient)
-    @eval $f(fit::HSquaredFit) = $f(fit, nothing)
+    @eval $f(fit::HSquaredFit; direction = nothing, kwargs...) = $f(fit, direction; kwargs...)
 end
 
 # What gwas() reads from a fit (R: object$payload and object$result).

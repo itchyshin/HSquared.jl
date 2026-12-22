@@ -1,5 +1,8 @@
 # Help text for the R-named result functions in hs_extractors.jl. Wording follows
 # the matching R help pages, including their cautions.
+#
+# One deliberate difference: R's extractors silently ignore arguments they do not
+# know (`heritability(fit, level = 0.9)`); here such a call is an error.
 
 """
     G_matrix(fit)
