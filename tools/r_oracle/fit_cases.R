@@ -85,8 +85,15 @@ simulate_family <- function(seed, sigma_a2 = 0.5, records = 1L, n = 90L, n_found
   t1 <- 5 + (sex == "m") + a1[row] + pe1[row] + rnorm(m, 0, 0.7)
   t2 <- 8 - 0.5 * (sex == "m") + a2[row] + pe2[row] + rnorm(m, 0, 0.7)
   y <- 10 + shared + a1[row] + pe1[row] + rnorm(m, 0, 0.7)
+  # age for random regression; counts for Poisson, binomial and GLLVM (genetic effect a1 on the link scale)
+  age <- round(runif(m, 1, 5), 2); slope <- genetic(0.2)
+  growth <- round(y + slope[row] * (age - 3), 6)
+  count <- rpois(m, exp(1 + a1[row])); trials <- sample(8:12, m, TRUE)
+  success <- rbinom(m, trials, plogis(1.2 * a1[row])); failure <- trials - success
+  c1 <- rpois(m, exp(1 + a1[row])); c2 <- rpois(m, exp(0.8 + 0.7 * a1[row])); c3 <- rpois(m, exp(1.2 - 0.6 * a1[row]))
   list(data = data.frame(id = ids[row], y = round(y, 6), t1 = round(t1, 6), t2 = round(t2, 6), sex = sex,
-                         dam = dam_col, litter = litter, cage = cage, stringsAsFactors = FALSE),
+                         dam = dam_col, litter = litter, cage = cage, age = age, growth = growth, count = count,
+                         success = success, failure = failure, c1 = c1, c2 = c2, c3 = c3, stringsAsFactors = FALSE),
        pedigree = data.frame(id = ids, sire = sire, dam = dam, stringsAsFactors = FALSE))
 }
 DATASETS <- list(
@@ -164,6 +171,13 @@ add_case("multivariate_default", "family", ctl("fit"), paste("cbind(t1, t2) ~ se
 add_case("multivariate_diagonal", "family", ctl("julia", "multivariate", genetic_structure = "diagonal"), paste("cbind(t1, t2) ~ sex +", A))
 add_case("multivariate_repeatability", "family_repeated", ctl("julia", "multivariate_repeatability"),
          paste("cbind(t1, t2) ~ sex +", A, "+ permanent(1 | id)"))
+add_case("random_regression", "family_repeated", ctl("julia", "random_regression"),
+         "growth ~ sex + animal(rr(age, order = 2) | id, pedigree = ped)")
+add_case("poisson", "family_repeated", ctl("julia", "nongaussian"), paste("count ~ 1 +", A), family = "poisson")
+add_case("poisson_variational", "family_repeated", ctl("julia", "nongaussian", marginal = "variational"), paste("count ~ 1 +", A), family = "poisson")
+add_case("binomial", "family_repeated", ctl("julia", "nongaussian"), paste("cbind(success, failure) ~ 1 +", A), family = "binomial")
+add_case("genetic_gllvm", "family", ctl("julia", "genetic_gllvm", genetic_structure = "lowrank", rank = 2L,
+         experimental_gllvm = TRUE, julia_project = "<HSquared.jl>"), paste("cbind(c1, c2, c3) ~ 1 +", A), family = "poisson")
 
 # ---------------------------------------------------------------------------
 # Which functions are called on every fit
@@ -201,6 +215,8 @@ call_one <- function(fn, fit) {
 run_case <- function(cs, ds) {
   inputs <- list(formula = cs$formula, family = cs$family, REML = cs$REML,
     data_ref = ds$name, data_sha256 = ds$sha256, control = cs$control, note = cs$note)
+  # the saved file must not carry this machine's path
+  if (!is.null(cs$control$engine_control$julia_project)) cs$control$engine_control$julia_project <- jl_project
   env <- new.env(parent = globalenv()); env$ped <- ds$pedigree
   f <- stats::as.formula(cs$formula, env = env)
   ctrl <- do.call(hs_control, c(

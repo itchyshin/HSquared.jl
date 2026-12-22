@@ -8,7 +8,7 @@ include(joinpath(@__DIR__, "r_oracle_utils.jl"))
 
 # Floors, so deleting a file and its manifest line together still fails.
 const R_ORACLE_MIN_DESIGN = 60
-const R_ORACLE_MIN_FIT = 26
+const R_ORACLE_MIN_FIT = 31
 
 @testset "R oracle files" begin
     man = r_oracle_manifest()

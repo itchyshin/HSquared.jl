@@ -135,16 +135,21 @@ function hsquared(formula::HSFormula, data; family = :gaussian, REML = true,
 
     summary = _spec_summary(spec, REML)
     chosen = _resolve_engine(summary, control)
-    target = resolve_target(summary, chosen)
     payload = build_payload(spec)
+    warned = spec_checks(payload, chosen)
+    target = resolve_target(summary, chosen)
+    # R asks for this target by name; here it may have been chosen for the user
+    target === :random_regression && !haskey(control.engine_control, :target) &&
+        append!(warned, _warn_rr_response_scale(payload))
     fitted = fit_payload(payload, target;
         engine_control = chosen.engine_control, se_method = chosen.se_method)
     if target !== :fit && !haskey(control.engine_control, :target)
         @info "hsquared(): fitting with target = \"$(target)\"."
     end
-    foreach(text -> @warn(text), fitted.warnings)
+    append!(warned, fitted.warnings)
+    foreach(text -> @warn(text), warned)
     return HSquaredFit(; formula, spec = fitted.spec, payload,
-        native = fitted.native, result = _wrap_result(fitted.result), warnings = fitted.warnings)
+        native = fitted.native, result = _wrap_result(fitted.result), warnings = warned)
 end
 
 hsquared(::HSFormula; kwargs...) = throw(HSquaredError(:error, "`data` is required."))

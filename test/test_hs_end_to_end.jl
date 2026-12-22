@@ -85,7 +85,8 @@ function fit(inputs)
     formula = HSFormula(formula.lhs, formula.rhs, formula.source, lookup)
     c = inputs.control
     plain(x::JSON3.Object) = (; (Symbol(k) => plain(v) for (k, v) in x)...)
-    plain(x) = x isa AbstractVector && isempty(x) ? (;) : x   # R writes an empty list as []
+    # R writes an empty list as []; the project path is saved as a placeholder
+    plain(x) = x isa AbstractVector && isempty(x) ? (;) : x == "<HSquared.jl>" ? pkgdir(HSquared) : x
     control = hs_control(; (Symbol(k) => plain(v) for (k, v) in c)...)
     return hsquared(formula, table(d.data); family = Symbol(inputs.family), REML = inputs.REML, control)
 end
@@ -102,7 +103,7 @@ const HS_E2E_ELSEWHERE = ("autoplot", "plot", "print", "summary")
         err = try HSEndToEnd.fit(want.inputs); nothing catch e; e end
         @test err isa HSquaredError
         @test String(err.class) in a.error.class
-        @test occursin("iterations", err.message)
+        @test err.message == String(a.error.message)
         continue
     end
     fit = @test_logs min_level = Base.CoreLogging.Error HSEndToEnd.fit(want.inputs)
@@ -112,7 +113,7 @@ const HS_E2E_ELSEWHERE = ("autoplot", "plot", "print", "summary")
     for (k, w) in pairs(a.result_entries)
         haskey(fit.result, k) && append!(problems, HSEndToEnd.differences(fit.result[k], w, "result\$$k", 4e-6))
     end
-    length(fit.warnings) == length(a.warnings) || push!(problems, "$(length(fit.warnings)) warnings, R gave $(length(a.warnings))")
+    fit.warnings == collect(String, a.warnings) || push!(problems, "warnings $(fit.warnings), R gave $(a.warnings)")
     missing_functions = String[]
     for (name, w) in pairs(a.functions)
         String(name) in HS_E2E_ELSEWHERE && continue
