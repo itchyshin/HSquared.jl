@@ -1649,6 +1649,194 @@ function _normalize_gllvm(fit, payload, Y, traits, ids)
             laplace_objective = Float64(fit.loglik), failure_message = failure))
 end
 
+# ---- nongaussian (R: hs_fit_julia_nongaussian_payload, hs_normalize_nongaussian_three_field_v09) --------
+
+_ng_abort(msg) = _plain_error("Invalid `nongaussian_three_field_v09` envelope: ", msg)
+
+# R: hs_validate_marginal_method
+function _validate_marginal(marginal)
+    marginal === nothing && return "laplace"
+    m = lowercase(string(marginal))
+    m in ("laplace", "la") && return "laplace"
+    m in ("variational", "va") && return "variational"
+    _plain_error("`engine_control\$marginal` must be \"laplace\" (Laplace approximation) or \"variational\" ",
+        "(variational-plus-Laplace; aliases \"la\"/\"va\"); got `", string(marginal), "`.")
+end
+
+# R: hs_ng09_validate_trials
+function _ng_validate_trials(n_trials, nobs::Int)
+    nt = n_trials isa AbstractVector ? collect(n_trials) : [n_trials]
+    ok = !isempty(nt) && all(v -> v isa Real && !(v isa Bool) && isfinite(v) && v == round(v) && v >= 1, nt)
+    ok || _ng_abort("Binomial `n_trials` must be positive integer scalar or vector.")
+    nt = Int.(nt)
+    if length(nt) == 1
+        nt[1] <= 1 && _ng_abort("Binomial scalar `n_trials` must be greater than one.")
+        return nt
+    end
+    length(nt) == nobs || _ng_abort("Binomial `n_trials` vector must have response length.")
+    all(==(1), nt) && _ng_abort("All-one trials are Bernoulli and must not carry n_trials.")
+    return nt
+end
+
+# R: hs_validate_nongaussian_three_field_v09_admission. Returns (family symbol, n_trials or nothing).
+function _ng_admission(payload, family::String, link::String)
+    (_has_payload_field(payload, :y) && _has_payload_field(payload, :X)) ||
+        _plain_error("The v0.9 non-Gaussian admission helper requires payload y and X.")
+    y = Float64.(_vec(_pget(payload, :y)))
+    X = _pget(payload, :X)
+    (X isa AbstractMatrix && size(X, 1) == length(y) && size(X, 2) == 1 && _fixed_names(payload) == ["(Intercept)"]) ||
+        _plain_error("The v0.9 non-Gaussian contract permits exactly one intercept and no fixed predictors.")
+    all(isfinite, y) || _plain_error("The v0.9 non-Gaussian response must be numeric and finite.")
+    nt_raw = _has_payload_field(payload, :n_trials) ? _pget(payload, :n_trials) : nothing
+    if family == "poisson" && link == "log"
+        (any(<(0), y) || any(v -> v != round(v), y) || nt_raw !== nothing) &&
+            _plain_error("Poisson(log) requires non-negative integer counts and no n_trials.")
+        return :poisson, nothing
+    end
+    (family == "binomial" && link == "logit") ||
+        _plain_error("The v0.9 non-Gaussian contract admits only poisson(log) and binomial(logit).")
+    if nt_raw === nothing
+        all(v -> v == 0 || v == 1, y) || _plain_error("A one-column binomial response must be binary 0/1, not proportions.")
+        return :bernoulli, nothing
+    end
+    ntv = _vec(nt_raw)
+    if length(ntv) == length(y) && all(v -> v isa Real && isfinite(v) && v == round(v) && v == 1, ntv)
+        all(v -> v == 0 || v == 1, y) || _plain_error("All-one binomial trials require binary 0/1 successes.")
+        return :bernoulli, nothing
+    end
+    nt = _ng_validate_trials(nt_raw, length(y))
+    (any(<(0), y) || any(v -> v != round(v), y) || any(y .> (length(nt) == 1 ? fill(nt[1], length(y)) : nt))) &&
+        _plain_error("Binomial successes must be non-negative integers no greater than n_trials.")
+    length(nt) == 1 && return :binomial, nt
+    length(unique(nt)) == 1 && return :binomial, [nt[1]]
+    return :binomial, nt
+end
+
+function _ng_exact(actual, expected, name)
+    (actual isa Real && isfinite(actual)) || _ng_abort(string("`", name, "` must be a finite numeric scalar."))
+    a, e = Float64(actual), Float64(expected)
+    a == e && return a
+    abs(a - e) <= 4 * eps() * max(abs(a), abs(e), 1.0) || _ng_abort(string("`", name, "` does not equal its ratified identity."))
+    return a
+end
+
+function _route_nongaussian(payload, ec)
+    _has_payload_field(payload, :pedigree) ||
+        _plain_error("Internal bridge error: the non-Gaussian target requires a pedigree animal-model payload.")
+    fam = String(_pget(payload, :family))
+    fam == "gaussian" && _unsupported("`target = \"nongaussian\"` fits non-Gaussian families (`poisson(log)`, `binomial(logit)`); ",
+        "`family = gaussian()` fits through the default path or `target = \"ai_reml\"`.")
+    link = fam == "poisson" ? "log" : fam == "binomial" ? "logit" : "identity"
+    marginal_in = _ctl(ec, :marginal, "laplace")
+    family_symbol, n_trials = _ng_admission(payload, fam, link)
+    marginal = _validate_marginal(marginal_in)
+    iterations = _validate_iterations(_ctl(ec, :iterations, 200))
+    initial = _ctl(ec, :initial, nothing)
+    if initial !== nothing
+        (initial isa Union{NamedTuple,AbstractDict} && :sigma_a2 in _named_keys(initial)) ||
+            _plain_error("`initial` for the non-Gaussian target must be a list with `sigma_a2`.")
+        v = initial[:sigma_a2]
+        (v isa Real && !(v isa Bool) && isfinite(v) && v > 0) ||
+            _plain_error("`initial\$sigma_a2` must be a single positive finite value.")
+        initial = Float64(v)
+    end
+    rc = _ctl(ec, :restart_check, false)
+    rc isa Bool || _plain_error("`engine_control\$restart_check` must be a single TRUE/FALSE value.")
+    y = Float64.(_vec(_pget(payload, :y)))
+    X, Z = Matrix{Float64}(_pget(payload, :X)), _sparse(_pget(payload, :Z))
+    ped, Ainv, _ = _pedigree_parts(payload)
+    local env
+    fit = _julia_fit(_DENSE_SCALE_HINT) do
+        kw = (family = family_symbol, marginal = Symbol(marginal), ids = ped.ids, iterations = iterations)
+        family_symbol === :binomial && (kw = merge(kw, (n_trials = length(n_trials) == 1 ? Int(n_trials[1]) : Vector{Int}(n_trials),)))
+        initial === nothing || (kw = merge(kw, (initial = (sigma_a2 = initial,),)))
+        rc && (kw = merge(kw, (restart_check = true,)))
+        f = fit_laplace_reml(y, X, Z, Ainv; kw...)
+        env = nongaussian_three_field_payload(f; predictor_variance = 0.0, response_length = length(y))
+        f
+    end
+    result = _normalize_ng(env, fit, y)
+    label = result.marginal_method == "variational" ? "Hybrid variational-Laplace objective" : "Laplace marginal likelihood"
+    spec = (method = label, family = (family = fam, link = link), target = "nongaussian")
+    return (native = fit, result = result, spec = spec, warnings = String[])
+end
+
+function _normalize_ng(env, fit, y)
+    String(env.schema) == "nongaussian_three_field_v09" || _ng_abort("`schema` must equal `nongaussian_three_field_v09`.")
+    family = String(env.family)
+    family in ("poisson", "bernoulli", "binomial") || _ng_abort("`family` must be one of poisson, bernoulli, or binomial.")
+    method = _validate_marginal(env.method)
+    isfinite(Float64(env.loglik)) || _ng_abort("`loglik` must be a finite numeric scalar.")
+    fit.converged === true || _ng_abort("`converged` is FALSE; no three-field fit is returned from an unconverged optimization.")
+    fit.boundary === true && _route_error(:hsquared_boundary_refused, string("the non-Gaussian fit is at its search boundary (boundary = TRUE): ",
+        "the estimate sits on the rail of the engine's log-scale search bracket (log(initial\$sigma_a2) +/- 6), or the two starts disagreed under ",
+        "`restart_check = TRUE`; either way it is a function of the search, not the data. Retry with a different `initial` in `engine_control` -- ",
+        "`initial = list(sigma_a2 = <a value near the expected scale>)` recentres the bracket and can move the optimum into its interior. ",
+        "`restart_check = TRUE` only makes this check stricter; it cannot clear a boundary that is already flagged (HSquared.jl#327)."))
+    comp = env.components
+    cv = [Float64(comp.V_A), Float64(comp.V_RE), Float64(comp.V_O)]
+    (all(isfinite, cv) && all(>=(0), cv) && sum(cv) > 0) ||
+        _ng_abort("`components` must be named exactly V_A, V_RE, V_O with finite non-negative values and positive total.")
+    (cv[2] != 0 || cv[3] != 0) && _ng_abort("`V_RE` and `V_O` are structural zero in the current 0.9 one-additive-effect model.")
+    fe = env.fixed_effects
+    (length(fe.values) == 1 && String.(collect(fe.names)) == ["(Intercept)"] && isfinite(Float64(fe.values[1]))) ||
+        _ng_abort("`fixed_effects` must contain exactly one finite named `(Intercept)`; 0.9 does not average predictors.")
+    mu = Float64(fe.values[1])
+    ids = String.(collect(fit.ids)); vals = Float64.(collect(fit.breeding_values))
+    (!isempty(ids) && length(ids) == length(vals) && all(!isempty, ids) && all(isfinite, vals)) ||
+        _ng_abort("`breeding_ids` and `breeding_values` must be non-empty, aligned, finite vectors.")
+    bv = (id = ids, value = vals)
+    vtot = sum(cv)
+    h2lat = _ng_exact(env.h2_latent, cv[1] / vtot, "h2_latent")
+    result = (family = family, marginal_method = method, loglik = Float64(env.loglik),
+        loglik_kind = method == "variational" ? "hybrid variational-Laplace objective" : "laplace marginal loglik",
+        variance_components = (component = ["V_A", "V_RE", "V_O"], estimate = cv),
+        fixed_effects = (names = ["(Intercept)"], values = [mu]), nobs = length(y), converged = true, boundary = false,
+        breeding_values = bv, random_effects = (animal = bv,), h2_latent = h2lat, h2_latent_label = "latent-scale h2 (conditional)")
+    reason = env.h2_observation_undefined_reason
+    n_trials = env.n_trials
+    fields = ["h2_latent"]; labels = ["latent-scale h2 (conditional)"]; ests = [h2lat]; reasons = Union{Missing,String}[missing]
+    if family == "poisson"
+        (env.h2_liability === nothing && reason === nothing && n_trials === nothing) ||
+            _ng_abort("Poisson requires present `nothing` for liability, observation reason, and n_trials.")
+        obs = _ng_exact(env.h2_observation, cv[1] / (expm1(vtot) + exp(-(mu + vtot / 2))), "h2_observation")
+        result = _with(result, :h2_observation, obs)
+        result = _with(result, :h2_observation_label, "count-scale observation h2 (conditional)")
+        push!(fields, "h2_observation"); push!(labels, "count-scale observation h2 (conditional)"); push!(ests, obs); push!(reasons, missing)
+        return _with(result, :heritability, (field = fields, label = labels, estimate = ests, undefined_reason = reasons))
+    end
+    liab = _ng_exact(env.h2_liability, cv[1] / (vtot + pi^2 / 3), "h2_liability")
+    result = _with(result, :h2_liability, liab)
+    result = _with(result, :h2_liability_label, "liability-scale h2 (conditional)")
+    push!(fields, "h2_liability"); push!(labels, "liability-scale h2 (conditional)"); push!(ests, liab); push!(reasons, missing)
+    varying = false
+    if family == "bernoulli"
+        n_trials === nothing || _ng_abort("Bernoulli requires present `nothing` for n_trials.")
+    else
+        n_trials = _ng_validate_trials(n_trials, length(y))
+        varying = length(n_trials) > 1 && length(unique(n_trials)) > 1
+    end
+    if varying
+        (env.h2_observation isa Real && isnan(env.h2_observation)) || _ng_abort("varying-trial logit `h2_observation` must be literal NaN.")
+        string(reason) == "varying_trials_no_scalar_estimand" || _ng_abort("varying-trial `h2_observation_undefined_reason` must equal `varying_trials_no_scalar_estimand`.")
+        result = _with(result, :h2_observation, NaN)
+        result = _with(result, :h2_observation_label, "observation-scale h2 (no scalar estimand)")
+        result = _with(result, :h2_observation_undefined_reason, "varying_trials_no_scalar_estimand")
+        push!(fields, "h2_observation"); push!(labels, "observation-scale h2 (no scalar estimand)"); push!(ests, NaN); push!(reasons, "varying_trials_no_scalar_estimand")
+    else
+        reason === nothing || _ng_abort("defined logit observation h2 requires present `nothing` for its reason.")
+        ho = env.h2_observation
+        (ho isa Real && isfinite(ho) && ho >= 0) || _ng_abort("`h2_observation` must be a finite numeric scalar >= 0.")
+        ho > 1 && _ng_abort("logit `h2_observation` must lie in [0, 1].")
+        result = _with(result, :h2_observation, Float64(ho))
+        result = _with(result, :h2_observation_label, "observation-scale h2 (conditional)")
+        push!(fields, "h2_observation"); push!(labels, "observation-scale h2 (conditional)"); push!(ests, Float64(ho)); push!(reasons, missing)
+    end
+    result = _with(result, :heritability, (field = fields, label = labels, estimate = Float64.(ests), undefined_reason = reasons))
+    family == "bernoulli" || (result = _with(result, :n_trials, n_trials))
+    return result
+end
+
 # ---- spec-level checks and warnings R runs in hsquared() before it dispatches --------------------------
 # R: hs_validate_fa_optin_spec, hs_warn_unmodelled_repeated_records, hs_warn_rr_response_scale.
 
@@ -1795,6 +1983,7 @@ function fit_payload(payload, target::Symbol; engine_control = (;), se_method = 
     target === :direct_maternal && return _route_direct_maternal(payload, ec)
     target === :multivariate_repeatability && return _route_multivariate_repeatability(payload, ec)
     target === :random_regression && return _route_random_regression(payload, ec)
+    target === :nongaussian && return _route_nongaussian(payload, ec)
     target === :multivariate && return _route_multivariate(payload, ec, _validate_genetic_structure(ec, :multivariate))
     _unsupported("target `", target, "` is not routed yet.")
 end
