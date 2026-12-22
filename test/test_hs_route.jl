@@ -125,8 +125,8 @@ function compare_result(julia_result, r_node)
 end
 
 # What fit_payload needs from R's inputs.
-function route_inputs(case)
-    payload = dec(case.payload; scalars = true)
+function route_inputs(case, payloads)
+    payload = dec(payloads[Symbol(case.payload_ref)]; scalars = true)
     ctl = case.control
     ec = haskey(ctl, :engine_control) ? Dict(Symbol(k) => (v isa JSON3.Array ? collect(v) : v) for (k, v) in pairs(ctl.engine_control)) : Dict{Symbol,Any}()
     return payload, NamedTuple(ec), String(get(ctl, :engine, "julia")), Symbol(get(ctl, :se_method, "ai"))
@@ -147,8 +147,8 @@ function animal_summary(case)
             family = String(get(case, :family, "gaussian")), reml = case.REML === true)
 end
 
-function run_route(case)
-    payload, ec, engine, se = route_inputs(case)
+function run_route(case, payloads)
+    payload, ec, engine, se = route_inputs(case, payloads)
     target = HSquared.resolve_target(animal_summary(case),
         (engine = engine, engine_control = ec, se_method = se))
     out = HSquared.fit_payload(payload, target; engine_control = Base.structdiff(ec, (target = 0, variance_components = 0)),
@@ -159,12 +159,12 @@ end
 _msg(e) = e isa ErrorException ? e.msg : hasproperty(e, :message) ? e.message : sprint(showerror, e)
 _cls(e) = hasproperty(e, :class) ? e.class : Symbol(first(split(_msg(e), ": ")))
 
-function check_case(label, case, answer; fault = nothing)
+function check_case(label, case, payloads, answer; fault = nothing)
     bad = String[]; gaps = Float64[]
     r_ok = String(answer.outcome) == "fit"
     out = nothing; err = nothing
     try
-        _, out, _ = run_route(case)
+        _, out, _ = run_route(case, payloads)
     catch e
         err = e
     end
@@ -197,9 +197,9 @@ end
             isfile(path) || continue
             fx = JSON3.read(read(path, String))
             worst = 0.0
-            for (case, input) in pairs(fx.inputs)
+            for (case, input) in pairs(fx.inputs.cases)
                 answer = fx.answers[case]
-                bad, gaps = check_case("$name/$case", input, answer)
+                bad, gaps = check_case("$name/$case", input, fx.inputs.payloads, answer)
                 isempty(gaps) || (worst = max(worst, maximum(gaps)))
                 @test isempty(bad)
                 isempty(bad) || foreach(println, bad)
@@ -214,21 +214,21 @@ end
 
 @testset "hs_route: deliberate faults are caught" begin
     fx = JSON3.read(read(joinpath(ROUTE_DIR, "ai_reml.json"), String))
-    case, answer = fx.inputs.interior, fx.answers.interior
+    case, answer = fx.inputs.cases.interior, fx.answers.interior
     swap(out) = (result = merge(out.result, (variance_components = merge(out.result.variance_components,
         (component = ["residual", "animal"],)),)), spec = out.spec, warnings = out.warnings)
     scaleZ(out) = out
     # swapped variance labels
-    bad, _ = check_case("fault/swapped_labels", case, answer; fault = swap)
+    bad, _ = check_case("fault/swapped_labels", case, fx.inputs.payloads, answer; fault = swap)
     @test !isempty(bad)
     # other SE method: observed information instead of average information
-    payload, ec, engine, _ = route_inputs(case)
+    payload, ec, engine, _ = route_inputs(case, fx.inputs.payloads)
     other = HSquared.fit_payload(payload, :ai_reml; engine_control = ec, se_method = :observed)
     bad2 = compare_result(other.result, answer.result)[1]
     @test !isempty(bad2) || println("NOTE: observed and AI SEs agree within limits on this data")
     # ML instead of REML: a different objective gives a different log-likelihood
     fa = JSON3.read(read(joinpath(ROUTE_DIR, "fit_animal_model.json"), String))
-    pfa = route_inputs(fa.inputs.interior)[1]
+    pfa = route_inputs(fa.inputs.cases.interior, fa.inputs.payloads)[1]
     ml = HSquared.fit_payload(merge(pfa, (method = "ML",)), :fit_animal_model)
     bad3 = compare_result(ml.result, fa.answers.interior.result)[1]
     @test !isempty(bad3)

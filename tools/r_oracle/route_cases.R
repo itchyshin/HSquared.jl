@@ -136,7 +136,15 @@ add_case("direct_maternal", "bad_key", "rep", ctl("julia", "direct_maternal", sc
 # ---- run -------------------------------------------------------------------------------------
 payload_js <- function(p) {
   p <- unclass(p)
-  val_js(p[intersect(c("y", "X", "Z", "Z2", "effect2", "random_effects", "pedigree", "method", "family", "metadata"), names(p))])
+  compact(val_js(p[intersect(c("y", "X", "Z", "Z2", "effect2", "random_effects", "pedigree", "method", "family", "metadata"), names(p))]))
+}
+# Keep the files small: drop descriptive fields the Julia test does not read.
+compact <- function(x) {
+  if (!is.list(x)) return(x)
+  if (identical(x[["kind"]], "object")) return(x)
+  drop <- c("extra_attrs", "length", "row_names_automatic", "row_names", "levels", "class", "dimnames", "dimnames_names", "rownames", "colnames")
+  if (!is.null(names(x)) && !is.null(x[["kind"]])) x <- x[setdiff(names(x), drop)]
+  lapply(x, compact)
 }
 # to_js drops the names of a named numeric vector; write it as a named list so `initial` keeps them.
 jsonable <- function(x) {
@@ -154,11 +162,11 @@ run_case <- function(cs) {
   res <- capture(hsquared(f, ds$data, family = stats::gaussian(), REML = cs$REML, control = ctrl))
   # the dataset holds every column; the formula picks what it needs
   inputs <- list(target = cs$target, case = cs$case, formula = cs$formula, REML = cs$REML,
-    control = jsonable(cs$control), data = df_to_js(ds$data), pedigree = df_to_js(ds$pedigree))
+    control = jsonable(cs$control))
   ans <- list(outcome = if (res$ok) "fit" else "refused", warnings = res$warnings, messages = res$messages)
   if (res$ok) {
-    ans$spec <- val_js(res$value$spec)
-    ans$result <- val_js(res$value$result)
+    ans$spec <- compact(val_js(res$value$spec))
+    ans$result <- compact(val_js(res$value$result))
     inputs$payload <- payload_js(res$value$payload)
   } else {
     ans$error <- res$error
@@ -173,11 +181,15 @@ targets <- unique(vapply(CASES, `[[`, "", "target"))
 if (length(only)) targets <- intersect(targets, only)
 for (tg in targets) {
   cs <- Filter(function(z) z$target == tg, CASES)
-  ins <- list(); ans <- list()
+  ins <- list(); ans <- list(); payloads <- list()
   for (nm in names(cs)) {
     o <- run_case(cs[[nm]])
+    # the payload R sent depends on data and formula only: store it once and refer to it
+    key <- paste(cs[[nm]]$data, substr(digest::digest(cs[[nm]]$formula, algo = "md5"), 1, 8), sep = "_")
+    if (is.null(payloads[[key]])) payloads[[key]] <- o$inputs$payload
+    o$inputs$payload <- NULL; o$inputs$payload_ref <- key
     ins[[cs[[nm]]$case]] <- o$inputs; ans[[cs[[nm]]$case]] <- o$answers
     cat(sprintf("%-40s %s\n", nm, o$answers$outcome))
   }
-  write_fixture(file.path(outdir, paste0(tg, ".json")), hdr, ins, ans)
+  write_fixture(file.path(outdir, paste0(tg, ".json")), hdr, list(payloads = payloads, cases = ins), ans)
 }
