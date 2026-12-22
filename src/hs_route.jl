@@ -519,6 +519,223 @@ function _route_two_effect(payload, ec)
     return (native = fit, result = result, spec = spec, warnings = _bridge_warnings(be))
 end
 
+# ---- multi_effect, direct_maternal: payload v2 (R: hs_fit_julia_n_effect_payload / _direct_maternal_payload) -----
+
+# R's utils::modifyList on two flat lists: a key present in `a` is replaced in place, a new one is appended.
+function _modify_list(a::NamedTuple, b::NamedTuple)
+    out = a
+    for k in keys(b)
+        out = merge(out, NamedTuple{(k,)}((b[k],)))
+    end
+    return out
+end
+
+# R: hs_validate_v2_result_metadata -- the result's bookkeeping must be what the payload implies.
+function _validate_v2_metadata(raw, payload, expected_df::Int, target::String)
+    bad(name) = _plain_error("Julia `", target, "` result has invalid `", name, "`.")
+    nobs_expected = length(_pget(payload, :y))
+    (raw.df isa Real && raw.df == expected_df) || bad("df")
+    (raw.nobs isa Real && raw.nobs == nobs_expected) || bad("nobs")
+    method = string(raw.method)
+    method == "REML" || bad("method")
+    expected_status = raw.converged === true ? "converged" : "not_converged"
+    string(raw.optimizer_status) == expected_status || bad("optimizer_status")
+    convention = string(raw.loglik_convention)
+    convention in ("reml_omit_2pi", "reml_full_constant") || bad("loglik_convention")
+    offset = Float64(raw.loglik_full_constant_offset)
+    isfinite(offset) || bad("loglik_full_constant_offset")
+    p = size(_pget(payload, :X), 2)
+    expected_offset = convention == "reml_omit_2pi" ? -(nobs_expected - p) * log(2 * pi) / 2 : 0.0
+    isapprox(offset, expected_offset; rtol = 1e-10, atol = 1e-10) || bad("loglik_full_constant_offset")
+    comparable, stochastic = raw.loglik_comparable_across_routes, raw.loglik_stochastic
+    comparable isa Bool || bad("loglik_comparable_across_routes")
+    stochastic isa Bool || bad("loglik_stochastic")
+    comparable && (stochastic || convention != "reml_full_constant") &&
+        _plain_error("Julia `", target, "` result claims incomparable log-likelihood values are comparable.")
+    diag = (method = method, optimizer_status = string(raw.optimizer_status), loglik_convention = convention,
+            loglik_full_constant_offset = offset, loglik_comparable_across_routes = comparable, loglik_stochastic = stochastic)
+    if stochastic
+        mcse = Float64(raw.loglik_mcse)
+        (isfinite(mcse) && mcse >= 0) || _plain_error("Julia `", target, "` stochastic result has invalid `loglik_mcse`.")
+        diag = _with(diag, :loglik_mcse, mcse)
+    end
+    return (df = Int(raw.df), nobs = Int(raw.nobs), diagnostics = diag)
+end
+
+# The v2 block Dict R builds for one random-effect block of the payload.
+function _v2_block(b)
+    name, type = String(_pget(b, :name)), String(_pget(b, :type))
+    Z = _sparse(_pget(b, :Z))
+    ids = String.(_vec(_pget(b, :ids)))
+    if type == "pedigree"
+        pd = _pget(b, :pedigree)
+        ped = Dict{String,Any}("id" => String.(_pget(pd, :id)), "sire" => _parent_for_julia(_pget(pd, :sire)), "dam" => _parent_for_julia(_pget(pd, :dam)))
+        return Dict{String,Any}("name" => name, "type" => "pedigree", "Z" => Z, "relmat_status" => "build_in_julia", "pedigree" => ped, "ids" => ids)
+    end
+    return Dict{String,Any}("name" => name, "type" => "iid", "Z" => Z, "relmat_status" => "identity", "ids" => ids)
+end
+
+function _v2_payload(payload, blocks)
+    return Dict{String,Any}("payload_version" => 2, "y" => Float64.(_pget(payload, :y)), "X" => Matrix{Float64}(_pget(payload, :X)),
+                            "method" => String(_pget(payload, :method)), "random_effects" => Any[blocks...])
+end
+
+function _route_multi_effect(payload, ec)
+    blocks = collect(_pget(payload, :random_effects))
+    length(blocks) >= 2 || _plain_error("Internal bridge error: the multi-effect payload needs at least two random-effect blocks (animal + one or more i.i.d. effects).")
+    scale_method = String(_ctl(ec, :scale_method, "dense"))
+    scale_method in ("dense", "auto") || _plain_error("'arg' should be one of ‘dense’, ‘auto’")
+    k = length(blocks) + 1
+    initial = _ctl(ec, :initial, nothing)
+    if initial !== nothing
+        v = initial isa Real ? [initial] : collect(initial)
+        (all(x -> x isa Real, v) && length(v) == k) || _plain_error("`initial` for the multi-effect target must be a numeric vector of length ",
+            k, " (one value per random-effect block, in formula order, plus the residual).")
+        all(x -> isfinite(x) && x > 0, v) || _plain_error("`initial` variance components must be finite and positive.")
+        initial = Float64.(v)
+    end
+    iterations = _ctl(ec, :iterations, nothing)
+    iterations === nothing || (iterations = _validate_iterations(iterations))
+    be = _BridgeErrors()
+    v2 = _v2_payload(payload, _v2_block.(blocks))
+    parsed = parse_payload_v2(v2)
+    extra = NamedTuple()
+    initial === nothing || (extra = merge(extra, (initial = initial,)))
+    iterations === nothing || (extra = merge(extra, (iterations = iterations,)))
+    fit = _julia_fit(_DENSE_SCALE_HINT) do
+        fit_payload_v2(v2; scale_method = Symbol(scale_method), extra...)
+    end
+    res = result_payload_v2(fit, parsed)
+    vcb = res.variance_components.blocks
+    diag = res.diagnostics
+    raw = (residual = Float64(res.variance_components.residual), df = res.df, nobs = res.nobs, converged = res.converged,
+           method = string(diag.method), optimizer_status = diag.optimizer_status, loglik_convention = string(diag.loglik_convention),
+           loglik_full_constant_offset = Float64(diag.loglik_full_constant_offset),
+           loglik_comparable_across_routes = diag.loglik_comparable_across_routes, loglik_stochastic = diag.loglik_stochastic)
+    raw = diag.loglik_stochastic === true ? merge(raw, (loglik_mcse = Float64(diag.loglik_mcse),)) : raw
+    block_names = String[String(b.name) for b in vcb]
+    expected = String[String(_pget(b, :name)) for b in blocks]
+    block_names == expected || _plain_error("Internal bridge error: the Julia result block names or order do not match the R payload.")
+    re_ids = [String.(collect(r.ids)) for r in res.random_effects]
+    re_vals = [Float64.(collect(r.values)) for r in res.random_effects]
+    for i in eachindex(expected)
+        (re_ids[i] == String.(_vec(_pget(blocks[i], :ids))) && length(re_vals[i]) == length(re_ids[i])) ||
+            _plain_error("Internal bridge error: the Julia result random-effect IDs or values do not match the R payload block order.")
+    end
+    meta = _validate_v2_metadata(raw, payload, size(_pget(payload, :X), 2) + length(expected) + 1, "multi_effect")
+    beta, fnames = Float64.(fit.beta), _fixed_names(payload)
+    bvar = Float64[Float64(b.variance) for b in vcb]
+    total = sum(bvar) + raw.residual
+    re = NamedTuple{Tuple(Symbol.(block_names))}(Tuple((id = re_ids[i], value = re_vals[i]) for i in eachindex(block_names)))
+    ai = findfirst(==("animal"), block_names)
+    ai === nothing && _plain_error("Internal bridge error: the multi-effect result has no `animal` block to form a heritability from.")
+    result = (
+        variance_components = (component = [block_names; "residual"], estimate = [bvar; raw.residual]),
+        variance_ratios = (component = block_names, estimate = bvar ./ total),
+        heritability = (term = ["animal"], estimate = [bvar[ai] / total]),
+        breeding_values = re.animal, random_effects = re,
+        fixed_effects = length(beta) == length(fnames) ? _named(fnames, beta) : (names = nothing, values = beta),
+        loglik = Float64(res.loglik), df = meta.df, nobs = meta.nobs, converged = raw.converged === true,
+        diagnostics = _modify_list((variance_components = "estimated_multi_effect_reml",), meta.diagnostics))
+    nci = _guard(be, "multi_effect_ratio_interval") do
+        neff = [(Matrix{Float64}(b.Z), Matrix{Float64}(b.relmat_inverse)) for b in parsed.blocks]
+        multi_effect_ratio_interval(parsed.y, parsed.X, neff; ids = [b.ids for b in parsed.blocks], extra...)
+    end
+    if nci !== nothing
+        one(i, with_method) = _normalize_ratio_interval(nci.ratios[i].estimate, nci.ratios[i].lower, nci.ratios[i].upper, nci.ratios[i].se,
+            nci.ratios[i].lower_clamped, nci.ratios[i].upper_clamped, nci.ratios[i].boundary, nci.level, with_method)
+        vri = NamedTuple{Tuple(Symbol.(block_names))}(Tuple(one(i, false) for i in eachindex(block_names)))
+        result = merge(result, (variance_ratio_intervals = vri, heritability_interval = one(ai, true)))
+    end
+    spec = (method = "REML", family = (family = String(_pget(payload, :family)), link = "identity"), target = "multi_effect")
+    return (native = fit, result = result, spec = spec, warnings = _bridge_warnings(be))
+end
+function _route_direct_maternal(payload, ec)
+    blocks = _pget(payload, :random_effects)
+    (length(blocks) >= 2 && String(_pget(blocks[1], :type)) == "pedigree" && String(_pget(blocks[2], :type)) == "pedigree") ||
+        _plain_error("Internal bridge error: the direct-maternal payload expects two pedigree blocks (animal + maternal). ",
+            "Ensure the formula includes `animal(1 | id, pedigree = ped) + maternal_genetic(1 | dam)` and `target = \"direct_maternal\"`.")
+    initial = _ctl(ec, :initial, nothing)
+    if initial !== nothing
+        (haskey(initial, :G_dm) && haskey(initial, :sigma_e2)) || _plain_error("`initial` for the direct-maternal target must be a list with `G_dm` (a 2x2 matrix) and `sigma_e2` (a positive scalar).")
+        g = initial[:G_dm]
+        G = g isa AbstractMatrix ? Matrix{Float64}(g) : reshape(Float64.(collect(g)), 2, 2)
+        (size(G) == (2, 2) && all(isfinite, G)) || _plain_error("`initial\$G_dm` must be a finite 2x2 matrix.")
+        (isapprox(G, G') && eigmin(Symmetric(G)) > 0) || _plain_error("`initial\$G_dm` must be a symmetric positive-definite 2x2 matrix.")
+        e = Float64(initial[:sigma_e2])
+        (isfinite(e) && e > 0) || _plain_error("`initial\$sigma_e2` must be a single positive finite value.")
+        initial = (G_dm = G, sigma_e2 = e)
+    end
+    iterations = _ctl(ec, :iterations, nothing)
+    iterations === nothing || (iterations = _validate_iterations(iterations))
+    be = _BridgeErrors()
+    b1, b2 = blocks[1], blocks[2]
+    Zd, Zm = _sparse(_pget(b1, :Z)), _sparse(_pget(b2, :Z))
+    ids = String.(_vec(_pget(b1, :ids)))
+    pd = _pget(b1, :pedigree)
+    blk = Dict{String,Any}("name" => "animal", "type" => "correlated", "Z" => Zd, "partner_incidence" => Zm, "partner_name" => "maternal",
+        "relmat_status" => "build_in_julia", "ids" => ids,
+        "pedigree" => Dict{String,Any}("id" => String.(_pget(pd, :id)), "sire" => _parent_for_julia(_pget(pd, :sire)), "dam" => _parent_for_julia(_pget(pd, :dam))))
+    v2 = _v2_payload(payload, [blk])
+    parsed = parse_payload_v2(v2)
+    extra = NamedTuple()
+    initial === nothing || (extra = merge(extra, (initial = initial,)))
+    iterations === nothing || (extra = merge(extra, (iterations = iterations,)))
+    fit = _julia_fit(_DENSE_SCALE_HINT) do
+        fit_payload_v2(v2; extra...)
+    end
+    res = result_payload_v2(fit, parsed)
+    vb = res.variance_components.blocks[1]
+    d = res.diagnostics
+    raw = (df = res.df, nobs = res.nobs, converged = res.converged, method = string(d.method), optimizer_status = d.optimizer_status,
+           loglik_convention = string(d.loglik_convention), loglik_full_constant_offset = Float64(d.loglik_full_constant_offset),
+           loglik_comparable_across_routes = d.loglik_comparable_across_routes, loglik_stochastic = d.loglik_stochastic)
+    ci = _guard(be, "direct_maternal_interval") do
+        direct_maternal_interval(Float64.(_pget(payload, :y)), Matrix{Float64}(_pget(payload, :X)), Zd, Zm, parsed.blocks[1].relmat_inverse; extra..., ids = ids)
+    end
+    sad, sam, sdm, se2 = Float64(vb.direct_variance), Float64(vb.partner_variance), Float64(vb.covariance), Float64(res.variance_components.residual)
+    converged = res.converged === true
+    meta = _validate_v2_metadata(raw, payload, size(_pget(payload, :X), 2) + 4, "direct_maternal")
+    sigma_p = sad + sam + sdm + se2
+    dids = String.(collect(res.random_effects[1].ids))
+    direct_bv = (id = dids, value = Float64.(collect(res.random_effects[1].direct)))
+    maternal_bv = (id = dids, value = Float64.(collect(res.random_effects[1].partner)))
+    beta, fnames = Float64.(fit.beta), _fixed_names(payload)
+    caveat = "Experimental direct-maternal 2x2 G_dm REML estimator (Phase 4). Asymptotic delta-method intervals are NOT coverage-calibrated. " *
+        "A negative genetic correlation (r_am) is real and expected in many livestock traits (antagonistic direct-maternal covariance; " *
+        "Willham 1963, 1972). Identifiability requires multiple offspring per dam with sires recorded; shallow pedigrees produce boundary G_dm. " *
+        "sigma^2_P = sigma_ad + sigma_am + sigma_dm + sigma_e2 (Willham 1972); h2 is denominator-dependent under maternal effects. " *
+        "ASReml/BLUPF90/ WOMBAT report raw components and leave sigma^2_P to the user; sommer/ MCMCglmm h2 depends on the user's chosen " *
+        "denominator - compare (co)variance components, not h2 values, across software. Use validate = TRUE to inspect the contract before fitting."
+    result = (
+        variance_components = (component = ["direct", "maternal", "covariance", "residual"], estimate = [sad, sam, sdm, se2]),
+        heritability = (term = ["direct"], estimate = Union{Missing,Float64}[sigma_p > 0 ? sad / sigma_p : missing]),
+        genetic_correlation = (term_1 = ["direct"], term_2 = ["maternal"], estimate = [Float64(fit.genetic_correlation)]),
+        direct_variance = sad, partner_variance = sam, covariance = sdm,
+        breeding_values = direct_bv, random_effects = (animal = direct_bv, maternal = maternal_bv), maternal_effects = maternal_bv,
+        fixed_effects = length(beta) == length(fnames) ? _named(fnames, beta) : (names = nothing, values = beta),
+        loglik = converged ? Float64(res.loglik) : missing, df = meta.df, nobs = meta.nobs, converged = converged,
+        diagnostics = _modify_list((target = "direct_maternal", variance_components = "estimated_direct_maternal_reml",
+            optimizer_status = converged ? "converged" : "not_converged", conditioning_caveat = caveat), meta.diagnostics))
+    if ci !== nothing
+        vcs = ci.variance_components
+        iv(est, lo, hi, se, method) = (estimate = [Float64(est)], lower = [Float64(lo)], upper = [Float64(hi)], level = [Float64(ci.level)],
+                                       se = [Float64(se)], method = [string(method)])
+        m = String(ci.interval_method)
+        result = merge(result, (
+            variance_component_se = (component = ["direct", "maternal", "covariance", "residual"],
+                se = Float64[vcs.sigma_ad.se, vcs.sigma_am.se, vcs.sigma_dm.se, vcs.sigma_e2.se]),
+            heritability_se = Float64(ci.direct_heritability.se),
+            heritability_interval = iv(ci.direct_heritability.estimate, ci.direct_heritability.lower, ci.direct_heritability.upper, ci.direct_heritability.se, m),
+            maternal_ratio_interval = iv(ci.maternal_ratio.estimate, ci.maternal_ratio.lower, ci.maternal_ratio.upper, ci.maternal_ratio.se, m),
+            total_heritability_interval = iv(ci.total_heritability.estimate, ci.total_heritability.lower, ci.total_heritability.upper, ci.total_heritability.se, m),
+            genetic_correlation_interval = iv(ci.genetic_correlation.estimate, ci.genetic_correlation.lower, ci.genetic_correlation.upper,
+                                              ci.genetic_correlation.se, ci.genetic_correlation.method)))
+    end
+    spec = (method = "REML", family = (family = String(_pget(payload, :family)), link = "identity"), target = "direct_maternal")
+    return (native = fit, result = result, spec = spec, warnings = _bridge_warnings(be))
+end
+
 # ---- fit_payload ------------------------------------------------------------------------------------
 
 """
@@ -550,6 +767,8 @@ function fit_payload(payload, target::Symbol; engine_control = (;), se_method = 
     target === :ai_reml && return _route_sparse_ai(payload, ec, se, :ai_reml; default_iterations = 100)
     target === :repeatability && return _route_repeatability(payload, ec, se)
     target === :two_effect && return _route_two_effect(payload, ec)
+    target === :multi_effect && return _route_multi_effect(payload, ec)
+    target === :direct_maternal && return _route_direct_maternal(payload, ec)
     _unsupported("target `", target, "` is not routed yet.")
 end
 

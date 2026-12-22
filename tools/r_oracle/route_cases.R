@@ -117,6 +117,22 @@ add_case("two_effect", "maternal", "rep", ctl("julia", "two_effect"), formula = 
 add_case("two_effect", "bad_key", "rep", ctl("julia", "two_effect", scale_method = "auto"), formula = F_CE)
 add_case("two_effect", "bad_initial", "rep", ctl("julia", "two_effect", initial = c(sigma_a2 = -1, sigma_c2 = 1, sigma_e2 = 1)), formula = F_CE)
 
+# --- group 2b: multi_effect, direct_maternal (payload v2) ---------------------------------------
+F_IID <- "y ~ sex + animal(1 | id, pedigree = ped) + (1 | litter)"
+add_case("multi_effect", "interior", "rep", ctl("julia", "multi_effect"), formula = F_IID)
+add_case("multi_effect", "boundary", "rep_boundary", ctl("julia", "multi_effect"), formula = F_IID)
+F_IID2 <- "y ~ sex + animal(1 | id, pedigree = ped) + (1 | litter) + (1 | dam)"
+add_case("multi_effect", "iterations_1", "rep", ctl("julia", "multi_effect", iterations = 1L), formula = F_IID2)
+add_case("multi_effect", "iterations_refused_by_engine", "rep", ctl("julia", "multi_effect", iterations = 5L), formula = F_IID)
+add_case("multi_effect", "auto", "rep", ctl("julia", "multi_effect", scale_method = "auto"), formula = F_IID)
+add_case("multi_effect", "initial", "rep", ctl("julia", "multi_effect", initial = c(0.5, 0.5, 0.5, 0.5)), formula = F_IID2)
+add_case("multi_effect", "bad_key", "rep", ctl("julia", "multi_effect", max_dense_cells = 10), formula = F_IID)
+add_case("multi_effect", "bad_initial", "rep", ctl("julia", "multi_effect", initial = c(1, 1)), formula = F_IID2)
+add_case("direct_maternal", "interior", "rep", ctl("julia", "direct_maternal"), formula = F_MAT)
+add_case("direct_maternal", "boundary", "rep_boundary", ctl("julia", "direct_maternal"), formula = F_MAT)
+add_case("direct_maternal", "iterations_1", "rep", ctl("julia", "direct_maternal", iterations = 1L), formula = F_MAT)
+add_case("direct_maternal", "bad_key", "rep", ctl("julia", "direct_maternal", scale_method = "auto"), formula = F_MAT)
+
 # ---- run -------------------------------------------------------------------------------------
 payload_js <- function(p) {
   p <- unclass(p)

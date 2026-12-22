@@ -11,7 +11,7 @@ using HSquared
 
 const ROUTE_DIR = joinpath(@__DIR__, "fixtures", "r_oracle", "route")
 # Targets whose fixture must exist. Add a name when its group of routes lands.
-const ROUTE_FILES = ["fit_animal_model", "sparse_reml", "ai_reml", "fit", "repeatability", "two_effect"]
+const ROUTE_FILES = ["fit_animal_model", "sparse_reml", "ai_reml", "fit", "repeatability", "two_effect", "multi_effect", "direct_maternal"]
 
 # limits (absolute for h2 / log-likelihood, relative otherwise)
 const TOL_H2 = 4e-6
@@ -170,7 +170,9 @@ function check_case(label, case, answer; fault = nothing)
     end
     if !r_ok
         err === nothing && return (["$label: R refused, Julia fitted"], gaps)
-        r_msg = String(answer.error.message)
+        # JuliaCall adds "Error happens in Julia." and a Julia stack trace; only the engine's own text is compared.
+        r_msg = replace(String(answer.error.message), r"^Error happens in Julia\.\n" => "")
+        r_msg = String(first(split(r_msg, "\nStacktrace:")))
         occursin(r_msg, _msg(err)) || endswith(_msg(err), r_msg) || push!(bad, "$label: refusal text\n  Julia: $(_msg(err))\n  R:     $r_msg")
         r_cls = Symbol.(String.(answer.error.class))
         _cls(err) in r_cls || push!(bad, "$label: refusal class $(_cls(err)) not in $r_cls")
