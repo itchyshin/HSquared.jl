@@ -124,6 +124,11 @@ DATA$mv_na <- simulate_mv(20261402L, G2, R2, na_rows = c(3L, 17L, 30L))
 DATA$mv_boundary <- simulate_mv(20261507L, diag(c(1e-8, 1e-8)), R2)   # trait 1 genetic variance estimated at exactly 0
 DATA$mv4 <- simulate_mv(20261404L, 0.6 * (matrix(0.5, 4, 4) + diag(0.5, 4)) + diag(c(0.3, 0.2, 0.4, 0.3)), 0.5 * diag(4) + 0.1, n = 60L, n_founders = 20L)
 
+# Repeated multivariate records (3 per animal) with a permanent-environment covariance.
+DATA$mvr <- simulate_mv(20261802L, G2, R2, reps = 3L, PE = matrix(c(0.5, 0.2, 0.2, 0.4), 2))
+DATA$mvr_boundary <- simulate_mv(20261702L, G2, R2, reps = 3L, PE = diag(c(1e-8, 1e-8)))
+DATA$mvr_na <- simulate_mv(20261703L, G2, R2, reps = 3L, PE = matrix(c(0.5, 0.2, 0.2, 0.4), 2), na_rows = c(4L, 50L, 77L))
+
 CASES <- list()
 add_case <- function(target, case, data, control, formula = "y ~ sex + animal(1 | id, pedigree = ped)",
                      family = "gaussian", REML = TRUE) {
@@ -261,6 +266,27 @@ add_case("multivariate", "univariate_target_refused", "mv", ctl("julia", "ai_rem
 add_case("multivariate", "target_on_univariate_refused", "interior", ctl("julia", "multivariate"))
 add_case("multivariate", "max_dense_cells_small", "mv", ctl("julia", "multivariate", max_dense_cells = 100), formula = F_MV)
 add_case("multivariate", "fit_target_refused", "mv", ctl("fit", target = "multivariate"), formula = F_MV)
+
+# --- group 4b: multivariate_repeatability -------------------------------------------------------------
+F_MVR <- "cbind(t1, t2) ~ sex + animal(1 | id, pedigree = ped) + permanent(1 | id)"
+add_case("multivariate_repeatability", "default_fit", "mvr", ctl("fit"), formula = F_MVR)
+add_case("multivariate_repeatability", "interior", "mvr", ctl("julia", "multivariate_repeatability"), formula = F_MVR)
+add_case("multivariate_repeatability", "auto_target", "mvr", ctl("julia"), formula = F_MVR)
+add_case("multivariate_repeatability", "multivariate_target_redirected", "mvr", ctl("julia", "multivariate"), formula = F_MVR)
+add_case("multivariate_repeatability", "boundary", "mvr_boundary", ctl("julia", "multivariate_repeatability"), formula = F_MVR)
+add_case("multivariate_repeatability", "missing_trait", "mvr_na", ctl("julia", "multivariate_repeatability"), formula = F_MVR)
+add_case("multivariate_repeatability", "iterations_1", "mvr", ctl("julia", "multivariate_repeatability", iterations = 1L), formula = F_MVR)
+add_case("multivariate_repeatability", "initial", "mvr", ctl("julia", "multivariate_repeatability",
+  initial = list(G0 = diag(2) * 0.5, P0 = diag(2) * 0.5, R0 = diag(2) * 0.5)), formula = F_MVR)
+add_case("multivariate_repeatability", "bad_initial", "mvr", ctl("julia", "multivariate_repeatability", initial = list(G0 = diag(2))), formula = F_MVR)
+add_case("multivariate_repeatability", "bad_key", "mvr", ctl("julia", "multivariate_repeatability", genetic_structure = "diagonal"), formula = F_MVR)
+add_case("multivariate_repeatability", "bad_key_scale", "mvr", ctl("julia", "multivariate_repeatability", scale_method = "auto"), formula = F_MVR)
+add_case("multivariate_repeatability", "no_permanent_refused", "mv", ctl("julia", "multivariate_repeatability"), formula = "cbind(t1, t2) ~ sex + animal(1 | id, pedigree = ped)")
+add_case("multivariate_repeatability", "univariate_refused", "rep", ctl("julia", "multivariate_repeatability"), formula = "y ~ sex + animal(1 | id, pedigree = ped) + permanent(1 | id)")
+add_case("multivariate_repeatability", "repeated_without_permanent_warns", "mvr", ctl("julia", "multivariate"), formula = F_MV)
+add_case("multivariate_repeatability", "univariate_repeated_warns", "rep", ctl("julia", "ai_reml"), formula = "y ~ sex + animal(1 | id, pedigree = ped)")
+add_case("multivariate_repeatability", "default_path_effect_refused", "rep", ctl("fit"), formula = "y ~ sex + animal(1 | id, pedigree = ped) + common_env(1 | litter)")
+add_case("multivariate_repeatability", "wrong_target_closest_call", "rep", ctl("julia", "ai_reml"), formula = "y ~ sex + animal(1 | id, pedigree = ped) + maternal_genetic(1 | dam)")
 
 # ---- run -------------------------------------------------------------------------------------
 payload_js <- function(p) {

@@ -1332,6 +1332,111 @@ function _normalize_multivariate(fit, structured, mvse, plots, payload, Y, expec
     return result
 end
 
+# ---- multivariate_repeatability (R: hs_fit_julia_multivariate_repeatability_payload) --------------------
+
+# R: hs_validate_multivariate_repeatability_initial
+function _validate_mvr_initial(initial, nt::Int)
+    if initial === nothing
+        eye = Matrix{Float64}(I, nt, nt)
+        return (G0 = eye, P0 = copy(eye), R0 = copy(eye))
+    end
+    nms = _named_keys(initial)
+    (initial isa Union{NamedTuple,AbstractDict} && all(k -> k in nms, (:G0, :P0, :R0))) ||
+        _plain_error("`initial` for the multivariate_repeatability target must be a named list with `G0`, `P0`, and `R0` covariance matrices.")
+    return (G0 = _validate_initial_covariance(initial[:G0], "initial\$G0", nt),
+            P0 = _validate_initial_covariance(initial[:P0], "initial\$P0", nt),
+            R0 = _validate_initial_covariance(initial[:R0], "initial\$R0", nt))
+end
+
+function _check_labels(value, expected, field)
+    value === nothing && _plain_error("The Julia multivariate-repeatability result is missing `", field, "` labels.")
+    labels = String.(collect(value))
+    (any(isempty, labels) || length(unique(labels)) != length(labels)) &&
+        _plain_error("The Julia multivariate-repeatability result `", field, "` labels must be unique, nonmissing and nonempty.")
+    labels == expected || _plain_error("The Julia multivariate-repeatability result `", field, "` labels must match the request in the same order.")
+    return labels
+end
+
+function _route_multivariate_repeatability(payload, ec)
+    _has_payload_field(payload, :Y) && _pget(payload, :Y) isa AbstractMatrix ||
+        _plain_error("Internal bridge error: the multivariate-repeatability payload is missing its `Y` response matrix.")
+    _has_payload_field(payload, :pedigree) ||
+        _plain_error("Internal bridge error: the multivariate-repeatability target requires a pedigree animal-model payload.")
+    "permanent" in _random_block_names(payload) ||
+        _plain_error("Internal bridge error: cbind() + permanent() payload is missing the iid `permanent` random-effects block.")
+    Y = _ymatrix(_pget(payload, :Y))
+    nt = size(Y, 2)
+    user_initial = _ctl(ec, :initial, nothing) !== nothing
+    initial = _validate_mvr_initial(_ctl(ec, :initial, nothing), nt)
+    iterations = _validate_iterations(_ctl(ec, :iterations, 2000))
+    mdc = _validate_max_dense_cells(_ctl(ec, :max_dense_cells, 1e6))
+    traits = _trait_names(payload, nt)
+    X, Z = Matrix{Float64}(_pget(payload, :X)), _sparse(_pget(payload, :Z))
+    ped, Ainv, _ = _pedigree_parts(payload)
+    fit = _julia_fit(_DENSE_SCALE_HINT) do
+        kw = (iterations = iterations, max_dense_cells = Int(mdc), ids = ped.ids, traits = traits)
+        user_initial && (kw = merge((initial = initial,), kw))
+        fit_multivariate_repeatability_reml(Y, X, Z, Ainv; kw...)
+    end
+    result = _normalize_mvr(fit, payload, Y, traits)
+    spec = (method = "REML", family = (family = String(_pget(payload, :family)), link = "identity"), target = "multivariate_repeatability")
+    return (native = fit, result = result, spec = spec, warnings = String[])
+end
+
+function _normalize_mvr(fit, payload, Y, expected_traits)
+    expected_ids = String.(_vec(_pget(payload, :ids)))
+    (length(expected_traits) != size(Y, 2) || any(isempty, expected_traits) || length(unique(expected_traits)) != length(expected_traits)) &&
+        _plain_error("Internal bridge error: multivariate-repeatability request trait labels must be unique, nonmissing, nonempty and match Y's columns.")
+    (isempty(expected_ids) || any(isempty, expected_ids) || length(unique(expected_ids)) != length(expected_ids)) &&
+        _plain_error("Internal bridge error: multivariate-repeatability request animal IDs must be unique, nonmissing and nonempty.")
+    traits = _check_labels(fit.traits, expected_traits, "traits")
+    ids = _check_labels(fit.breeding_values.ids, expected_ids, "breeding_ids")
+    pe_ids = _check_labels(fit.permanent_effects.ids, expected_ids, "pe_ids")
+    _check_labels(fit.breeding_values.traits, expected_traits, "breeding_traits")
+    _check_labels(fit.permanent_effects.traits, expected_traits, "pe_traits")
+    nt = length(traits)
+    fnames = _fixed_names(payload)
+    mat(x, nr, nc, label) = begin
+        out = Matrix{Float64}(x)
+        size(out) == (nr, nc) || (length(out) == nr * nc ? (out = reshape(vec(out), nr, nc)) :
+            _plain_error("The Julia multivariate result returned ", label, " with unexpected dimensions."))
+        out
+    end
+    G0 = mat(fit.genetic_covariance, nt, nt, "genetic covariance")
+    P0 = mat(fit.permanent_covariance, nt, nt, "permanent-environment covariance")
+    R0 = mat(fit.residual_covariance, nt, nt, "residual covariance")
+    Gc = mat(fit.genetic_correlation, nt, nt, "genetic correlation")
+    Pc = mat(fit.permanent_correlation, nt, nt, "permanent-environment correlation")
+    Rc = mat(fit.residual_correlation, nt, nt, "residual correlation")
+    beta = mat(fit.beta, length(fnames), nt, "fixed effects")
+    bv = _long_matrix(mat(fit.breeding_values.values, length(ids), nt, "breeding values"), ids, traits)
+    pe = _long_matrix(mat(fit.permanent_effects.values, length(pe_ids), nt, "permanent-environment effects"), pe_ids, traits)
+    converged = fit.converged === true
+    p = size(_pget(payload, :X), 2)
+    comps = String.(collect(fit.component_names))
+    nobs = count(!isnan, Y)
+    result = (
+        variance_components = (component = repeat(comps, inner = nt), trait = repeat(traits, length(comps)),
+                               estimate = vcat(diag(G0), diag(P0), diag(R0))),
+        heritability = (term = traits, trait = traits, estimate = Float64.(collect(fit.heritability))),
+        repeatability = (term = traits, trait = traits, estimate = Float64.(collect(fit.repeatability))),
+        genetic_covariance = _labelled(G0, traits), permanent_covariance = _labelled(P0, traits), residual_covariance = _labelled(R0, traits),
+        genetic_correlation = _labelled(Gc, traits), permanent_correlation = _labelled(Pc, traits), residual_correlation = _labelled(Rc, traits),
+        breeding_values = bv, permanent_effects = pe,
+        fixed_effects = (term = repeat(fnames, nt), trait = repeat(traits, inner = length(fnames)), estimate = vec(beta)),
+        random_effects = (animal = bv, permanent = pe),
+        nobs = nobs, converged = converged,
+        diagnostics = (target = String(fit.estimator), variance_components = "estimated_multivariate_repeatability_reml",
+            optimizer_status = converged ? "converged" : "not_converged", iterations = Int(fit.iterations), n_traits = nt,
+            n_records = size(Y, 1), n_observed_trait_records = nobs, dense_validation_path = true,
+            claim_level = "experimental", status = "experimental", component_names = comps))
+    if converged
+        result = _with(result, :loglik, Float64(fit.loglik))
+        result = _with(result, :df, p * nt + 3 * nt * (nt + 1) ÷ 2)
+    end
+    return result
+end
+
 # ---- spec-level checks and warnings R runs in hsquared() before it dispatches --------------------------
 # R: hs_validate_fa_optin_spec, hs_warn_unmodelled_repeated_records, hs_warn_rr_response_scale.
 
@@ -1452,6 +1557,10 @@ function fit_payload(payload, target::Symbol; engine_control = (;), se_method = 
             "fitter for `cbind()`) and would ignore that key. Use `engine = \"julia\"` to set `target` or ",
             "`variance_components`, or omit it.")
         if _has_payload_field(payload, :Y)      # R: a cbind() response goes to the dense multivariate fitters
+            if "permanent" in _random_block_names(payload)
+                out = _route_multivariate_repeatability(payload, ec)
+                return merge(out, (warnings = vcat([_CBIND_WARNING], out.warnings),))
+            end
             gs = _validate_genetic_structure(ec, :multivariate)
             out = _route_multivariate(payload, ec, gs)
             return merge(out, (warnings = vcat([_CBIND_WARNING], out.warnings),))
@@ -1472,6 +1581,7 @@ function fit_payload(payload, target::Symbol; engine_control = (;), se_method = 
     target in (:single_step_construct, :metafounder_single_step) && return _route_single_step_construct(payload, ec, target)
     target === :snp_blup && return _route_snp_blup(payload, ec)
     target === :direct_maternal && return _route_direct_maternal(payload, ec)
+    target === :multivariate_repeatability && return _route_multivariate_repeatability(payload, ec)
     target === :multivariate && return _route_multivariate(payload, ec, _validate_genetic_structure(ec, :multivariate))
     _unsupported("target `", target, "` is not routed yet.")
 end

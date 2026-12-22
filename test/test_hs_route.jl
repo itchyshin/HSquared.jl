@@ -14,7 +14,7 @@ const ROUTE_DIR = joinpath(@__DIR__, "fixtures", "r_oracle", "route")
 const ROUTE_FILES_ALL = ["fit_animal_model", "sparse_reml", "ai_reml", "fit", "repeatability", "two_effect", "multi_effect", "direct_maternal",
                      "genomic", "relmat", "precision", "single_step",
                      "henderson_mme", "metafounder", "single_step_construct", "metafounder_single_step", "snp_blup",
-                     "multivariate"]
+                     "multivariate", "multivariate_repeatability"]
 
 # limits (absolute for h2 / log-likelihood, relative otherwise)
 # ROUTE_ONLY="multivariate,nongaussian" runs just those fixture files while you work.
