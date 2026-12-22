@@ -47,6 +47,26 @@ DATA <- list(
   interior = simulate_animal(20261301L, 0.8),
   boundary = simulate_animal(20261302L, 1e-8))
 
+# Repeated records on the offspring, with a litter factor and the dam (for the second-effect models).
+simulate_repeated <- function(seed, sigma_a2 = 0.8, sigma_pe2 = 0.5, sigma_c2 = 0.5, sigma_e2 = 0.6, n_rep = 2L) {
+  base <- simulate_animal(seed, sigma_a2)
+  ped <- base$pedigree; n <- nrow(ped)
+  set.seed(seed + 1L)
+  kids <- ped$id[!is.na(ped$dam)]
+  litter <- sample(sprintf("L%d", 1:6), length(kids), TRUE); names(litter) <- kids
+  lit_eff <- rnorm(6, 0, sqrt(sigma_c2)); names(lit_eff) <- sprintf("L%d", 1:6)
+  pe <- rnorm(length(kids), 0, sqrt(sigma_pe2)); names(pe) <- kids
+  a <- (base$data$y - 10 - 1.0 * (base$data$sex == "m")); names(a) <- base$data$id  # includes noise; fine as a signal
+  rows <- do.call(rbind, lapply(kids, function(k) data.frame(id = k, sex = base$data$sex[match(k, base$data$id)],
+    litter = litter[[k]], dam = ped$dam[match(k, ped$id)], stringsAsFactors = FALSE)[rep(1L, n_rep), ]))
+  rows$y <- round(10 + 1.0 * (rows$sex == "m") + 0.7 * a[rows$id] + pe[rows$id] + lit_eff[rows$litter] + rnorm(nrow(rows), 0, sqrt(sigma_e2)), 6)
+  rows <- rows[, c("id", "y", "sex", "litter", "dam")]
+  rownames(rows) <- NULL
+  list(data = rows, pedigree = ped)
+}
+DATA$rep <- simulate_repeated(20261303L)
+DATA$rep_boundary <- simulate_repeated(20261304L, sigma_pe2 = 1e-8, sigma_c2 = 1e-8)
+
 CASES <- list()
 add_case <- function(target, case, data, control, formula = "y ~ sex + animal(1 | id, pedigree = ped)",
                      family = "gaussian", REML = TRUE) {
@@ -78,10 +98,35 @@ add_case("fit", "iterations_1", "interior", ctl("fit", iterations = 1L))
 add_case("fit", "se_observed", "interior", ctl("fit", se_method = "observed"))
 add_case("fit", "target_refused", "interior", ctl("fit", target = "ai_reml"))
 
+# --- group 2: repeatability, two_effect ---------------------------------------------------------
+F_PE <- "y ~ sex + animal(1 | id, pedigree = ped) + permanent(1 | id)"
+add_case("repeatability", "interior", "rep", ctl("julia", "repeatability"), formula = F_PE)
+add_case("repeatability", "boundary", "rep_boundary", ctl("julia", "repeatability"), formula = F_PE)
+add_case("repeatability", "iterations_1", "rep", ctl("julia", "repeatability", iterations = 1L), formula = F_PE)
+add_case("repeatability", "auto", "rep", ctl("julia", "repeatability", scale_method = "auto"), formula = F_PE)
+add_case("repeatability", "auto_se_observed", "rep", ctl("julia", "repeatability", scale_method = "auto", se_method = "observed"), formula = F_PE)
+add_case("repeatability", "auto_initial_warns", "rep", ctl("julia", "repeatability", scale_method = "auto", initial = c(sigma_a2 = 1, sigma_pe2 = 1, sigma_e2 = 1)), formula = F_PE)
+add_case("repeatability", "bad_key", "rep", ctl("julia", "repeatability", em_warmup = 1L), formula = F_PE)
+add_case("repeatability", "bad_initial", "rep", ctl("julia", "repeatability", initial = c(sigma_a2 = 1, sigma_e2 = 1)), formula = F_PE)
+F_CE <- "y ~ sex + animal(1 | id, pedigree = ped) + common_env(1 | litter)"
+F_MAT <- "y ~ sex + animal(1 | id, pedigree = ped) + maternal_genetic(1 | dam)"
+add_case("two_effect", "common_env", "rep", ctl("julia", "two_effect"), formula = F_CE)
+add_case("two_effect", "common_env_boundary", "rep_boundary", ctl("julia", "two_effect"), formula = F_CE)
+add_case("two_effect", "iterations_1", "rep", ctl("julia", "two_effect", iterations = 1L), formula = F_CE)
+add_case("two_effect", "maternal", "rep", ctl("julia", "two_effect"), formula = F_MAT)
+add_case("two_effect", "bad_key", "rep", ctl("julia", "two_effect", scale_method = "auto"), formula = F_CE)
+add_case("two_effect", "bad_initial", "rep", ctl("julia", "two_effect", initial = c(sigma_a2 = -1, sigma_c2 = 1, sigma_e2 = 1)), formula = F_CE)
+
 # ---- run -------------------------------------------------------------------------------------
 payload_js <- function(p) {
-  p$call <- NULL
-  val_js(unclass(p)[c("y", "X", "Z", "pedigree", "method", "family", "metadata")])
+  p <- unclass(p)
+  val_js(p[intersect(c("y", "X", "Z", "Z2", "effect2", "random_effects", "pedigree", "method", "family", "metadata"), names(p))])
+}
+# to_js drops the names of a named numeric vector; write it as a named list so `initial` keeps them.
+jsonable <- function(x) {
+  if (is.list(x)) return(lapply(x, jsonable))
+  if (is.atomic(x) && !is.null(names(x)) && length(x) > 1L) return(as.list(x))
+  x
 }
 run_case <- function(cs) {
   ds <- DATA[[cs$data]]
@@ -91,8 +136,9 @@ run_case <- function(cs) {
     list(engine = cs$control$engine, engine_control = cs$control$engine_control),
     if (!is.null(cs$control$se_method)) list(se_method = cs$control$se_method)))
   res <- capture(hsquared(f, ds$data, family = stats::gaussian(), REML = cs$REML, control = ctrl))
+  # the dataset holds every column; the formula picks what it needs
   inputs <- list(target = cs$target, case = cs$case, formula = cs$formula, REML = cs$REML,
-    control = cs$control, data = df_to_js(ds$data), pedigree = df_to_js(ds$pedigree))
+    control = jsonable(cs$control), data = df_to_js(ds$data), pedigree = df_to_js(ds$pedigree))
   ans <- list(outcome = if (res$ok) "fit" else "refused", warnings = res$warnings, messages = res$messages)
   if (res$ok) {
     ans$spec <- val_js(res$value$spec)

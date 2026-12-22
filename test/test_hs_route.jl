@@ -11,7 +11,7 @@ using HSquared
 
 const ROUTE_DIR = joinpath(@__DIR__, "fixtures", "r_oracle", "route")
 # Targets whose fixture must exist. Add a name when its group of routes lands.
-const ROUTE_FILES = ["fit_animal_model", "sparse_reml", "ai_reml", "fit"]
+const ROUTE_FILES = ["fit_animal_model", "sparse_reml", "ai_reml", "fit", "repeatability", "two_effect"]
 
 # limits (absolute for h2 / log-likelihood, relative otherwise)
 const TOL_H2 = 4e-6
@@ -133,8 +133,19 @@ function route_inputs(case)
 end
 
 # The model summary resolve_target reads, for the animal-model cases.
-animal_summary(case) = (random = [:animal], multivariate = false, random_regression = false,
-                        family = "gaussian", reml = case.REML === true)
+# Stand-in for the parser: read the random terms off the formula text.
+function animal_summary(case)
+    f = String(case.formula)
+    random = [:animal]
+    for (pat, nm) in (r"permanent\(" => :permanent, r"common_env\(" => :common_env, r"maternal_genetic\(" => :maternal_genetic,
+                      r"genomic\(" => :genomic, r"single_step\(" => :single_step, r"relmat\(" => :relmat, r"precision\(" => :precision,
+                      r"metafounder\(" => :metafounder)
+        occursin(pat, f) && push!(random, nm)
+    end
+    occursin(r"\+\s*\(1 \|", f) && push!(random, :iid_effects)
+    return (random = random, multivariate = occursin("cbind(", f), random_regression = occursin("rr(", f),
+            family = String(get(case, :family, "gaussian")), reml = case.REML === true)
+end
 
 function run_route(case)
     payload, ec, engine, se = route_inputs(case)

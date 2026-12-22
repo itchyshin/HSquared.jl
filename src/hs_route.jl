@@ -339,6 +339,186 @@ function _route_sparse_ai(payload, ec, se_method::Symbol, target::Symbol; defaul
     return (native = fit, result = result, spec = spec, warnings = _bridge_warnings(be))
 end
 
+# ---- repeatability, two_effect (R: hs_fit_julia_repeatability_payload / _two_effect_payload) ------------
+
+_vec(x) = x isa AbstractVector ? x : [x]
+_na_nan(x) = (x = Float64(x); isnan(x) ? missing : x)
+
+# A named numeric `initial` that must hold exactly `names_`; returned in that order.
+function _validate_initial_named(initial, names_::Vector{Symbol}, label::AbstractString)
+    ok = initial !== nothing && Set(Symbol.(collect(keys(initial)))) == Set(names_) &&
+         all(k -> initial[k] isa Real, names_)
+    ok || _plain_error("`initial` for the ", label, " target must be a named numeric vector with ",
+        join(string.("`", names_[1:end-1], "`"), ", "), ", and `", names_[end], "`.")
+    vals = [Float64(initial[k]) for k in names_]
+    all(v -> isfinite(v) && v > 0, vals) || _plain_error("`initial` variance components must be finite and positive.")
+    return NamedTuple{Tuple(names_)}(Tuple(vals))
+end
+
+# Keep dict-or-NamedTuple `initial` indexable by Symbol in the validators above.
+_as_dict(x) = x === nothing ? nothing : Dict{Symbol,Any}(Symbol(k) => v for (k, v) in pairs(x))
+
+_engine_symbol(x) = (x === nothing || ismissing(x)) ? nothing : (s = replace(string(x), r"^:" => ""); isempty(s) ? nothing : s)
+
+function _repeatability_diagnostics(fit, scale_method::String, warns::Vector{String})
+    has(k) = hasproperty(fit, k)
+    dispatch = has(:dispatch) ? _engine_symbol(fit.dispatch) : nothing
+    estimator = has(:estimator) ? _engine_symbol(fit.estimator) : nothing
+    trace_mcse = has(:trace_mcse) && fit.trace_mcse !== nothing ? Float64.(collect(fit.trace_mcse)) : nothing
+    (trace_mcse !== nothing && (isempty(trace_mcse) || all(isnan, trace_mcse))) && (trace_mcse = nothing)
+    loglik_mcse = has(:loglik_mcse) && fit.loglik_mcse !== nothing ? Float64(fit.loglik_mcse) : nothing
+    (loglik_mcse !== nothing && isnan(loglik_mcse)) && (loglik_mcse = nothing)
+    matrix_free = dispatch == "matrix_free" || estimator == "matrix_free_mc_em_reml"
+    if scale_method != "dense" && dispatch === nothing
+        push!(warns, "The engine did not return `dispatch` for this `scale_method = \"auto\"` repeatability fit, so the " *
+            "provenance label cannot confirm whether exact AI-REML or matrix-free Monte-Carlo EM-REML ran.")
+    end
+    matrix_free && trace_mcse === nothing && push!(warns, "The engine ran matrix-free Monte-Carlo EM-REML but did not return " *
+        "`trace_mcse`; the Monte-Carlo error of the score traces is missing.")
+    matrix_free && push!(warns, "This repeatability fit used matrix-free Monte-Carlo EM-REML because the problem exceeded the " *
+        "exact-path budget. Variance components carry Monte-Carlo error; inspect diagnostics\$trace_mcse. logLik() is refused.")
+    loglik_stochastic = matrix_free || (scale_method != "dense" && dispatch === nothing && isnan(Float64(fit.loglik)))
+    source = scale_method == "dense" ? "estimated_repeatability_reml" :
+        (estimator == "matrix_free_mc_em_reml" || dispatch == "matrix_free") ? "estimated_repeatability_matrix_free_mc_em_reml" :
+        estimator !== nothing ? "estimated_repeatability_" * estimator : "estimated_repeatability_sparse_multi_effect_aireml"
+    d = (variance_components = source, scale_method = scale_method,
+         loglik_convention = has(:loglik_convention) ? String(fit.loglik_convention) : "unknown",
+         loglik_full_constant_offset = has(:loglik_full_constant_offset) ? Float64(fit.loglik_full_constant_offset) : NaN,
+         loglik_comparable_across_routes = has(:loglik_comparable_across_routes) && fit.loglik_comparable_across_routes === true,
+         loglik_stochastic = loglik_stochastic)
+    dispatch === nothing || (d = _with(d, :dispatch, dispatch))
+    estimator === nothing || (d = _with(d, :estimator, estimator))
+    trace_mcse === nothing || (d = _with(d, :trace_mcse, trace_mcse))
+    loglik_mcse === nothing || (d = _with(d, :loglik_mcse, loglik_mcse))
+    return d
+end
+
+function _route_repeatability(payload, ec, se::Symbol)
+    initial = _validate_initial_named(_as_dict(_ctl(ec, :initial, (sigma_a2 = 1.0, sigma_pe2 = 1.0, sigma_e2 = 1.0))),
+        [:sigma_a2, :sigma_pe2, :sigma_e2], "repeatability")
+    iterations = _validate_iterations(_ctl(ec, :iterations, 200))
+    mdc = _validate_max_dense_cells(_ctl(ec, :max_dense_cells, 1e6))
+    scale_method = String(_ctl(ec, :scale_method, "dense"))
+    scale_method in ("dense", "auto") || _plain_error("'arg' should be one of ‘dense’, ‘auto’")
+    warns = String[]
+    if scale_method == "auto"
+        inert = [string("`", k, "`") for k in (:initial, :iterations) if haskey(ec, k) && ec[k] !== nothing]
+        isempty(inert) || push!(warns, "`target = \"repeatability\"` with `scale_method = \"auto\"` ignores " *
+            join(inert, " and ") * ": the sparse route picks its own start and iteration count (HSquared.jl#343). " *
+            "Use `scale_method = \"dense\"` to control them.")
+    end
+    be = _BridgeErrors()
+    y, X, Z = Float64.(_pget(payload, :y)), Matrix{Float64}(_pget(payload, :X)), _sparse(_pget(payload, :Z))
+    ped, Ainv, _ = _pedigree_parts(payload)
+    fnames = _fixed_names(payload)
+    names_ = ["animal", "permanent", "residual"]
+    if scale_method == "dense"
+        fit = _julia_fit("set engine_control = list(target = \"repeatability\", scale_method = \"auto\") to fit the same model " *
+                         "through the sparse route, or raise max_dense_cells in engine_control") do
+            fit_repeatability_reml(y, X, Z, Ainv; initial = initial, iterations = iterations, ids = ped.ids, max_dense_cells = Int(mdc))
+        end
+        vc = fit.variance_components
+        sa, spe, se2, rep, h2 = vc.sigma_a2, vc.sigma_pe2, vc.sigma_e2, fit.repeatability, fit.heritability
+        aid, aval, pid, pval = fit.animal_effects.ids, fit.animal_effects.values, fit.permanent_effects.ids, fit.permanent_effects.values
+        ri = _guard(() -> repeatability_interval(y, X, Z, Ainv; initial = initial, iterations = iterations, ids = ped.ids), be, "repeatability_interval")
+    else
+        Ipe = spdiagm(0 => ones(size(Ainv, 1)))
+        eff = [(Z, Ainv), (Z, Ipe)]
+        fit = _julia_fit(() -> fit_multi_effect(y, X, eff; method = :auto, verbose = false))
+        s, e = fit.variance_components.sigmas, fit.variance_components.sigma_e2
+        tot = s[1] + s[2] + e
+        sa, spe, se2, rep, h2 = s[1], s[2], e, (s[1] + s[2]) / tot, s[1] / tot
+        aid, aval = ped.ids[collect(fit.effects[1].ids)], fit.effects[1].values
+        pid, pval = ped.ids[collect(fit.effects[2].ids)], fit.effects[2].values
+        unc = _guard(() -> multi_effect_uncertainty(y, X, eff, s, e; which = 1:2, information = se), be, "post_fit_uncertainty")
+        ri = unc === nothing ? nothing : unc.sum_ratio_interval
+    end
+    animal_bv = (id = String.(aid), value = Float64.(aval))
+    pe = (id = String.(pid), value = Float64.(pval))
+    beta = Float64.(fit.beta)
+    result = (
+        variance_components = (component = names_, estimate = [Float64(sa), Float64(spe), Float64(se2)]),
+        heritability = (term = ["animal"], estimate = [Float64(h2)]),
+        repeatability = (term = ["individual"], estimate = [Float64(rep)]),
+        breeding_values = animal_bv, permanent_effects = pe,
+        random_effects = (animal = animal_bv, permanent = pe),
+        fixed_effects = length(beta) == length(fnames) ? _named(fnames, beta) : (names = nothing, values = beta),
+        loglik = Float64(fit.loglik), nobs = length(y), converged = fit.converged === true,
+        diagnostics = _repeatability_diagnostics(fit, scale_method, warns))
+    if scale_method != "dense" && unc !== nothing
+        vcse, rse = unc.variance_component_se, Float64.(collect(unc.ratio_se))
+        result = merge(result, (variance_component_se = (component = names_, se = [Float64.(collect(vcse.sigmas))..., Float64(vcse.sigma_e2)]),
+                                heritability_se = rse[1], permanent_proportion_se = rse[2]))
+    end
+    if scale_method != "dense"   # the K-effect functions default to observed information; this engine has the switch
+        result = _stamp_se_method(result, se)
+    end
+    has_ri = ri !== nothing && (scale_method == "dense" || !ri.boundary)
+    if has_ri
+        est = scale_method == "dense" ? ri.repeatability : ri.estimate
+        lvl = scale_method == "dense" ? ri.level : 0.95
+        result = merge(result, (repeatability_interval = (estimate = [Float64(est)], lower = [Float64(ri.lower)],
+            upper = [Float64(ri.upper)], level = [Float64(lvl)], se = [Float64(ri.se)]),))
+    end
+    spec = (method = "REML", family = (family = String(_pget(payload, :family)), link = "identity"), target = "repeatability")
+    return (native = fit, result = result, spec = spec, warnings = vcat(warns, _bridge_warnings(be)))
+end
+
+function _normalize_ratio_interval(estimate, lower, upper, se, lc, uc, boundary, level, with_method)
+    out = (estimate = [_na_nan(estimate)], lower = [_na_nan(lower)], upper = [_na_nan(upper)], level = [Float64(level)],
+           se = [_na_nan(se)], lower_clamped = [lc === true], upper_clamped = [uc === true], boundary = [boundary === true])
+    return with_method ? merge(out, (method = ["delta"],)) : out
+end
+
+function _route_two_effect(payload, ec)
+    initial = _validate_initial_named(_as_dict(_ctl(ec, :initial, (sigma_a2 = 1.0, sigma_c2 = 1.0, sigma_e2 = 1.0))),
+        [:sigma_a2, :sigma_c2, :sigma_e2], "two-effect")
+    iterations = _validate_iterations(_ctl(ec, :iterations, 200))
+    (_phas(payload, :Z2) && _phas(payload, :effect2)) ||
+        _plain_error("Internal bridge error: the two-effect payload is missing its second design matrix.")
+    be = _BridgeErrors()
+    y, X, Z, Z2 = Float64.(_pget(payload, :y)), Matrix{Float64}(_pget(payload, :X)), _sparse(_pget(payload, :Z)), _sparse(_pget(payload, :Z2))
+    eff2 = _pget(payload, :effect2)
+    ped, Ainv, _ = _pedigree_parts(payload)
+    if String(eff2.relationship) == "pedigree"
+        Ainv2, ids2 = Ainv, ped.ids
+    else
+        n2 = size(Z2, 2)
+        Ainv2, ids2 = sparse(collect(1:n2), collect(1:n2), ones(Float64, n2), n2, n2), String.(_vec(eff2.levels))
+    end
+    init = (sigma1 = initial.sigma_a2, sigma2 = initial.sigma_c2, sigma_e2 = initial.sigma_e2)
+    fit = _julia_fit(_DENSE_SCALE_HINT) do
+        fit_two_effect_reml(y, X, Z, Ainv, Z2, Ainv2; initial = init, iterations = iterations, ids1 = ped.ids, ids2 = ids2)
+    end
+    ci = _guard(() -> two_effect_ratio_interval(y, X, Z, Ainv, Z2, Ainv2; initial = init, iterations = iterations, ids1 = ped.ids, ids2 = ids2),
+                be, "two_effect_ratio_interval")
+    type2 = String(eff2.type)
+    beta, fnames = Float64.(fit.beta), _fixed_names(payload)
+    animal_bv = (id = String.(collect(fit.effect1.ids)), value = Float64.(fit.effect1.values))
+    second = (id = String.(collect(fit.effect2.ids)), value = Float64.(fit.effect2.values))
+    vc = fit.variance_components
+    result = (
+        variance_components = (component = ["animal", type2, "residual"], estimate = [Float64(vc.sigma1), Float64(vc.sigma2), Float64(vc.sigma_e2)]),
+        heritability = (term = ["animal"], estimate = [Float64(fit.ratio1)]),
+        breeding_values = animal_bv,
+        random_effects = NamedTuple{(:animal, Symbol(type2))}((animal_bv, second)),
+        fixed_effects = length(beta) == length(fnames) ? _named(fnames, beta) : (names = nothing, values = beta),
+        loglik = Float64(fit.loglik), nobs = length(y), converged = fit.converged === true,
+        diagnostics = (variance_components = "estimated_two_effect_reml",))
+    prop = (term = [type2], estimate = [Float64(fit.ratio2)])
+    result = type2 == "common_env" ? merge(result, (common_env_effects = second, common_env_proportion = prop)) :
+                                     merge(result, (maternal_effects = second, maternal_proportion = (term = ["maternal_genetic"], estimate = prop.estimate)))
+    if ci !== nothing
+        r1, r2 = ci.ratio1, ci.ratio2
+        result = merge(result, (heritability_interval = _normalize_ratio_interval(r1.estimate, r1.lower, r1.upper, r1.se,
+            r1.lower_clamped, r1.upper_clamped, r1.boundary, ci.level, true),))
+        i2 = _normalize_ratio_interval(r2.estimate, r2.lower, r2.upper, r2.se, r2.lower_clamped, r2.upper_clamped, r2.boundary, ci.level, false)
+        result = merge(result, type2 == "common_env" ? (common_env_proportion_interval = i2,) : (maternal_proportion_interval = i2,))
+    end
+    spec = (method = "REML", family = (family = String(_pget(payload, :family)), link = "identity"), target = "two_effect")
+    return (native = fit, result = result, spec = spec, warnings = _bridge_warnings(be))
+end
+
 # ---- fit_payload ------------------------------------------------------------------------------------
 
 """
@@ -368,6 +548,8 @@ function fit_payload(payload, target::Symbol; engine_control = (;), se_method = 
     target === :fit_animal_model && return _route_fit_animal_model(payload, ec)
     target === :sparse_reml && return _route_sparse_ai(payload, ec, se, :sparse_reml; default_iterations = 1000)
     target === :ai_reml && return _route_sparse_ai(payload, ec, se, :ai_reml; default_iterations = 100)
+    target === :repeatability && return _route_repeatability(payload, ec, se)
+    target === :two_effect && return _route_two_effect(payload, ec)
     _unsupported("target `", target, "` is not routed yet.")
 end
 
