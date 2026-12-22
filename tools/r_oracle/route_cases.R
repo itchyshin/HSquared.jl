@@ -86,6 +86,17 @@ simulate_genomic <- function(seed, sigma_a2 = 0.8, n = 30L, m = 80L) {
 DATA$gen <- simulate_genomic(20261305L)
 DATA$gen_h0 <- simulate_genomic(20261306L, sigma_a2 = 1e-8)
 
+# Pedigree data with metafounder groups and markers for the genotyped animals.
+DATA$ss <- local({
+  d <- DATA$interior; ids <- d$pedigree$id
+  geno <- ids[21:40]
+  set.seed(20261307L)
+  M <- matrix(rbinom(length(geno) * 60L, 2L, 0.4), length(geno), 60L, dimnames = list(geno, sprintf("m%03d", 1:60)))
+  mf <- ifelse(is.na(d$pedigree$dam), "base", ""); names(mf) <- ids
+  d$extra <- list(M = M, mf_group = mf, Gamma = matrix(0.25, 1, 1, dimnames = list("base", "base")))
+  d
+})
+
 CASES <- list()
 add_case <- function(target, case, data, control, formula = "y ~ sex + animal(1 | id, pedigree = ped)",
                      family = "gaussian", REML = TRUE) {
@@ -170,6 +181,28 @@ add_case("precision", "iterations_1", "gen", ctl("julia", "precision", iteration
 add_case("single_step", "interior", "gen", ctl("julia", "single_step"), formula = "y ~ sex + single_step(1 | id, Hinv = Hinv)")
 add_case("single_step", "bad_key", "gen", ctl("julia", "single_step", variance_components = c(sigma_a2 = 1, sigma_e2 = 1)), formula = "y ~ sex + single_step(1 | id, Hinv = Hinv)")
 
+# --- group 3b: supplied-variance and construction routes ---------------------------------------------
+VC <- c(sigma_a2 = 0.8, sigma_e2 = 0.6)
+add_case("henderson_mme", "interior", "interior", ctl("julia", "henderson_mme", variance_components = VC))
+add_case("henderson_mme", "ml_allowed", "interior", ctl("julia", "henderson_mme", variance_components = VC), REML = FALSE)
+add_case("henderson_mme", "missing_variances", "interior", ctl("julia", "henderson_mme"))
+add_case("henderson_mme", "bad_variances", "interior", ctl("julia", "henderson_mme", variance_components = c(sigma_a2 = -1, sigma_e2 = 1)))
+add_case("henderson_mme", "bad_key", "interior", ctl("julia", "henderson_mme", initial = VC))
+F_MF <- "y ~ sex + metafounder(1 | id, pedigree = ped, group = mf_group, Gamma = Gamma)"
+add_case("metafounder", "interior", "ss", ctl("julia", "metafounder", variance_components = VC), formula = F_MF)
+add_case("metafounder", "bad_key", "ss", ctl("julia", "metafounder", iterations = 5L), formula = F_MF)
+F_SC <- "y ~ sex + single_step(1 | id, pedigree = ped, markers = M)"
+add_case("single_step_construct", "interior", "ss", ctl("julia", "single_step_construct"), formula = F_SC)
+add_case("single_step_construct", "iterations_1", "ss", ctl("julia", "single_step_construct", iterations = 1L), formula = F_SC)
+add_case("single_step_construct", "bad_key", "ss", ctl("julia", "single_step_construct", em_warmup = 1L), formula = F_SC)
+F_MS <- "y ~ sex + single_step(1 | id, pedigree = ped, markers = M, group = mf_group, Gamma = Gamma)"
+add_case("metafounder_single_step", "interior", "ss", ctl("julia", "metafounder_single_step"), formula = F_MS)
+add_case("snp_blup", "supplied", "gen", ctl("julia", "snp_blup", variance_components = c(sigma_g2 = 0.8, sigma_e2 = 0.6)), formula = F_GM)
+add_case("snp_blup", "reml", "gen", ctl("julia", "snp_blup"), formula = F_GM)
+add_case("snp_blup", "reml_ml_refused", "gen", ctl("julia", "snp_blup"), formula = F_GM, REML = FALSE)
+add_case("snp_blup", "bad_key", "gen", ctl("julia", "snp_blup", iterations = 5L), formula = F_GM)
+add_case("snp_blup", "bad_variance_names", "gen", ctl("julia", "snp_blup", variance_components = c(sigma_a2 = 1, sigma_e2 = 1)), formula = F_GM)
+
 # ---- run -------------------------------------------------------------------------------------
 payload_js <- function(p) {
   p <- unclass(p)
@@ -225,7 +258,7 @@ for (tg in targets) {
   for (nm in names(cs)) {
     o <- run_case(cs[[nm]])
     # the payload R sent depends on data and formula only: store it once and refer to it
-    key <- paste(cs[[nm]]$data, substr(digest::digest(cs[[nm]]$formula, algo = "md5"), 1, 8), sep = "_")
+    key <- paste(cs[[nm]]$data, substr(digest::digest(paste(cs[[nm]]$formula, cs[[nm]]$REML), algo = "md5"), 1, 8), sep = "_")
     if (is.null(payloads[[key]])) payloads[[key]] <- o$inputs$payload
     o$inputs$payload <- NULL; o$inputs$payload_ref <- key
     ins[[cs[[nm]]$case]] <- o$inputs; ans[[cs[[nm]]$case]] <- o$answers

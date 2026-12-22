@@ -12,7 +12,8 @@ using HSquared
 const ROUTE_DIR = joinpath(@__DIR__, "fixtures", "r_oracle", "route")
 # Targets whose fixture must exist. Add a name when its group of routes lands.
 const ROUTE_FILES = ["fit_animal_model", "sparse_reml", "ai_reml", "fit", "repeatability", "two_effect", "multi_effect", "direct_maternal",
-                     "genomic", "relmat", "precision", "single_step"]
+                     "genomic", "relmat", "precision", "single_step",
+                     "henderson_mme", "metafounder", "single_step_construct", "metafounder_single_step", "snp_blup"]
 
 # limits (absolute for h2 / log-likelihood, relative otherwise)
 const TOL_H2 = 4e-6
@@ -89,7 +90,9 @@ end
 
 # Compare Julia value `a` with the decoded R value `b`.
 function cmp!(bad, gaps, path, a, b)
-    if b isa NamedTuple && !(haskey(b, :names) && haskey(b, :values) && length(b) == 2)
+    if b === nothing
+        a === nothing || push!(bad, "$path: expected NULL, got $(typeof(a))")
+    elseif b isa NamedTuple && !(haskey(b, :names) && haskey(b, :values) && length(b) == 2)
         a isa NamedTuple || return push!(bad, "$path: expected a table/list, got $(typeof(a))")
         keys(a) == keys(b) || return push!(bad, "$path: keys/order $(collect(keys(a))) vs $(collect(keys(b)))")
         for k in keys(b)
@@ -152,7 +155,7 @@ function run_route(case, payloads)
     payload, ec, engine, se = route_inputs(case, payloads)
     target = HSquared.resolve_target(animal_summary(case),
         (engine = engine, engine_control = ec, se_method = se))
-    out = HSquared.fit_payload(payload, target; engine_control = Base.structdiff(ec, (target = 0, variance_components = 0)),
+    out = HSquared.fit_payload(payload, target; engine_control = Base.structdiff(ec, (target = 0,)),
                                se_method = se)
     return target, out, payload
 end
