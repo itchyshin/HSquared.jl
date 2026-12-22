@@ -342,6 +342,7 @@ end
 # ---- repeatability, two_effect (R: hs_fit_julia_repeatability_payload / _two_effect_payload) ------------
 
 _vec(x) = x isa AbstractVector ? x : [x]
+_unnamed(x) = x isa NamedTuple && haskey(x, :values) ? x.values : x   # an R named vector, names dropped
 _na_nan(x) = (x = Float64(x); isnan(x) ? missing : x)
 
 # A named numeric `initial` that must hold exactly `names_`; returned in that order.
@@ -865,6 +866,178 @@ function _route_genomic(payload, ec, se::Symbol, rel::Symbol)
     return (native = fit, result = result, spec = spec, warnings = _bridge_warnings(be))
 end
 
+# ---- supplied-variance and construction routes: henderson_mme, metafounder, single_step_construct,
+# ---- metafounder_single_step, snp_blup -------------------------------------------------------------------
+
+function _validate_supplied(vc, names_::Vector{Symbol}, target::String)
+    vc === nothing && _plain_error("`engine_control\$variance_components` is required when `target = \"", target, "\"`",
+        target == "snp_blup" ? " (named `sigma_g2` and `sigma_e2`)." : ".")
+    have = Set(Symbol.(collect(keys(vc))))
+    all(k -> k in have, names_) || _plain_error("`engine_control\$variance_components` must include ",
+        target == "snp_blup" ? "`sigma_g2` (genomic) and `sigma_e2` (residual) for `target = \"snp_blup\"`." : "`sigma_a2` and `sigma_e2`.")
+    vals = [Float64(vc[k]) for k in names_]
+    all(v -> isfinite(v) && v > 0, vals) || _plain_error("`engine_control\$variance_components` values must be positive and finite.")
+    return NamedTuple{Tuple(names_)}(Tuple(vals))
+end
+
+# R: hs_normalize_julia_henderson_mme_result (supplied variances, no optimiser).
+function _mme_result(mme, payload, vc, y)
+    bv = breeding_values(mme)
+    animal = (id = String.(collect(bv.ids)), value = Float64.(collect(bv.values)))
+    fixed, fnames = Float64.(collect(fixed_effects(mme))), _fixed_names(payload)
+    pev, rel = prediction_error_variance(mme), reliability(mme)
+    result = (
+        variance_components = (component = ["animal", "residual"], estimate = [vc.sigma_a2, vc.sigma_e2]),
+        heritability = (term = ["animal"], estimate = [vc.sigma_a2 / (vc.sigma_a2 + vc.sigma_e2)]),
+        breeding_values = animal,
+        fixed_effects = length(fixed) == length(fnames) ? _named(fnames, fixed) : (names = nothing, values = fixed),
+        random_effects = (animal = animal,),
+        predictions = NamedTuple{(Symbol(".fitted"),)}((Float64.(collect(fitted_values(mme))),)),
+        nobs = length(y),
+        diagnostics = (target = "henderson_mme", variance_components = "supplied", optimizer_status = "not_run"),
+        converged = true)
+    return merge(result, (prediction_error_variance = _id_values(pev), reliability = _id_values(rel)))
+end
+
+_spec_of(payload, target; method = "REML") = (method = String(method), family = (family = String(_pget(payload, :family)), link = "identity"), target = target)
+
+function _route_henderson(payload, ec, target::Symbol)
+    vc = _validate_supplied(_as_dict(_ctl(ec, :variance_components, nothing)), [:sigma_a2, :sigma_e2], String(target))
+    y, X, Z = Float64.(_pget(payload, :y)), Matrix{Float64}(_pget(payload, :X)), _sparse(_pget(payload, :Z))
+    ped, Ainv, rdiag = _pedigree_parts(payload)
+    pd = _pget(payload, :pedigree)
+    mme = _julia_fit(_DENSE_SCALE_HINT) do
+        if target === :metafounder
+            (_phas(payload, :group_of) && _phas(payload, :Gamma) && _pget(payload, :relationship_source) == "metafounder") ||
+                _plain_error("Internal bridge error: the metafounder payload is incomplete (needs group_of and Gamma).")
+            collect(String, ped.ids) == String.(_pget(pd, :id)) || error("metafounder: engine pedigree order != R order")
+            G = Matrix{Float64}(_pget(payload, :Gamma))
+            metafounder_animal_model(y, X, Z, ped, collect(_unnamed(_pget(payload, :group_of))), G, vc.sigma_a2, vc.sigma_e2; ids = ped.ids)
+        else
+            spec = animal_model_spec(y, X, Z, Ainv; ids = ped.ids, method = Symbol(_pget(payload, :method)), relationship_diag = rdiag)
+            henderson_mme(spec, vc.sigma_a2, vc.sigma_e2)
+        end
+    end
+    result = _mme_result(mme, payload, vc, y)
+    if target === :metafounder
+        rn(nt) = merge(nt, (component = _rename_col(nt.component, "animal", "metafounder"),))
+        result = _with(result, :variance_components, rn(result.variance_components))
+        result = _with(result, :heritability, (term = _rename_col(result.heritability.term, "animal", "metafounder"), estimate = result.heritability.estimate))
+        re = result.random_effects
+        result = _with(result, :random_effects, NamedTuple{Tuple(k === :animal ? :metafounder : k for k in keys(re))}(values(re)))
+        d = _with(_with(_with(result.diagnostics, :target, "metafounder"), :variance_components, "supplied_metafounder"), :gamma_source, "supplied")
+        result = _with(result, :diagnostics, d)
+    end
+    return (native = mme, result = result, spec = _spec_of(payload, String(target); method = _pget(payload, :method)), warnings = String[])
+end
+
+# single_step_construct and metafounder_single_step share everything but the engine call.
+function _route_single_step_construct(payload, ec, target::Symbol)
+    initial = _validate_initial_variances(_ctl(ec, :initial, (sigma_a2 = 1.0, sigma_e2 = 1.0)))
+    iterations = _validate_iterations(_ctl(ec, :iterations, 100))
+    mf = target === :metafounder_single_step
+    complete = _pget(payload, :relationship_source) in ("construct", "metafounder_single_step") && _phas(payload, :markers) &&
+               _phas(payload, :pedigree) && _phas(payload, :genotyped_rows)
+    complete || _plain_error("Internal bridge error: the single-step construction payload is incomplete (needs pedigree, markers, and genotyped_rows).")
+    be = _BridgeErrors()
+    y, X, Z = Float64.(_pget(payload, :y)), Matrix{Float64}(_pget(payload, :X)), _sparse(_pget(payload, :Z))
+    pd = _pget(payload, :pedigree)
+    ss = _pget(payload, :single_step)
+    markers, grows = Matrix{Float64}(_pget(payload, :markers)), Int.(_vec(_pget(payload, :genotyped_rows)))
+    init = (sigma_a2 = initial.sigma_a2, sigma_e2 = initial.sigma_e2)
+    fit = _julia_fit("raise ridge or blend_weight in engine_control") do
+        ped = normalize_pedigree(String.(_pget(pd, :id)), _parent_for_julia(_pget(pd, :sire)), _parent_for_julia(_pget(pd, :dam)))
+        collect(String, ped.ids) == String.(_pget(pd, :id)) ||
+            error(mf ? "metafounder single_step: engine pedigree order != R order" : "single_step construct: engine pedigree order != R order")
+        G = genomic_relationship_matrix(markers)
+        kw = (ids = ped.ids, tau = ss.tau, omega = ss.omega, blend_weight = ss.blend_weight, ridge = ss.ridge, initial = init, iterations = iterations)
+        if mf
+            Gamma = Matrix{Float64}(_pget(payload, :Gamma))
+            fit_metafounder_single_step_reml(y, X, Z, ped, collect(_unnamed(_pget(payload, :group_of))), Gamma, G, grows; kw...)
+        else
+            fit_single_step_reml(y, X, Z, pedigree_inverse(ped), additive_relationship(ped), G, grows; kw...)
+        end
+    end
+    raw = result_payload(fit)
+    raw = _attach_plot_data(raw, fit, be)
+    rel = String(_pget(payload, :relationship))
+    result = _normalize_result(raw, payload)
+    result = _with(result, :variance_components, merge(result.variance_components, (component = _rename_col(result.variance_components.component, "animal", rel),)))
+    result = _with(result, :heritability, (term = _rename_col(result.heritability.term, "animal", rel), estimate = result.heritability.estimate))
+    re = result.random_effects
+    result = _with(result, :random_effects, NamedTuple{Tuple(k === :animal ? Symbol(rel) : k for k in keys(re))}(values(re)))
+    d = result.diagnostics
+    if mf
+        d = _with(_with(_with(d, :target, "metafounder_single_step"), :variance_components, "estimated_metafounder_single_step_ai_reml"), :gamma_source, "supplied")
+    else
+        d = _with(d, :variance_components, "estimated_single_step_construct_ai_reml")
+    end
+    result = _with(result, :diagnostics, d)
+    return (native = fit, result = result, spec = _spec_of(payload, String(target)), warnings = _bridge_warnings(be))
+end
+
+# R: hs_marker_variance_explained_from_snp_blup
+function _marker_variance_explained(effects, markers, labels, p)
+    size(markers, 2) == length(effects) || _plain_error("Internal bridge error: marker effects and marker matrix columns are not aligned.")
+    (size(markers, 1) >= 1 && size(markers, 2) >= 1) || _plain_error("Internal bridge error: marker matrix is empty.")
+    (all(isfinite, effects) && all(isfinite, markers)) ||
+        _plain_error("Internal bridge error: marker variance explained requires finite marker effects and marker dosages.")
+    if p !== nothing
+        (length(p) == size(markers, 2) && all(isfinite, p)) || _plain_error("Internal bridge error: allele frequencies must align with marker columns.")
+        all(x -> 0 <= x <= 1, p) || _plain_error("Internal bridge error: allele frequencies must lie in [0, 1].")
+    end
+    center = p === nothing ? vec(sum(markers; dims = 1)) ./ size(markers, 1) : 2 .* p
+    cmv = vec(sum((markers .- center') .^ 2; dims = 1)) ./ size(markers, 1)
+    contribution = cmv .* effects .^ 2
+    total = sum(contribution)
+    proportion = total > 0 ? contribution ./ total : fill(missing, length(contribution))
+    return (marker = String.(labels), effect = Float64.(effects), centered_marker_variance = cmv, contribution = contribution,
+            proportion = proportion)
+end
+
+function _route_snp_blup(payload, ec)
+    (_pget(payload, :relationship_source) == "markers" && _phas(payload, :markers)) ||
+        _plain_error("Internal bridge error: SNP-BLUP requires a marker-matrix genomic payload.")
+    supplied = _ctl(ec, :variance_components, nothing)
+    vc = supplied === nothing ? nothing : _validate_supplied(_as_dict(supplied), [:sigma_g2, :sigma_e2], "snp_blup")
+    y, X, Z = Float64.(_pget(payload, :y)), Matrix{Float64}(_pget(payload, :X)), _sparse(_pget(payload, :Z))
+    M = Matrix{Float64}(_pget(payload, :markers))
+    Mrec = Matrix(Z * M)
+    snp = _julia_fit(_DENSE_SCALE_HINT) do
+        vc === nothing ? fit_snp_blup_reml(y, X, Mrec) : fit_snp_blup(y, X, Mrec, vc.sigma_g2, vc.sigma_e2)
+    end
+    Wind = centered_markers(M; allele_frequencies = snp.p).W
+    gebv = Wind * snp.marker_effects
+    fitted = X * snp.beta .+ snp.gebv
+    reml = vc === nothing
+    vcs = reml ? (sigma_g2 = Float64(snp.sigma_g2), sigma_e2 = Float64(snp.sigma_e2)) : vc
+    converged = reml ? snp.converged === true : true
+    beta, fnames = Float64.(collect(snp.beta)), _fixed_names(payload)
+    bv = (id = String.(_vec(_pget(payload, :ids))), value = Float64.(gebv))
+    effects = Float64.(collect(snp.marker_effects))
+    labels = _phas(payload, :marker_names) && _pget(payload, :marker_names) !== nothing && length(_vec(_pget(payload, :marker_names))) == length(effects) ?
+        String.(_vec(_pget(payload, :marker_names))) : string.(1:length(effects))
+    p = Float64.(collect(snp.p))
+    result = (
+        variance_components = (component = ["genomic", "residual"], estimate = [vcs.sigma_g2, vcs.sigma_e2]),
+        heritability = (term = ["genomic"], estimate = [vcs.sigma_g2 / (vcs.sigma_g2 + vcs.sigma_e2)]),
+        breeding_values = bv,
+        fixed_effects = length(beta) == length(fnames) ? _named(fnames, beta) : (names = nothing, values = beta),
+        marker_effects = (marker = labels, effect = effects),
+        marker_allele_frequencies = p,
+        marker_variance_explained = _marker_variance_explained(effects, Mrec, labels, p),
+        random_effects = (genomic = bv,),
+        predictions = NamedTuple{(Symbol(".fitted"),)}((Float64.(fitted),)),
+        nobs = length(y),
+        loglik = reml ? Float64(snp.loglik) : nothing,
+        diagnostics = (target = "snp_blup", variance_components = reml ? "estimated_snp_blup_reml" : "supplied",
+                       optimizer_status = !reml ? "not_run" : converged ? "converged" : "not_converged", n_markers = length(effects)),
+        converged = converged)
+    reml && (result = _with(result, :df, size(X, 2) + 2))
+    spec = (method = reml ? "SNP-BLUP-REML" : String(_pget(payload, :method)), family = (family = String(_pget(payload, :family)), link = "identity"), target = "snp_blup")
+    return (native = snp, result = result, spec = spec, warnings = String[])
+end
+
 # ---- fit_payload ------------------------------------------------------------------------------------
 
 """
@@ -898,6 +1071,9 @@ function fit_payload(payload, target::Symbol; engine_control = (;), se_method = 
     target === :two_effect && return _route_two_effect(payload, ec)
     target === :multi_effect && return _route_multi_effect(payload, ec)
     target in (:genomic, :single_step, :relmat, :precision) && return _route_genomic(payload, ec, se, target)
+    target in (:henderson_mme, :metafounder) && return _route_henderson(payload, ec, target)
+    target in (:single_step_construct, :metafounder_single_step) && return _route_single_step_construct(payload, ec, target)
+    target === :snp_blup && return _route_snp_blup(payload, ec)
     target === :direct_maternal && return _route_direct_maternal(payload, ec)
     _unsupported("target `", target, "` is not routed yet.")
 end
