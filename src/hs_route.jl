@@ -1131,7 +1131,7 @@ function resolve_target(spec_summary, control)
         t = ec[:target]
         (t isa AbstractString && !ismissing(t)) || _plain_error("`engine_control\$target` must be a single string.")
         t in ("matrix_free", "matrix_free_reml", "matfree", "matrix_free_mc_em_reml") &&
-            _unsupported("`engine_control\$target = \"", t, "\"` is not an R bridge target. HSquared.jl `fit_matrix_free_reml` ",
+            _unsupported("`engine_control\$target = \"", t, "\"` is not an R bridge target. The engine's matrix-free REML fitter ",
                 "(V1-MATFREE-REML) stays engine-only for experimental 0.9.0. Closest live R paths: `target = \"ai_reml\"` / ",
                 "`\"sparse_reml\"` for the univariate animal model, or `target = \"multi_effect\"` / `\"repeatability\"` ",
                 "with `scale_method = \"auto\"` for the related experimental large-scale Monte-Carlo route. public_covered_count stays 7.")

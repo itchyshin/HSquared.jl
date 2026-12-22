@@ -283,6 +283,7 @@ include("hs_extractors.jl")
 include("hs_gwas.jl")
 include("hs_route.jl")
 include("hs_frontend.jl")
+include("hs_docs.jl")
 
 export HSTable, HSNamed, HSMatrix, HSList, HSquaredError, HSquaredFit, HSquaredFitSummary,
     r_format, print_table,
