@@ -229,6 +229,8 @@ export AMDGPUBackend,
     repeatability_mme,
     result_payload,
     parse_payload_v2,
+    fit_payload,
+    resolve_target,
     fit_payload_v2,
     result_payload_v2,
     single_marker_scan,
@@ -291,5 +293,6 @@ export HSTable, HSNamed, HSMatrix, HSList, HSquaredError, HSquaredFit, HSquaredF
     random_coefficients, direct_heritability, direct_variance, partner_variance,
     direct_maternal_covariance, total_heritability, rr_correlation
 include("hs_gwas.jl")
+include("hs_route.jl")
 
 end
