@@ -157,7 +157,11 @@ end
 
 function hsmatrix(o::JObj)
     nr, nc = Int(o["nrow"]), Int(o["ncol"])
-    data = reshape(Float64[num(v) for v in aslist(o["data"])], nr, nc)
+    raw = aslist(o["data"])
+    # A character matrix stays a plain String matrix (R: is.numeric() is FALSE).
+    any(v -> v isa String && !(v in ("NaN", "Inf", "-Inf")), raw) && return reshape(String[v for v in raw], nr, nc)
+    # An NA in a numeric matrix is not finite either; NaN stands for it.
+    data = reshape(Float64[v === nothing ? NaN : num(v) for v in raw], nr, nc)
     rn = o["rownames"] === nothing ? nothing : String.(aslist(o["rownames"]))
     cn = o["colnames"] === nothing ? nothing : String.(aslist(o["colnames"]))
     return HSMatrix(data; rownames = rn, colnames = cn)
@@ -167,10 +171,10 @@ function value(o::JObj)
     t = o["\$t"]
     t == "table" && return table(o)
     t == "matrix" && return hsmatrix(o)
-    t == "named_chr" && return Pair{String,String}[n => v for (n, v) in zip(String.(aslist(o["names"])), aslist(o["values"]))]
+    t == "named_chr" && return Pair{String,Union{Missing,String}}[n => (v === nothing ? missing : v) for (n, v) in zip(String.(aslist(o["names"])), aslist(o["values"]))]
     if t == "vector"
         vs = aslist(o["values"])
-        return all(v -> v isa Union{Real,Nothing,String}, vs) && any(v -> v isa String, vs) ? String[v for v in vs] : Union{Missing,Float64}[num(v) for v in vs]
+        return all(v -> v isa Union{Real,Nothing,String}, vs) && any(v -> v isa String, vs) ? Union{Missing,String}[v === nothing ? missing : v for v in vs] : any(isnothing, vs) ? Union{Missing,Float64}[num(v) for v in vs] : Float64[num(v) for v in vs]
     end
     error("object kind $t")
 end
@@ -409,7 +413,7 @@ end # module SpecParity
 
 const SP = SpecParity
 const SPEC_FIXTURE = joinpath(@__DIR__, "fixtures", "r_oracle", "spec_cases.json")
-const SPEC_STAGE = 1
+const SPEC_STAGE = 2
 
 @testset "R parity: model spec and payload" begin
     @test isfile(SPEC_FIXTURE)

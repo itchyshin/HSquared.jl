@@ -439,7 +439,10 @@ for (cs in cases) {
       data_json, bundle_json, objects_json, expect)
   ))
 }
-if (length(problems)) stop(paste(c("oracle cases that did not behave as declared:", problems), collapse = "\n  "))
+if (length(problems)) {
+  writeLines(c("oracle cases that did not behave as declared:", problems), stderr())
+  stop("oracle cases did not behave as declared", call. = FALSE)
+}
 header <- obj(
   c("r_commit", "r_version", "package_version", "locale_collate", "digits", "n_cases", "script"),
   c(esc(r_commit), esc(R.version.string), esc(as.character(utils::packageVersion("hsquared"))), esc(Sys.getlocale("LC_COLLATE")),

@@ -1004,10 +1004,6 @@ function _primary_target(type, primary)
     return "fit_animal_model(y, X, Z, Ainv; method = :REML)"
 end
 
-# Stage 2 (relationship-matrix terms, metafounder, random regression) follows.
-_parse_relinv_primary_call(call, md) = _stop("relationship-matrix primary terms are not implemented yet")
-_parse_metafounder_call(call, md) = _stop("metafounder() is not implemented yet")
-_parse_rr_lhs(lhs, md) = _stop("rr() is not implemented yet")
 
 # ------------------------------------------------------------- the payload
 
@@ -1106,7 +1102,6 @@ function build_payload(spec::HSModelSpec)
         :ids => ids, :pedigree => prow, :metadata => meta))
 end
 
-_build_relinv_payload(spec, primary) = _stop("relationship-matrix payloads are not implemented yet")
 
 # --------------------------------------------------------------- hs_data()
 
@@ -1148,4 +1143,544 @@ function hs_data(phenotypes; pedigree = nothing, genotypes = nothing, markers = 
         expression = expression, expression_id = idsym, annotation = annotation,
         annotation_id = annotation_id === nothing ? nothing : Symbol(annotation_id), environment = environment,
         environment_id = environment_id === nothing ? nothing : Symbol(environment_id))
+end
+
+# ------------------------------------------------ random regression: rr()
+
+function _parse_rr_lhs(lhs, md)
+    nms, vals = _call_args(_unwrap(lhs))
+    cands = findall(n -> n == "" || n == "covariate", nms)
+    length(cands) == 1 || _stop("`rr()` must name exactly one covariate column, for example `rr(age, order = 2)`.")
+    cov_expr = _unwrap(vals[cands[1]])
+    cov_expr isa Symbol || _stop("The `rr()` covariate must be a bare column name, for example `rr(age, order = 2)`.")
+    covariate = String(cov_expr)
+    haskey(md.cols, covariate) || _stop("`rr()` covariate `", covariate, "` was not found in `data`.")
+    named = Pair{String,Any}[n => v for (n, v) in zip(nms, vals) if n != "" && n != "covariate"]
+    unsupported = [n for n in _named_names(named) if n != "order"]
+    isempty(unsupported) || _stop("`rr()` argument", _plural(length(unsupported), " ", "s "),
+        join(("`$(u)`" for u in unsupported), ", "), length(unsupported) > 1 ? " are planned, not implemented." : " is planned, not implemented.",
+        " The opt-in random-regression grammar currently accepts only `rr(covariate, order = k)`.")
+    order = _named_has(named, "order") ? _named_get(named, "order") : 2
+    order isa Symbol && _stop("`rr(order = ...)` must be supplied as a literal positive integer, ",
+        "for example `order = 2`; names are not evaluated in the formula parser.")
+    (_is_num(order) && isfinite(order) && order >= 1 && order <= typemax(Int32) && order == floor(order)) || _stop(
+        "`rr(order = ...)` must be a single positive integer (the number of ",
+        "Legendre coefficients; 2 = intercept + slope).")
+    values = md.cols[covariate]
+    _kind(values) in (:numeric, :integer) || _stop("`rr()` covariate `", covariate, "` must be numeric.")
+    any(e -> ismissing(e) || !isfinite(e), values) && _stop("`rr()` covariate `", covariate,
+        "` must contain only finite, non-missing values.")
+    v = Float64[e for e in values]
+    lower, upper = extrema(v)
+    upper > lower || _stop("`rr()` covariate `", covariate, "` must vary (its observed range has zero width), ",
+        "so it cannot be standardized to [-1, 1].")
+    return (covariate = covariate, values = v, order = Int(order), lower = lower, upper = upper)
+end
+
+# ------------------------------------------- relationship-matrix arguments
+
+_eval_matrix_arg(expr, md, what) =
+    try
+        _eval_expr(expr, md)
+    catch
+        _stop("Could not evaluate the `", what, "` argument (`", _deparse(expr), "`). Provide it as a matrix in the formula environment.")
+    end
+
+_rownames(m) = m isa HSMatrix ? m.rownames : nothing
+_colnames(m) = m isa HSMatrix ? m.colnames : nothing
+_dense(m) = Matrix{Float64}(m isa HSMatrix ? m.data : m)
+
+function _invalid_ids(x)
+    return x === nothing || any(isempty, x) || length(unique(x)) != length(x)
+end
+
+function _validate_genomic_ginv(ginv, what)
+    (ginv isa AbstractMatrix && eltype(ginv) <: Real) || _stop("`", what, "` must be a numeric matrix.")
+    (size(ginv, 1) < 1 || size(ginv, 1) != size(ginv, 2)) && _stop("`", what, "` must be a nonempty square matrix.")
+    any(!isfinite, ginv) && _stop("`", what, "` must contain only finite, non-missing values.")
+    ids, col_ids = _rownames(ginv), _colnames(ginv)
+    (_invalid_ids(ids) || _invalid_ids(col_ids)) && _stop("`", what, "` must have unique, non-missing, nonempty ",
+        "row/column names matching the genomic ids.")
+    ids == col_ids || _stop("`", what, "` row and column names must match in order.")
+    M = _dense(ginv)
+    scale = max(1.0, maximum(abs, M))
+    maximum(abs, M .- M') > 1e-10 * scale && _stop("`", what, "` must be symmetric.")
+    issuccess(cholesky(Hermitian(M, :U); check = false)) || _stop("`", what, "` must be positive definite.")
+    return ginv
+end
+
+function _validate_genomic_markers(markers)
+    (markers isa AbstractMatrix && eltype(markers) <: Real) || _stop("`markers` must be a numeric marker matrix.")
+    (size(markers, 1) < 1 || size(markers, 2) < 1) && _stop("`markers` must have at least one row and one marker column.")
+    any(!isfinite, markers) && _stop("`markers` must contain only finite, non-missing dosages.")
+    any(e -> e < 0 || e > 2, markers) && _abort_out_of_range(
+        "`markers` dosages must lie in the closed interval [0, 2]: the ",
+        "required convention is the biallelic allele count 0/1/2 (or an ",
+        "imputed dosage in [0, 2]). A matrix in the centered -1/0/1 ",
+        "convention must be recoded (add 1) before it is passed in.")
+    ids = _rownames(markers)
+    (ids === nothing || any(isempty, ids) || length(unique(ids)) != length(ids)) && _stop(
+        "`markers` must have unique, non-missing, nonempty row names matching the ids ",
+        "(one row per genotyped individual).")
+    mn = _colnames(markers)
+    (mn !== nothing && (any(isempty, mn) || length(unique(mn)) != length(mn))) && _stop(
+        "`markers` column names, when supplied, must be unique, non-missing, and nonempty.")
+    p = vec(sum(markers; dims = 1)) ./ size(markers, 1) ./ 2
+    k = 2 * sum(p .* (1 .- p))
+    (isfinite(k) && k > 0) || _stop("`markers` must contain polymorphic variation: the sample-frequency ",
+        "VanRaden denominator `k` must be positive.")
+    all(e -> e == 0 || e == 1, markers) && _spec_warn(:hsquared_zero_one_markers,
+        "markers look 0/1 coded; `genomic()` expects allele counts 0/1/2 ",
+        "(double a homozygous 0/1 panel)")
+    return markers
+end
+
+# R's all.equal() on two numeric matrices: relative mean difference over the
+# elements that differ, absolute when the target is tiny.
+function _all_equal(A, B, tol)
+    d = [(a, b) for (a, b) in zip(A, B) if a != b]
+    isempty(d) && return true
+    xy = sum(abs(a - b) for (a, b) in d) / length(d)
+    xn = sum(abs(a) for (a, _) in d) / length(d)
+    return (isfinite(xn) && xn > tol ? xy / xn : xy) <= tol
+end
+
+function _validate_relmat_matrix(mat, name)
+    (mat isa AbstractMatrix && eltype(mat) <: Real) || _stop("`", name, "` must be a numeric matrix.")
+    size(mat, 1) == size(mat, 2) || _stop("`", name, "` must be a square matrix.")
+    any(!isfinite, mat) && _stop("`", name, "` must contain only finite values.")
+    ids = _rownames(mat)
+    (ids === nothing || length(unique(ids)) != length(ids)) && _stop("`", name,
+        "` must have unique, non-missing row/column names matching the ids.")
+    ids == _colnames(mat) || _stop("`", name, "` row and column names must match.")
+    M = _dense(mat)
+    _all_equal(M, M', 1e-8) || _stop("`", name, "` must be symmetric.")
+    M = (M .+ M') ./ 2
+    issuccess(cholesky(Hermitian(M, :U); check = false)) || _stop("`", name, "` must be positive definite. ",
+        "Identical genotypes (monozygotic twins, clones, or repeated rows) make a relationship matrix singular. Ridge ",
+        "with `", name, " + 1e-6 * diag(nrow(", name, "))`; the printed residual is then E - 1e-6 * Va, so add that shift ",
+        "back before reporting h2. An ACE twin model is not available from `relmat()`.")
+    return HSMatrix(M; rownames = ids, colnames = _colnames(mat))
+end
+
+function _unknown_ids_message(term, what, unknown, ids_label)
+    shown = unknown[1:min(5, end)]
+    return string("`", term, "()` ids must be present in the `", what, "` ", ids_label, ". ID(s) not in the `", what, "`: ",
+        join(("`$(u)`" for u in shown), ", "), ".")
+end
+
+# `relmat(1 | id, K = K)` and `precision(1 | id, Q = Q)`: a supplied relationship
+# matrix (inverted to a precision) or a supplied precision.
+function _parse_supplied_relmat_call(call, md)
+    is_precision = _is_call(call, "precision")
+    term = is_precision ? "precision" : "relmat"
+    primary_arg = is_precision ? "Q" : "K"
+    accepted = is_precision ? ["Q", "Kinv"] : ["K", "Kinv", "Q"]
+    example = string("`", term, "(1 | id, ", primary_arg, " = ", primary_arg, ")`")
+    nms, vals, bar = _bar_parts(call, term, example)
+    (_is_call(bar, "|") && _nargs(bar) == 2) || _stop("The first `", term, "()` argument must be a random-effect expression such as `1 | id`.")
+    lhs = _unwrap(bar.args[2])
+    group_expr = _unwrap(bar.args[3])
+    _is_one(lhs) || _stop("Only random-intercept syntax ", example, " is implemented. ", term, " slopes are planned, not implemented.")
+    group_expr isa Symbol || _stop("The grouping variable in `", term, "()` must be a bare column name.")
+    group = String(group_expr)
+    haskey(md.cols, group) || _stop("`", term, "()` grouping variable `", group, "` was not found in `data`.")
+    named = _named(nms, vals)
+    unsupported = [n for n in unique(_named_names(named)) if !(n in accepted)]
+    isempty(unsupported) || _stop("`", term, "()` argument", _plural(length(unsupported), " ", "s "),
+        join(("`$(u)`" for u in unsupported), ", "), length(unsupported) > 1 ? " are " : " is ", "planned, not implemented.")
+    supplied = [a for a in accepted if _named_has(named, a)]
+    isempty(supplied) && _stop("`", term, "()` requires a `", primary_arg, "` argument (a ",
+        is_precision ? "precision (inverse) matrix" : "relationship matrix", " with id row/column names).")
+    length(supplied) > 1 && _stop("`", term, "()` takes exactly one of ", join(("`$(a)`" for a in accepted), " or "), ".")
+    arg_used = supplied[1]
+    mat = _validate_relmat_matrix(_eval_matrix_arg(_named_get(named, arg_used), md, arg_used), arg_used)
+    relinv = arg_used == "K" ? HSMatrix(_dense(mat) \ Matrix{Float64}(I, size(mat, 1), size(mat, 1)); rownames = mat.rownames, colnames = mat.colnames) : mat
+    relinv_ids = mat.rownames
+    observed = String[v for v in _as_character(md.cols[group])]
+    unknown = [o for o in unique(observed) if !(o in Set(relinv_ids))]
+    isempty(unknown) || _stop(_unknown_ids_message(term, arg_used, unknown, "dimnames"))
+    return (type = term, term = _deparse(call), design = "intercept", group = group, values = observed, ids = relinv_ids,
+        ginv = relinv, source = "supplied", relationship = term, covariance = "scalar")
+end
+
+# --------------------------------------------- genomic() and single_step()
+
+function _parse_relinv_primary_call(call, md)
+    call = _unwrap(call)
+    (_is_call(call, "relmat") || _is_call(call, "precision")) && return _parse_supplied_relmat_call(call, md)
+    term = _is_call(call, "genomic") ? "genomic" : "single_step"
+    arg_name = term == "genomic" ? "Ginv" : "Hinv"
+    example = string("`", term, "(1 | id, ", arg_name, " = ", arg_name, ")`")
+    nms, vals, bar = _bar_parts(call, term, example)
+    (_is_call(bar, "|") && _nargs(bar) == 2) || _stop("The first `", term, "()` argument must be a random-effect expression such as `1 | id`.")
+    lhs = _unwrap(bar.args[2])
+    group_expr = _unwrap(bar.args[3])
+    _is_one(lhs) || _abort_unsupported("Only random-intercept syntax ", example, " is implemented. ", term, " slopes are planned, not implemented.")
+    group_expr isa Symbol || _stop("The grouping variable in `", term, "()` must be a bare column name.")
+    group = String(group_expr)
+    haskey(md.cols, group) || _stop("`", term, "()` grouping variable `", group, "` was not found in `data`.")
+
+    if term == "single_step"
+        has_explicit = any(n -> n in ("pedigree", "markers"), nms)
+        has_hinv = any(n -> n in ("Hinv", "H"), nms)
+        bundle_construct = !has_hinv && md.is_bundle && _component(md, "pedigree") !== nothing && _component(md, "genotypes") !== nothing
+        (has_explicit || bundle_construct) && return _parse_single_step_construct(call, nms, vals, group, md)
+    end
+
+    accepted = term == "genomic" ? ["Ginv", "markers"] : [arg_name]
+    named = _named(nms, vals)
+    unsupported = [n for n in unique(_named_names(named)) if !(n in accepted)]
+    isempty(unsupported) || _stop("`", term, "()` argument", _plural(length(unsupported), " ", "s "),
+        join(("`$(u)`" for u in unsupported), ", "), " are planned, not implemented.")
+    supplied = [a for a in accepted if _named_has(named, a)]
+    if isempty(supplied)
+        extra = term == "genomic" ? " (or `markers` to build one)" : string(
+            ", or `pedigree = ped` + `markers = M` (or an `hs_data()` bundle with ",
+            "both a pedigree and genotypes) to construct one")
+        _stop("`", term, "()` requires a `", arg_name, "` argument (a relationship inverse with id dimnames)", extra, ".")
+    end
+    length(supplied) > 1 && _stop("`genomic()` takes exactly one of `Ginv` or `markers`.")
+    arg_used = supplied[1]
+    observed = String[v for v in _as_character(md.cols[group])]
+
+    if arg_used == "markers"
+        markers = _validate_genomic_markers(_eval_matrix_arg(_named_get(named, "markers"), md, "markers"))
+        ids = _rownames(markers)
+        unknown = [o for o in unique(observed) if !(o in Set(ids))]
+        if !isempty(unknown)
+            shown = unknown[1:min(5, end)]
+            _stop("`genomic()` ids must be present in the `markers` row names. ID(s) not ",
+                "in the `markers`: ", join(("`$(u)`" for u in shown), ", "), ".")
+        end
+        return (type = term, term = _deparse(call), design = "intercept", group = group, values = observed, ids = ids,
+            markers = markers, source = "markers", relationship = term, covariance = "scalar")
+    end
+    relinv = _validate_genomic_ginv(_eval_matrix_arg(_named_get(named, arg_used), md, arg_used), arg_used)
+    relinv_ids = _rownames(relinv)
+    unknown = [o for o in unique(observed) if !(o in Set(relinv_ids))]
+    isempty(unknown) || _stop(_unknown_ids_message(term, arg_used, unknown, "dimnames"))
+    return (type = term, term = _deparse(call), design = "intercept", group = group, values = observed, ids = relinv_ids,
+        ginv = relinv, source = "supplied", relationship = term, covariance = "scalar")
+end
+
+# The `hs_data()` genotypes as a marker matrix with the genotyped ids as row names.
+function _single_step_bundle_markers(genotypes, md)
+    genotypes isa AbstractMatrix && return genotypes
+    cols = _table_columns(genotypes)
+    if cols !== nothing
+        idcol = md.genotype_id
+        i = idcol === nothing ? nothing : findfirst(p -> p.first == idcol, cols)
+        if i !== nothing
+            ids = String[v for v in _as_character(last(cols[i]))]
+            rest = [p for p in cols if p.first != idcol]
+            M = isempty(rest) ? zeros(length(ids), 0) : Matrix{Float64}(reduce(hcat, [Float64.(last(p)) for p in rest]))
+            return HSMatrix(M; rownames = ids, colnames = first.(rest))
+        end
+        _stop("`hs_data()` `genotypes` must carry genotyped ids as a `", something(idcol, "id"),
+            "` column or row names to use the `single_step(1 | id)` shorthand; otherwise pass `markers =` explicitly.")
+    end
+    _stop("`hs_data()` `genotypes` must be a numeric matrix or data frame to use the `single_step(1 | id)` shorthand.")
+end
+
+function _reorder_rows(m, ord)
+    M = _dense(m)[ord, :]
+    return HSMatrix(M; rownames = _rownames(m)[ord], colnames = _colnames(m))
+end
+
+function _parse_single_step_construct(call, nms, vals, group, md)
+    named = _named(nms, vals)
+    any(n -> n in ("Hinv", "H"), _named_names(named)) && _stop("`single_step()` takes EITHER a precomputed `Hinv` ",
+        "(`single_step(1 | id, Hinv = Hinv)`) OR `pedigree` + `markers` to ",
+        "construct H^-1 -- not both.")
+    accepted = ["pedigree", "markers", "group", "Gamma", "tau", "omega", "blend_weight", "ridge"]
+    unsupported = [n for n in unique(_named_names(named)) if !(n in accepted)]
+    isempty(unsupported) || _stop("`single_step()` construction argument", _plural(length(unsupported), " ", "s "),
+        join(("`$(u)`" for u in unsupported), ", "), length(unsupported) > 1 ? " are" : " is", " planned, not implemented.")
+    ped_comp = _component(md, "pedigree")
+    geno_comp = _component(md, "genotypes")
+    if _named_has(named, "pedigree")
+        ped_df = _eval_pedigree(_named_get(named, "pedigree"), md)
+    elseif ped_comp !== nothing
+        ped_df = ped_comp
+    else
+        _stop("`single_step()` construction needs a pedigree (an explicit ",
+            "`pedigree = ped` or an `hs_data()` bundle with one): ",
+            "`single_step(1 | id, pedigree = ped, markers = M)`. For a precomputed ",
+            "inverse, write `single_step(1 | id, Hinv = Hinv)`.")
+    end
+    if _named_has(named, "markers")
+        markers = _eval_matrix_arg(_named_get(named, "markers"), md, "markers")
+    elseif geno_comp !== nothing
+        markers = _single_step_bundle_markers(geno_comp, md)
+    else
+        _stop("`single_step(1 | id, pedigree = ped, markers = M)` construction requires ",
+            "a `markers` matrix alongside `pedigree` (or an `hs_data()` bundle with ",
+            "genotypes). Supply a precomputed `Hinv` instead via ",
+            "`single_step(1 | id, Hinv = Hinv)`.")
+    end
+    markers = _validate_genomic_markers(markers)
+    observed = String[v for v in _as_character(md.cols[group])]
+    pedigree = _validate_pedigree(ped_df, md.cols[group], group)
+    ped_ids = pedigree.ids
+    geno_ids = _rownames(markers)
+    pedset = Set(ped_ids)
+    not_in_ped = [g for g in geno_ids if !(g in pedset)]
+    if !isempty(not_in_ped)
+        shown = not_in_ped[1:min(5, end)]
+        _stop("`single_step()` `markers` row ids must all be present in the pedigree. ",
+            "Genotyped id(s) not in the pedigree: ", join(("`$(u)`" for u in shown), ", "), ".")
+    end
+    pos = Dict(id => i for (i, id) in enumerate(ped_ids))
+    ped_pos = Int[pos[g] for g in geno_ids]
+    ord = sortperm(ped_pos)
+    genotyped_rows = ped_pos[ord]
+    markers = _reorder_rows(markers, ord)
+
+    has_group = _named_has(named, "group")
+    has_gamma = _named_has(named, "Gamma")
+    has_group != has_gamma && _stop("`single_step()` H^Gamma construction requires both `group` and ",
+        "`Gamma` together: `single_step(1 | id, pedigree = ped, markers = M, ",
+        "group = mf_group, Gamma = Gamma)`.")
+
+    function knob(name, default)
+        _named_has(named, name) || return default
+        v = try
+            _eval_expr(_named_get(named, name), md)
+        catch
+            _stop("object not found while evaluating `single_step()` `", name, "`.")
+        end
+        (v isa Real && !(v isa Bool) && isfinite(v)) || _stop("`single_step()` `", name, "` must be a single finite number.")
+        return Float64(v)
+    end
+
+    group_of = nothing
+    Gamma = nothing
+    gamma_labels = nothing
+    relationship = "single_step"
+    source = "construct"
+    if has_group
+        group_of = _validate_metafounder_group(_eval_metafounder_group(_named_get(named, "group"), md, "single_step"), pedigree, "single_step")
+        gamma = _validate_metafounder_gamma(_eval_metafounder_gamma(_named_get(named, "Gamma"), md, "single_step"), group_of, pedigree, "single_step")
+        Gamma = gamma.Gamma
+        gamma_labels = gamma.labels
+        relationship = "metafounder_single_step"
+        source = "metafounder_construct"
+    end
+    return (type = "single_step", source = source, term = _deparse(call), design = "intercept", group = group,
+        values = observed, ids = ped_ids, pedigree = pedigree, markers = markers, genotyped_rows = genotyped_rows,
+        group_of = group_of, Gamma = Gamma, gamma_labels = gamma_labels,
+        tau = knob("tau", 1.0), omega = knob("omega", 1.0), blend_weight = knob("blend_weight", 0.0), ridge = knob("ridge", 0.0),
+        relationship = relationship, covariance = "scalar")
+end
+
+# ------------------------------------------------------------ metafounder
+
+function _eval_metafounder_group(expr, md, term)
+    try
+        return _eval_expr(expr, md)
+    catch
+        _stop("Could not evaluate `", term, "()` metafounder `group = ", _deparse(expr),
+            "`. Provide an ID-named vector of metafounder group labels.")
+    end
+end
+
+function _eval_metafounder_gamma(expr, md, term)
+    try
+        return _eval_expr(expr, md)
+    catch
+        _stop("Could not evaluate `", term, "()` `Gamma = ", _deparse(expr),
+            "`. Provide a supplied metafounder relationship matrix.")
+    end
+end
+
+function _validate_metafounder_group(group_of, pedigree, term)
+    label = string("`", term, "()`")
+    ped_ids = pedigree.ids
+    names_in = nothing
+    values = nothing
+    tc = group_of isa AbstractMatrix ? nothing : _table_columns(group_of)
+    if group_of isa AbstractVector && !isempty(group_of) && all(e -> e isa Pair, group_of)
+        names_in = String[string(p.first) for p in group_of]
+        values = Union{Missing,String}[ismissing(p.second) ? missing : string(p.second) for p in group_of]
+    elseif tc !== nothing && !(group_of isa AbstractVector)
+        nms = first.(tc)
+        id_col = [n for n in ("id", "animal") if n in nms]
+        group_col = [n for n in ("group", "metafounder", "mf_group") if n in nms]
+        (isempty(id_col) || isempty(group_col)) && _stop(label, " metafounder `group` data frames must contain an ",
+            "`id` (or `animal`) column and a `group` column.")
+        names_in = String[v for v in _as_character(last(tc[findfirst(p -> p.first == id_col[1], tc)]))]
+        values = _as_character(last(tc[findfirst(p -> p.first == group_col[1], tc)]))
+    elseif group_of isa AbstractMatrix
+        _stop(label, " metafounder `group` must be a vector or data frame, not a matrix.")
+    elseif group_of isa AbstractVector
+        values = _as_character(group_of)
+    else
+        _stop(label, " metafounder `group` must be named by pedigree IDs so it can be reordered to normalized pedigree order.")
+    end
+    (names_in === nothing || any(isempty, names_in)) && _stop(label,
+        " metafounder `group` must be named by pedigree IDs so ",
+        "it can be reordered to normalized pedigree order.")
+    if length(unique(names_in)) != length(names_in)
+        dup = unique([n for (i, n) in enumerate(names_in) if n in names_in[1:(i - 1)]])[1]
+        _stop(label, " metafounder `group` has duplicated id `", dup, "`.")
+    end
+    nameset = Set(names_in)
+    missing_ids = [i for i in ped_ids if !(i in nameset)]
+    if !isempty(missing_ids)
+        _stop(label, " metafounder `group` is missing pedigree id(s): ", join(("`$(u)`" for u in missing_ids[1:min(5, end)]), ", "), ".")
+    end
+    pedset = Set(ped_ids)
+    extra_ids = [i for i in names_in if !(i in pedset)]
+    if !isempty(extra_ids)
+        _stop(label, " metafounder `group` includes id(s) not in the normalized pedigree: ",
+            join(("`$(u)`" for u in extra_ids[1:min(5, end)]), ", "), ".")
+    end
+    where_ = Dict(n => i for (i, n) in enumerate(names_in))
+    aligned = Union{Missing,String}[values[where_[i]] for i in ped_ids]
+    needs = [ismissing(pedigree.data.sire[i]) || ismissing(pedigree.data.dam[i]) for i in eachindex(ped_ids)]
+    bad = needs .& [ismissing(a) || isempty(a) for a in aligned]
+    if any(bad)
+        _stop(label, " metafounder `group` must provide non-missing labels ",
+            "for animals with unknown parents. Missing label(s): ",
+            join(("`$(u)`" for u in ped_ids[bad][1:min(5, end)]), ", "), ".")
+    end
+    return String[ismissing(a) ? "" : a for a in aligned]
+end
+
+function _validate_metafounder_gamma(Gamma, group_of, pedigree, term)
+    label = string("`", term, "()`")
+    # as.matrix(): a bare number or vector becomes a one-column matrix.
+    Gamma isa Real && !(Gamma isa Bool) && (Gamma = fill(Float64(Gamma), 1, 1))
+    Gamma isa AbstractVector && eltype(Gamma) <: Real && (Gamma = reshape(Float64.(Gamma), :, 1))
+    (Gamma isa AbstractMatrix && eltype(Gamma) <: Real) || _stop(label, " `Gamma` must be a numeric matrix.")
+    size(Gamma, 1) == size(Gamma, 2) || _stop(label, " `Gamma` must be square.")
+    all(isfinite, Gamma) || _stop(label, " `Gamma` must contain only finite values.")
+    G = _dense(Gamma)
+    rn, cn = _rownames(Gamma), _colnames(Gamma)
+    # all.equal(Gamma, t(Gamma)) also compares dimnames, so unequal row and column names read as "not symmetric".
+    (_all_equal(G, G', 1e-10) && rn == cn) || _stop(label, " `Gamma` must be symmetric.")
+    needs = [ismissing(pedigree.data.sire[i]) || ismissing(pedigree.data.dam[i]) for i in eachindex(pedigree.ids)]
+    labels = unique(group_of[needs])
+    labels = [l for l in labels if !isempty(l)]
+    isempty(labels) && _stop(label, " metafounder `group` resolved no unknown-parent metafounder labels.")
+    size(G, 1) == length(labels) || _stop(label, " `Gamma` must have one row/column per resolved ",
+        "metafounder group (", length(labels), "); got ", size(G, 1), ".")
+    if length(labels) > 1 && rn === nothing && cn === nothing
+        _stop(label, " `Gamma` must have row and column names when more than one metafounder group is resolved.")
+    end
+    if rn !== nothing || cn !== nothing
+        (rn === nothing || cn === nothing || rn != cn) && _stop(label, " `Gamma` row names and column names must match.")
+        length(unique(rn)) == length(rn) || _stop(label, " `Gamma` group names must be unique.")
+        (!issubset(labels, rn) || !issubset(rn, labels)) && _stop(label,
+            " `Gamma` dimnames must match the resolved metafounder group labels.")
+        idx = [findfirst(==(l), rn) for l in labels]
+        G = G[idx, idx]
+    end
+    ev = eigvals(Symmetric(G))
+    scale = max(1.0, maximum(abs, G))
+    minimum(ev) < -1e-10 * scale && _stop(label, " `Gamma` must be positive semidefinite.")
+    return (Gamma = G, labels = labels)
+end
+
+function _parse_metafounder_call(call, md)
+    call = _unwrap(call)
+    nms, vals = _call_args(call)
+    "formula" in nms && _stop("`metafounder()` does not accept `formula =`. Write the random-effect ",
+        "expression as the first argument, for example ",
+        "`metafounder(1 | id, pedigree = ped, group = mf_group, Gamma = Gamma)`.")
+    repeated = unique([n for (i, n) in enumerate(nms) if n != "" && n in nms[1:(i - 1)]])
+    isempty(repeated) || _stop("`metafounder()` argument ", join(("`$(r)`" for r in repeated), ", "),
+        " was supplied more than once. The extra value would be ignored.")
+    cands = findall(==(""), nms)
+    length(cands) == 1 || _stop("`metafounder()` must have one random-effect expression, for example ",
+        "`metafounder(1 | id, pedigree = ped, group = mf_group, Gamma = Gamma)`.")
+    bar = _unwrap(vals[cands[1]])
+    (_is_call(bar, "|") && _nargs(bar) == 2) || _stop("The first `metafounder()` argument must be a random-effect expression ",
+        "such as `1 | id`.")
+    lhs = _unwrap(bar.args[2])
+    group_expr = _unwrap(bar.args[3])
+    _is_one(lhs) || _abort_unsupported("Only random-intercept syntax `metafounder(1 | id, ...)` is implemented. ",
+        "Metafounder slopes are planned, not implemented.")
+    group_expr isa Symbol || _stop("The grouping variable in `metafounder()` must be a bare column name.")
+    group = String(group_expr)
+    haskey(md.cols, group) || _stop("`metafounder()` grouping variable `", group, "` was not found in `data`.")
+    named = _named(nms, vals)
+    unsupported = [n for n in unique(_named_names(named)) if !(n in ("pedigree", "group", "Gamma"))]
+    isempty(unsupported) || _stop("`metafounder()` argument", _plural(length(unsupported), " ", "s "),
+        join(("`$(u)`" for u in unsupported), ", "),
+        length(unsupported) > 1 ? " are planned, not implemented." : " is planned, not implemented.")
+    (_named_has(named, "group") && _named_has(named, "Gamma")) || _stop("`metafounder()` requires both `group` and `Gamma`: ",
+        "`metafounder(1 | id, pedigree = ped, group = mf_group, Gamma = Gamma)`.")
+    ped_in = _resolve_animal_pedigree(named, md)
+    pedigree = _validate_pedigree(ped_in.data, md.cols[group], group)
+    group_of = _validate_metafounder_group(_eval_metafounder_group(_named_get(named, "group"), md, "metafounder"), pedigree, "metafounder")
+    gamma = _validate_metafounder_gamma(_eval_metafounder_gamma(_named_get(named, "Gamma"), md, "metafounder"), group_of, pedigree, "metafounder")
+    return (type = "metafounder", term = _deparse(call), design = "intercept", group = group,
+        values = String[v for v in _as_character(md.cols[group])], relationship = "metafounder", covariance = "scalar",
+        pedigree_source = ped_in.source, pedigree = pedigree, group_of = group_of, Gamma = gamma.Gamma,
+        gamma_labels = gamma.labels, gamma_source = "supplied")
+end
+
+# ------------------------------------------ payload: relationship-matrix terms
+
+function _build_relinv_payload(spec::HSModelSpec, primary)
+    observed = primary.values
+    ids = primary.ids
+    id_index = _match_index(observed, ids, "observed IDs are not aligned with the relationship-inverse dimnames.")
+    Z = _incidence(id_index, length(ids))
+    source = get(primary, :source, "supplied")
+    y = spec.response.values
+    X = spec.fixed.design
+    fit_target = string("HSquared.", spec.target_text)
+    if source in ("construct", "metafounder_construct")
+        ped = primary.pedigree.data
+        is_mf = source == "metafounder_construct"
+        meta = (response = spec.response.name, response_type = "univariate", trait_names = nothing,
+            fixed_colnames = spec.fixed.colnames, animal_id_column = primary.group, observed_ids = observed,
+            observed_id_index = id_index, fixed_terms = spec.fixed.terms, contrasts = spec.fixed.contrasts,
+            relationship = primary.relationship, n_genotyped = length(primary.genotyped_rows),
+            gamma_source = is_mf ? "supplied" : nothing, julia_fit_target = fit_target)
+        return HSPayload(HSSpecList(
+            :y => y, :Y => nothing, :X => X, :Z => Z, :Z2 => nothing, :effect2 => nothing, :Ainv => nothing, :Ginv => nothing,
+            :markers => _dense(primary.markers), :marker_names => _colnames(primary.markers),
+            :genotyped_rows => primary.genotyped_rows, :group_of => primary.group_of, :Gamma => primary.Gamma,
+            :gamma_labels => primary.gamma_labels,
+            :single_step => (tau = primary.tau, omega = primary.omega, blend_weight = primary.blend_weight, ridge = primary.ridge),
+            :relationship_source => is_mf ? "metafounder_single_step" : "construct", :relationship => primary.relationship,
+            :method => spec.method, :family => spec.family.family, :ids => ids,
+            :pedigree => (id = ped.id, sire = ped.sire, dam = ped.dam), :metadata => meta))
+    end
+    markers = nothing
+    ginv = nothing
+    marker_names = nothing
+    if source == "markers"
+        marker_names = _colnames(primary.markers)
+        markers = _dense(primary.markers)
+    else
+        ginv = _dense(primary.ginv)
+    end
+    payload_source = primary.relationship == "genomic" && source == "supplied" ? "supplied_Ginv" : source
+    provenance = if payload_source == "markers"
+        (relationship_source = "markers", relationship_method = "vanraden1", allele_frequency_source = "sample", ridge = 0.01,
+            scale_denominator = missing, relationship_scale = "K_lambda", id_order_fingerprint = missing,
+            marker_content_fingerprint = missing, kernel_fingerprint = missing, precision_fingerprint = missing)
+    elseif payload_source == "supplied_Ginv"
+        (relationship_source = "supplied_Ginv", relationship_method = missing, allele_frequency_source = missing,
+            ridge = missing, scale_denominator = missing, relationship_scale = "inverse_of_supplied_precision",
+            id_order_fingerprint = missing, marker_content_fingerprint = missing, kernel_fingerprint = missing,
+            precision_fingerprint = missing)
+    else
+        nothing
+    end
+    meta = (response = spec.response.name, response_type = "univariate", trait_names = nothing,
+        fixed_colnames = spec.fixed.colnames, animal_id_column = primary.group, observed_ids = observed,
+        observed_id_index = id_index, fixed_terms = spec.fixed.terms, contrasts = spec.fixed.contrasts,
+        relationship = primary.relationship, julia_fit_target = fit_target)
+    return HSPayload(HSSpecList(
+        :y => y, :Y => nothing, :X => X, :Z => Z, :Z2 => nothing, :effect2 => nothing, :Ainv => nothing, :Ginv => ginv,
+        :markers => markers, :marker_names => marker_names, :relationship_source => payload_source,
+        :ridge => payload_source == "markers" ? 0.01 : missing, :relationship_provenance => provenance,
+        :relationship => primary.relationship, :method => spec.method, :family => spec.family.family, :ids => ids,
+        :pedigree => nothing, :metadata => meta))
 end
