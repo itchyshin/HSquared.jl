@@ -608,7 +608,8 @@ function _hs_conv_call(x::Expr, ctx::_Ctx)
         if f === Symbol("\$") && n == 2
             b = args[2]
             (b isa Symbol || b isa AbstractString) ||
-                return _hs_issue!(ctx, x, "R reads `a\$b(...)` as a call of `a\$b`, which formulas do not support", string(x))
+                return _hs_issue!(ctx, x, "R's `\$` takes only a name on its right, but Julia has grouped what follows it " *
+                                  "into one expression", r_deparse(Expr(:call, f, _hs_conv(args[1], ctx), _hs_conv(b, ctx))))
             return Expr(:call, f, _hs_conv(args[1], ctx), b isa Symbol ? b : String(b))
         elseif f === :%
             a = n == 2 ? args[1] : nothing
@@ -636,7 +637,7 @@ function _hs_conv_call(x::Expr, ctx::_Ctx)
     out = Any[]
     for a in args
         if a isa Expr && a.head === :kw
-            push!(out, Expr(:kw, a.args[1], _hs_conv(a.args[2], ctx)))
+            push!(out, Expr(:kw, Symbol(a.args[1]), _hs_conv(a.args[2], ctx)))
         elseif a isa Expr && a.head === :parameters
             push!(out, _hs_issue!(ctx, x, "`;` separates arguments in Julia only; R uses commas", string(a)))
         else

@@ -35,6 +35,7 @@ include("test_issue_416_sibling_fitters_warning.jl")
 include("test_issue_407_docs_note.jl")
 include("test_issue_412_monotone_ai_reml.jl")
 include("test_issue_275_mixedmodels_surface.jl")
+include("test_hs_formula.jl")
 
 # dense NRM helper lives in src now: HSquared._numerator_relationship (src/pedigree.jl)
 

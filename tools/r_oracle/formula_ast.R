@@ -45,6 +45,7 @@ encode <- function(x, consts) {
   if (is.numeric(x)) {
     txt <- consts$take()
     if (grepl("^[0-9]+L?$", txt)) return(list(i = sub("L$", "", txt)))
+    if (grepl("L$", txt)) return(list(i = sprintf("%d", as.integer(x))))
     if (is.finite(x)) return(list(n = sprintf("%.17g", x)))
     if (txt %in% c("Inf", "NaN")) return(list(n = txt))
     stop("unsupported constant ", txt)

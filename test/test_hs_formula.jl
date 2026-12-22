@@ -4,6 +4,7 @@
 # The oracle is test/fixtures/r_oracle/formula_ast.json, written by tools/r_oracle/formula_ast.R:
 # every formula in the R package repo plus operator stress formulas, each with R's own parse tree.
 using HSquared
+using HSquared: HSFormulaError
 using Test
 using JSON3
 
@@ -103,12 +104,13 @@ end
                 rep = replacement(got)
                 @test rep !== nothing && occursin("part", got.msg)
                 rep === nothing && continue
-                if same_mod_parens(tree(rep), expected)
+                rt = try tree(rep) catch; nothing end
+                if rt !== nothing && same_mod_parens(rt, expected)
                     continue          # the printed hs"..." text is the R formula
                 end
                 # Otherwise the original had parentheses Julia drops.  The refusal is right only if
                 # Julia cannot tell the two texts apart while R reads them differently.
-                justified = Meta.parse(rep) == Meta.parse(text) && !same_mod_parens(tree(rep), expected)
+                justified = rt !== nothing && Meta.parse(rep) == Meta.parse(text) && !same_mod_parens(rt, expected)
                 n_justified += justified
                 justified || @info "unexplained refusal" text rep
                 @test justified
@@ -217,7 +219,7 @@ end
         @test hs"y ~ x**2".rhs == Expr(:call, :^, :x, 2)
         @test hs"~ x".lhs === nothing
         @test string(hs"y ~ a:b + animal(1 | id)") == "hs\"y ~ a:b + animal(1 | id)\""
-        @test HSquared.r_deparse(hs"y ~ f(a, b = TRUE) + `a b`") == "y ~ f(a, b = TRUE) + `a b`"
+        @test HSquared.r_deparse(HSquared._hs_root(hs"y ~ f(a, b = TRUE) + `a b`")) == "y ~ f(a, b = TRUE) + `a b`"
 
         msg(t) = (e = thrown(() -> HSquared.parse_r_formula(t)); e isa HSFormulaError ? e.msg : "")
         @test occursin("column 9", msg("y ~ x + )")) && occursin("y ~ x + )", msg("y ~ x + )"))
