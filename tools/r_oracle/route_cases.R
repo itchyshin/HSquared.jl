@@ -97,6 +97,33 @@ DATA$ss <- local({
   d
 })
 
+# Multivariate data on the same pedigree: t traits with a genetic covariance G and a residual R.
+simulate_mv <- function(seed, G, R, n = 40L, n_founders = 12L, na_rows = integer(), reps = 1L, PE = NULL) {
+  base <- simulate_animal(seed, 1, n = n, n_founders = n_founders)
+  ped <- base$pedigree; ids <- ped$id; tt <- ncol(G)
+  set.seed(seed + 7L)
+  LG <- t(chol(G)); LR <- t(chol(R))
+  a <- matrix(0, n, tt)
+  for (i in seq_len(n)) {
+    if (i <= n_founders) a[i, ] <- LG %*% rnorm(tt)
+    else a[i, ] <- 0.5 * (a[match(ped$sire[i], ids), ] + a[match(ped$dam[i], ids), ]) + sqrt(0.5) * (LG %*% rnorm(tt))
+  }
+  sex <- base$data$sex
+  idx <- rep(seq_len(n), each = reps)
+  pe <- if (is.null(PE)) matrix(0, n, tt) else t(apply(matrix(rnorm(n * tt), n, tt), 1, function(z) t(chol(PE)) %*% z))
+  Y <- sapply(seq_len(tt), function(k) 10 + 0.5 * k * (sex[idx] == "m") + a[idx, k] + pe[idx, k] + (LR %*% t(matrix(rnorm(length(idx) * tt), length(idx), tt)))[k, ])
+  Y <- round(matrix(Y, length(idx), tt), 6)
+  for (r in na_rows) Y[r, tt] <- NA
+  d <- data.frame(id = ids[idx], sex = sex[idx], stringsAsFactors = FALSE)
+  for (k in seq_len(tt)) d[[paste0("t", k)]] <- Y[, k]
+  list(data = d, pedigree = ped)
+}
+G2 <- matrix(c(0.8, 0.4, 0.4, 0.6), 2); R2 <- matrix(c(0.6, 0.1, 0.1, 0.5), 2)
+DATA$mv <- simulate_mv(20261401L, G2, R2)
+DATA$mv_na <- simulate_mv(20261402L, G2, R2, na_rows = c(3L, 17L, 30L))
+DATA$mv_boundary <- simulate_mv(20261507L, diag(c(1e-8, 1e-8)), R2)   # trait 1 genetic variance estimated at exactly 0
+DATA$mv4 <- simulate_mv(20261404L, 0.6 * (matrix(0.5, 4, 4) + diag(0.5, 4)) + diag(c(0.3, 0.2, 0.4, 0.3)), 0.5 * diag(4) + 0.1, n = 60L, n_founders = 20L)
+
 CASES <- list()
 add_case <- function(target, case, data, control, formula = "y ~ sex + animal(1 | id, pedigree = ped)",
                      family = "gaussian", REML = TRUE) {
@@ -203,6 +230,38 @@ add_case("snp_blup", "reml_ml_refused", "gen", ctl("julia", "snp_blup"), formula
 add_case("snp_blup", "bad_key", "gen", ctl("julia", "snp_blup", iterations = 5L), formula = F_GM)
 add_case("snp_blup", "bad_variance_names", "gen", ctl("julia", "snp_blup", variance_components = c(sigma_a2 = 1, sigma_e2 = 1)), formula = F_GM)
 
+# --- group 4: multivariate ------------------------------------------------------------------------
+F_MV <- "cbind(t1, t2) ~ sex + animal(1 | id, pedigree = ped)"
+F_MV4 <- "cbind(t1, t2, t3, t4) ~ 1 + animal(1 | id, pedigree = ped)"
+add_case("multivariate", "default_fit", "mv", ctl("fit"), formula = F_MV)
+add_case("multivariate", "default_fit_missing_trait", "mv_na", ctl("fit"), formula = F_MV)
+add_case("multivariate", "interior", "mv", ctl("julia", "multivariate"), formula = F_MV)
+add_case("multivariate", "auto_target", "mv", ctl("julia"), formula = F_MV)
+add_case("multivariate", "boundary", "mv_boundary", ctl("julia", "multivariate"), formula = F_MV)
+add_case("multivariate", "iterations_1", "mv", ctl("julia", "multivariate", iterations = 1L), formula = F_MV)
+add_case("multivariate", "diagonal", "mv", ctl("julia", "multivariate", genetic_structure = "diagonal"), formula = F_MV)
+add_case("multivariate", "initial", "mv", ctl("julia", "multivariate", initial = list(G0 = diag(2) * 0.5, R0 = diag(2) * 0.5)), formula = F_MV)
+add_case("multivariate", "factor_analytic", "mv4", ctl("julia", "multivariate", genetic_structure = "factor_analytic", rank = 1L,
+  julia_project = jl_project, iterations = 300L), formula = F_MV4)   # does not converge in 300 iterations; labelled so
+add_case("multivariate", "fa_iterations_1", "mv4", ctl("julia", "multivariate", genetic_structure = "factor_analytic", rank = 1L,
+  julia_project = jl_project, iterations = 1L), formula = F_MV4)
+add_case("multivariate", "fa_wrong_traits", "mv", ctl("julia", "multivariate", genetic_structure = "factor_analytic", rank = 1L,
+  julia_project = jl_project), formula = F_MV)
+add_case("multivariate", "fa_no_project", "mv4", ctl("julia", "multivariate", genetic_structure = "factor_analytic", rank = 1L), formula = F_MV4)
+add_case("multivariate", "fa_rank_2", "mv4", ctl("julia", "multivariate", genetic_structure = "factor_analytic", rank = 2L,
+  julia_project = jl_project), formula = F_MV4)
+add_case("multivariate", "lowrank_refused", "mv", ctl("julia", "multivariate", genetic_structure = "lowrank"), formula = F_MV)
+add_case("multivariate", "structure_unknown", "mv", ctl("julia", "multivariate", genetic_structure = "banded"), formula = F_MV)
+add_case("multivariate", "rank_without_fa", "mv", ctl("julia", "multivariate", genetic_structure = "diagonal", rank = 1L), formula = F_MV)
+add_case("multivariate", "structure_on_other_target", "mv", ctl("julia", "ai_reml", genetic_structure = "diagonal"), formula = F_MV)
+add_case("multivariate", "bad_key", "mv", ctl("julia", "multivariate", scale_method = "auto"), formula = F_MV)
+add_case("multivariate", "bad_initial", "mv", ctl("julia", "multivariate", initial = list(G0 = diag(2))), formula = F_MV)
+add_case("multivariate", "bad_initial_pd", "mv", ctl("julia", "multivariate", initial = list(G0 = matrix(c(1, 2, 2, 1), 2), R0 = diag(2))), formula = F_MV)
+add_case("multivariate", "univariate_target_refused", "mv", ctl("julia", "ai_reml"), formula = F_MV)
+add_case("multivariate", "target_on_univariate_refused", "interior", ctl("julia", "multivariate"))
+add_case("multivariate", "max_dense_cells_small", "mv", ctl("julia", "multivariate", max_dense_cells = 100), formula = F_MV)
+add_case("multivariate", "fit_target_refused", "mv", ctl("fit", target = "multivariate"), formula = F_MV)
+
 # ---- run -------------------------------------------------------------------------------------
 payload_js <- function(p) {
   p <- unclass(p)
@@ -215,11 +274,13 @@ compact <- function(x) {
   if (!is.list(x)) return(x)
   if (identical(x[["kind"]], "object")) return(x)
   drop <- c("extra_attrs", "length", "row_names_automatic", "row_names", "levels", "class", "dimnames", "dimnames_names", "rownames", "colnames")
+  if (identical(x[["kind"]], "matrix")) drop <- setdiff(drop, c("rownames", "colnames"))
   if (!is.null(names(x)) && !is.null(x[["kind"]])) x <- x[setdiff(names(x), drop)]
   lapply(x, compact)
 }
 # to_js drops the names of a named numeric vector; write it as a named list so `initial` keeps them.
 jsonable <- function(x) {
+  if (is.matrix(x)) return(val_js(x))
   if (is.list(x)) return(lapply(x, jsonable))
   if (is.atomic(x) && !is.null(names(x)) && length(x) > 1L) return(as.list(x))
   x
@@ -232,10 +293,13 @@ run_case <- function(cs) {
   ctrl <- do.call(hs_control, c(
     list(engine = cs$control$engine, engine_control = cs$control$engine_control),
     if (!is.null(cs$control$se_method)) list(se_method = cs$control$se_method)))
-  res <- capture(hsquared(f, ds$data, family = stats::gaussian(), REML = cs$REML, control = ctrl))
+  fam <- switch(cs$family, gaussian = stats::gaussian(), poisson = stats::poisson(), binomial = stats::binomial(), stop("family"))
+  # "once per session" warnings are reset so that every case records its own warning list
+  rm(list = ls(envir = hsquared:::hs_session_flags), envir = hsquared:::hs_session_flags)
+  res <- capture(hsquared(f, ds$data, family = fam, REML = cs$REML, control = ctrl))
   # the dataset holds every column; the formula picks what it needs
-  inputs <- list(target = cs$target, case = cs$case, formula = cs$formula, REML = cs$REML,
-    control = jsonable(cs$control))
+  inputs <- list(target = cs$target, case = cs$case, formula = cs$formula, REML = cs$REML, family = cs$family,
+    control = rapply(jsonable(cs$control), function(z) if (identical(z, jl_project)) "<julia_project>" else z, how = "replace"))
   ans <- list(outcome = if (res$ok) "fit" else "refused", warnings = res$warnings, messages = res$messages)
   if (res$ok) {
     ans$spec <- compact(val_js(res$value$spec))
@@ -244,7 +308,7 @@ run_case <- function(cs) {
   } else {
     ans$error <- res$error
     # The payload R would have sent, so Julia can be asked the same question.
-    sp <- hs_build_model_spec(f, ds$data, family = stats::gaussian(), REML = TRUE, allow_families = "gaussian")
+    sp <- hs_build_model_spec(f, ds$data, family = fam, REML = TRUE, allow_families = c("gaussian", "poisson", "binomial"))
     inputs$payload <- payload_js(hs_build_bridge_payload(sp))
   }
   list(inputs = inputs, answers = ans)
@@ -258,7 +322,7 @@ for (tg in targets) {
   for (nm in names(cs)) {
     o <- run_case(cs[[nm]])
     # the payload R sent depends on data and formula only: store it once and refer to it
-    key <- paste(cs[[nm]]$data, substr(digest::digest(paste(cs[[nm]]$formula, cs[[nm]]$REML), algo = "md5"), 1, 8), sep = "_")
+    key <- paste(cs[[nm]]$data, substr(digest::digest(paste(cs[[nm]]$formula, cs[[nm]]$REML, cs[[nm]]$family), algo = "md5"), 1, 8), sep = "_")
     if (is.null(payloads[[key]])) payloads[[key]] <- o$inputs$payload
     o$inputs$payload <- NULL; o$inputs$payload_ref <- key
     ins[[cs[[nm]]$case]] <- o$inputs; ans[[cs[[nm]]$case]] <- o$answers

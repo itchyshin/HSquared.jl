@@ -11,11 +11,15 @@ using HSquared
 
 const ROUTE_DIR = joinpath(@__DIR__, "fixtures", "r_oracle", "route")
 # Targets whose fixture must exist. Add a name when its group of routes lands.
-const ROUTE_FILES = ["fit_animal_model", "sparse_reml", "ai_reml", "fit", "repeatability", "two_effect", "multi_effect", "direct_maternal",
+const ROUTE_FILES_ALL = ["fit_animal_model", "sparse_reml", "ai_reml", "fit", "repeatability", "two_effect", "multi_effect", "direct_maternal",
                      "genomic", "relmat", "precision", "single_step",
-                     "henderson_mme", "metafounder", "single_step_construct", "metafounder_single_step", "snp_blup"]
+                     "henderson_mme", "metafounder", "single_step_construct", "metafounder_single_step", "snp_blup",
+                     "multivariate"]
 
 # limits (absolute for h2 / log-likelihood, relative otherwise)
+# ROUTE_ONLY="multivariate,nongaussian" runs just those fixture files while you work.
+const ROUTE_FILES = isempty(get(ENV, "ROUTE_ONLY", "")) ? ROUTE_FILES_ALL : String.(split(ENV["ROUTE_ONLY"], ","))
+
 const TOL_H2 = 4e-6
 const TOL_VC = 4e-6
 const TOL_LOGLIK = 1e-6
@@ -49,7 +53,10 @@ function dec(n; scalars = false)
         return (names = String.(n.names), values = _col(n.values, String(n.type)))
     elseif k == "matrix"
         rows = [_col(r, "double") for r in n.rows]
-        return isempty(rows) ? zeros(n.nrow, n.ncol) : permutedims(reduce(hcat, rows))
+        m = isempty(rows) ? zeros(n.nrow, n.ncol) : permutedims(reduce(hcat, rows))
+        rn = haskey(n, :rownames) && n.rownames !== nothing ? String.(n.rownames) : nothing
+        cn = haskey(n, :colnames) && n.colnames !== nothing ? String.(n.colnames) : nothing
+        return (rn === nothing && cn === nothing) ? m : HSquared.HSMatrix(m, rn, cn)
     elseif k == "sparse"
         return sparse(Int.(n.i), Int.(n.j), Float64.(n.x), Int(n.nrow), Int(n.ncol))
     elseif k == "data.frame"
@@ -102,6 +109,17 @@ function cmp!(bad, gaps, path, a, b)
         a isa NamedTuple && haskey(a, :names) || return push!(bad, "$path: expected a named vector")
         (a.names === nothing ? String[] : a.names) == b.names || push!(bad, "$path: names $(a.names) vs $(b.names)")
         cmp!(bad, gaps, path, a.values, b.values)
+    elseif b isa AbstractMatrix
+        a isa AbstractMatrix || return push!(bad, "$path: expected a matrix, got $(typeof(a))")
+        size(a) == size(b) || return push!(bad, "$path: dim $(size(a)) vs $(size(b))")
+        rn = b isa HSquared.HSMatrix ? b.rownames : nothing
+        cn = b isa HSquared.HSMatrix ? b.colnames : nothing
+        arn = a isa HSquared.HSMatrix ? a.rownames : nothing
+        acn = a isa HSquared.HSMatrix ? a.colnames : nothing
+        (arn == rn && acn == cn) || push!(bad, "$path: dimnames $((arn, acn)) vs $((rn, cn))")
+        for i in eachindex(b)
+            cmp_num!(bad, gaps, path, a[i], b[i])
+        end
     elseif b isa RSymbol
         a isa Symbol || push!(bad, "$path: expected a Symbol, got $(typeof(a))")
     elseif b isa AbstractVector
@@ -132,7 +150,8 @@ end
 function route_inputs(case, payloads)
     payload = dec(payloads[Symbol(case.payload_ref)]; scalars = true)
     ctl = case.control
-    ec = haskey(ctl, :engine_control) ? Dict(Symbol(k) => (v isa JSON3.Array ? collect(v) : v) for (k, v) in pairs(ctl.engine_control)) : Dict{Symbol,Any}()
+    ecv(v) = v isa JSON3.Object && haskey(v, :kind) ? dec(v) : v isa JSON3.Object ? NamedTuple{Tuple(keys(v))}(Tuple(ecv(x) for x in values(v))) : v isa JSON3.Array ? collect(v) : v
+    ec = haskey(ctl, :engine_control) ? Dict(Symbol(k) => ecv(v) for (k, v) in pairs(ctl.engine_control)) : Dict{Symbol,Any}()
     return payload, NamedTuple(ec), String(get(ctl, :engine, "julia")), Symbol(get(ctl, :se_method, "ai"))
 end
 
@@ -148,16 +167,18 @@ function animal_summary(case)
     end
     occursin(r"\+\s*\(1 \|", f) && push!(random, :iid_effects)
     return (random = random, multivariate = occursin("cbind(", f), random_regression = occursin("rr(", f),
-            family = String(get(case, :family, "gaussian")), reml = case.REML === true)
+            family = String(get(case, :family, "gaussian")), reml = case.REML === true,
+            formula = String(case.formula), data_name = "ds\$data")
 end
 
 function run_route(case, payloads)
     payload, ec, engine, se = route_inputs(case, payloads)
-    target = HSquared.resolve_target(animal_summary(case),
-        (engine = engine, engine_control = ec, se_method = se))
+    control = (engine = engine, engine_control = ec, se_method = se)
+    pre = HSquared.spec_checks(payload, control)           # R's checks before it dispatches
+    target = HSquared.resolve_target(animal_summary(case), control)
     out = HSquared.fit_payload(payload, target; engine_control = Base.structdiff(ec, (target = 0,)),
                                se_method = se)
-    return target, out, payload
+    return target, merge(out, (warnings = vcat(pre, out.warnings),)), payload
 end
 
 _msg(e) = e isa ErrorException ? e.msg : hasproperty(e, :message) ? e.message : sprint(showerror, e)
