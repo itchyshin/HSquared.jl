@@ -502,10 +502,13 @@ end
 # boundary never shrinks its simplex below `g_tol`, so it runs to the iteration
 # cap and Optim reports `converged = false` at a point that is the optimum.
 # A run that hit the cap with a variance share at or below this is treated as
-# settled on the boundary when (a) the interior coordinates pass the shared
-# stationarity check and (b) moving each boundary variance up to the
-# `_NELDER_MEAD_BOUNDARY_SHARE` scale does not improve the objective (the
-# boundary optimality condition). Otherwise `converged` stays false.
+# settled on the boundary when, with the boundary variances set to the
+# `_NELDER_MEAD_BOUNDARY_SHARE` scale, (a) the interior coordinates pass the
+# shared stationarity check and (b) raising each boundary variance tenfold makes
+# the objective worse (the boundary optimality condition). Both are evaluated at
+# that share, not at the collapsed point: the sparse objective forms `1 / sigma_e2`,
+# and at a share near 1e-14 its rounding error (about 1e-2 on the #497 data) is
+# larger than the differences being tested. Otherwise `converged` stays false.
 const _NELDER_MEAD_COLLAPSED_SHARE = 1e-12
 
 function _two_variance_converged(objective, result)
@@ -515,12 +518,14 @@ function _two_variance_converged(objective, result)
     _nelder_mead_converged(objective, result; free = free) && return true
     (Optim.converged(result) || all(free)) && return false
     minimum(v) / sum(v) <= _NELDER_MEAD_COLLAPSED_SHARE || return false
+    boundary = log(_NELDER_MEAD_BOUNDARY_SHARE * sum(v))
+    x[.!free] .= boundary
     _nelder_mead_stationarity(objective, x; free = free).stationary || return false
     base = objective(x)
     for i in findall(.!free)
         trial = copy(x)
-        trial[i] = log(_NELDER_MEAD_BOUNDARY_SHARE * sum(v))
-        objective(trial) >= base - 1e-10 || return false
+        trial[i] = boundary + log(10)
+        objective(trial) > base || return false
     end
     return true
 end
@@ -668,8 +673,8 @@ curvature check at the optimum (HSquared.jl #424). A variance share at or below
 `1e-6` is a boundary and is left out of that check, so `converged` does not
 certify a closed-boundary optimum. A run that reaches the iteration cap while
 drifting onto the boundary (share at or below `1e-12`) is reported as converged
-only if the interior check passes and raising the boundary variance to the
-`1e-6` share does not improve the objective (HSquared.jl #497). Exact zero
+only if, at the `1e-6` share, the interior check passes and a larger boundary
+variance makes the objective worse (HSquared.jl #497). Exact zero
 components are unavailable in this positive log-variance parameterization;
 nonfinite proposals are rejected and nonfinite final results raise an error.
 

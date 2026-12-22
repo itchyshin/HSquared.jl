@@ -39,4 +39,7 @@ end
     @test all(f -> abs(f.likelihood.loglik - fits[1].likelihood.loglik) < 1e-6, fits)
     @test all(f -> isapprox(f.variance_components.sigma_a2, fits[1].variance_components.sigma_a2; rtol = 1e-4), fits)
     @test all(f -> f.converged && f.optimizer_status == "converged", fits)
+
+    # A run stopped before it settles is still reported as not converged.
+    @test !fit_ai_reml(spec; initial = starts[1], iterations = 1).converged
 end

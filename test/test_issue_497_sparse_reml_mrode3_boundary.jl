@@ -29,9 +29,23 @@ using Test
     end
     sparse_fit = fit_sparse_reml(spec)
     @test isapprox(sparse_fit.variance_components.sigma_a2, 0.6765; atol = 1e-3)
-    @test isapprox(sparse_fit.likelihood.loglik, -3.9153; atol = 1e-3)
+    # The REML log-likelihood on the boundary is -3.9242286 (256-bit arithmetic).
+    # It is checked at a 1e-6 share, where the sparse evaluation is accurate; at the
+    # collapsed optimum (share about 1e-14) its rounding error is platform-dependent.
+    @test isapprox(sparse_reml_loglik(spec, 0.6765, 1e-6).loglik, -3.9242286; atol = 1e-5)
+    @test isapprox(sparse_fit.likelihood.loglik, -3.9242286; atol = 2e-2)
 
     # The boundary check must not certify a false boundary: with the iteration
     # cap far too small the run is still reported as not converged.
     @test !fit_sparse_reml(spec; iterations = 5).converged
+
+    # A collapsed variance is not certified when the objective prefers a larger one,
+    # and is certified when it does not. `g_tol = 0` forces the iteration cap.
+    capped(f, x0) = HSquared.Optim.optimize(f, x0, HSquared.Optim.NelderMead(),
+        HSquared.Optim.Options(iterations = 1, g_tol = 0.0))
+    collapsed = [0.0, log(1e-14)]
+    prefers_larger(x) = x[1]^2 + (x[2] - log(1e-3))^2
+    prefers_zero(x) = x[1]^2 + exp(x[2])
+    @test !HSquared._two_variance_converged(prefers_larger, capped(prefers_larger, collapsed))
+    @test HSquared._two_variance_converged(prefers_zero, capped(prefers_zero, collapsed))
 end

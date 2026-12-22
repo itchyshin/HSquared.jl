@@ -8,19 +8,27 @@
 
 using HSquared
 using LinearAlgebra
-using Random
 using SparseArrays
 using Test
 
-function _issue426_ace_fixture(; npairs = 700, va = 0.7, ve = 0.3, seed = 426)
-    rng = MersenneTwister(seed)
+# Data come from a fixed generator, not `randn`, whose stream may differ between
+# Julia versions. DZ pairs are simulated with genetic correlation 0.25 while the
+# model uses 0.5, so the C estimate is on the boundary by a wide margin.
+function _issue426_normals(k; seed = 426)
+    state = UInt64(seed)
+    uniform() = (state = (state * 0x5851f42d4c957f2d + 0x14057b7ef767814f); ((state >> 11) + 0.5) / 2.0^53)
+    return [sqrt(-2log(uniform())) * cospi(2uniform()) for _ in 1:k]
+end
+
+function _issue426_ace_fixture(; npairs = 700, va = 0.7, ve = 0.3)
     n = 2npairs
     r = [i <= npairs ÷ 2 ? 1.0 : 0.5 for i in 1:npairs]      # MZ then DZ
+    z = reshape(_issue426_normals(5npairs), 5, npairs)
     y = zeros(n)
     for p in 1:npairs
-        shared = sqrt(r[p]) * randn(rng)
-        g = shared .+ sqrt(1 - r[p]) .* randn(rng, 2)
-        y[2p - 1:2p] = sqrt(va) .* g .+ sqrt(ve) .* randn(rng, 2)
+        rs = r[p] == 1.0 ? 1.0 : 0.25
+        g = sqrt(rs) * z[1, p] .+ sqrt(1 - rs) .* z[2:3, p]
+        y[2p - 1:2p] = sqrt(va) .* g .+ sqrt(ve) .* z[4:5, p]
     end
     eps = 1e-6
     I_, J_, V_ = Int[], Int[], Float64[]
