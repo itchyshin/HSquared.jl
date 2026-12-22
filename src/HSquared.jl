@@ -274,5 +274,19 @@ include("placeholders.jl")
 include("formula.jl")
 include("plotting_ext.jl")
 include("gpu_ext.jl")
+include("hs_fit.jl")
+include("hs_extractors.jl")
+
+export HSTable, HSNamed, HSMatrix, HSList, HSquaredError, HSquaredFit, HSquaredFitSummary,
+    r_format, print_table,
+    AIC, BIC, logLik, loglikelihood, aic, bic, dof, nobs, coef, fitted, residuals, predict, confint, vcov,
+    fixef, ranef, profile, anova,
+    G_matrix, R_matrix, genetic_covariance, residual_covariance, residual_correlation,
+    gamma_matrix, metafounder_groups, metafounder_effects, specific_variance, latent_breeding_values,
+    eigen_G, repeatability, permanent_effects, common_env_effects, maternal_effects,
+    common_env_proportion, maternal_proportion, common_env_proportion_interval,
+    maternal_proportion_interval, covariance_standard_errors, lod_scores, rr_covariance,
+    random_coefficients, direct_heritability, direct_variance, partner_variance,
+    direct_maternal_covariance, total_heritability, rr_correlation
 
 end
