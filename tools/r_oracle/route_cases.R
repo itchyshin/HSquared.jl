@@ -123,8 +123,8 @@ G2 <- matrix(c(0.8, 0.4, 0.4, 0.6), 2); R2 <- matrix(c(0.6, 0.1, 0.1, 0.5), 2)
 # about 0.05) make that step tiny and the SEs round-off limited, so Julia 1.10 and 1.13 disagree at 1e-4 relative.
 # These data are simulated with a strong genetic part (all estimated components above 0.3) so the SEs are stable.
 G2s <- matrix(c(1.6, 0.9, 0.9, 1.3), 2); R2s <- matrix(c(0.5, 0.1, 0.1, 0.4), 2)
-DATA$mv <- simulate_mv(20261401L, G2s, R2s, n = 70L, n_founders = 24L)
-DATA$mv_na <- simulate_mv(20261402L, G2s, R2s, n = 70L, n_founders = 24L, na_rows = c(3L, 17L, 30L))
+DATA$mv <- simulate_mv(20261401L, G2s, R2s, n = 50L, n_founders = 16L)
+DATA$mv_na <- simulate_mv(20261402L, G2s, R2s, n = 50L, n_founders = 16L, na_rows = c(3L, 17L, 30L))
 DATA$mv_boundary <- simulate_mv(20261507L, diag(c(1e-8, 1e-8)), R2)   # trait 1 genetic variance estimated at exactly 0
 DATA$mv4 <- simulate_mv(20261404L, 0.6 * (matrix(0.5, 4, 4) + diag(0.5, 4)) + diag(c(0.3, 0.2, 0.4, 0.3)), 0.5 * diag(4) + 0.1, n = 60L, n_founders = 20L)
 
@@ -185,12 +185,12 @@ simulate_ng <- function(seed, sigma_a2 = 0.8, n = 60L, n_founders = 16L) {
   list(data = d, pedigree = ped)
 }
 DATA$ng <- simulate_ng(20262101L)
-DATA$ng_big <- simulate_ng(20262103L, sigma_a2 = 1.5, n = 240L, n_founders = 60L)
+DATA$ng_big <- simulate_ng(20262103L, sigma_a2 = 1.5, n = 150L, n_founders = 40L)
 DATA$ng_boundary <- simulate_ng(20262102L, sigma_a2 = 1e-8)
 
 # Direct-maternal data with a real maternal-genetic effect: 8 sires, 24 dams, many offspring per dam, so the
 # direct, maternal and covariance parts all have curvature (the repeated-record data above leave the covariance flat).
-simulate_dm <- function(seed, n_sire = 8L, n_dam = 24L, per_dam = 7L, sa = 0.8, sm = 0.5, rdm = -0.3, se = 0.6) {
+simulate_dm <- function(seed, n_sire = 6L, n_dam = 14L, per_dam = 5L, sa = 0.8, sm = 0.5, rdm = -0.3, se = 0.6) {
   set.seed(seed)
   nf <- n_sire + n_dam; nk <- n_dam * per_dam; n <- nf + nk
   ids <- sprintf("a%03d", seq_len(n))
@@ -317,7 +317,7 @@ F_SC <- "y ~ sex + single_step(1 | id, pedigree = ped, markers = M, ridge = 0.05
 add_case("single_step_construct", "interior", "ss", ctl("julia", "single_step_construct"), formula = F_SC)
 add_case("single_step_construct", "iterations_1", "ss", ctl("julia", "single_step_construct", iterations = 1L), formula = F_SC)
 add_case("single_step_construct", "bad_key", "ss", ctl("julia", "single_step_construct", em_warmup = 1L), formula = F_SC)
-F_MS <- "y ~ sex + single_step(1 | id, pedigree = ped, markers = M, group = mf_group, Gamma = Gamma)"
+F_MS <- "y ~ sex + single_step(1 | id, pedigree = ped, markers = M, ridge = 0.05, group = mf_group, Gamma = Gamma)"
 add_case("metafounder_single_step", "interior", "ss", ctl("julia", "metafounder_single_step"), formula = F_MS)
 add_case("snp_blup", "supplied", "gen", ctl("julia", "snp_blup", variance_components = c(sigma_g2 = 0.8, sigma_e2 = 0.6)), formula = F_GM)
 add_case("snp_blup", "reml", "gen", ctl("julia", "snp_blup"), formula = F_GM)
