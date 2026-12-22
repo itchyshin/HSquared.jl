@@ -112,7 +112,9 @@ const HS_E2E_ELSEWHERE = ("autoplot", "plot", "print", "summary")
         got = try (value = getfield(HSquared, name)(fit),) catch e; e end
         if w.outcome == "error"
             got isa Exception || push!(problems, "$name(): returned a value, R stops")
-            got isa Union{MethodError,UndefVarError,KeyError} && push!(problems, "$name(): $(typeof(got)) instead of R's message")
+            # A required argument left out is a MethodError in Julia; R says "is missing, with no default".
+            left_out = got isa MethodError && occursin("is missing, with no default", w.error.message)
+            !left_out && got isa Union{MethodError,UndefVarError,KeyError} && push!(problems, "$name(): $(typeof(got)) instead of R's message")
         elseif got isa Exception
             push!(problems, "$name(): $(first(sprint(showerror, got), 160))")
         else

@@ -152,3 +152,9 @@ hsquared(; kwargs...) = throw(HSquaredError(:error, "`formula` is required."))
 hsquared(::Any, args...; kwargs...) = throw(HSquaredError(:error,
     "Write the formula as `@hs(y ~ sex + animal(1 | id, pedigree = ped))` or as text, " *
     "`hs\"y ~ sex + animal(1 | id, pedigree = ped)\"`."))
+
+# R checks for a multivariate fit before it notices a missing direction, so
+# these answer a one-argument call with R's guidance.
+for f in (:evolvability, :conditional_evolvability, :autonomy, :respondability, :variance_along_gradient)
+    @eval $f(fit::HSquaredFit) = $f(fit, nothing)
+end
