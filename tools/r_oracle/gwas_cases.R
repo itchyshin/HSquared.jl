@@ -89,6 +89,11 @@ fits <- list(
   notconv_status = make_fit(y, X_int, status = "not_converged"),
   novc = make_fit(y, X_int, components = "animal"),
   nopedigree = make_fit(y, X_int, payload_drop = "pedigree"),
+  no_residual_df = local({  # 3 records, intercept + covariate + one marker: nothing left for the residual
+    f <- make_fit(y[1:3], X_cov[1:3, ])
+    f$payload$Z <- Z[1:3, ]
+    f
+  }),
   noZ = make_fit(y, X_int, payload_drop = "Z")
 )
 
@@ -185,6 +190,12 @@ add(record_gwas("duplicate_rownames", "base", "m_dupnames"))
 add(record_gwas("wrong_rownames", "base", "m_wrongnames"))
 add(record_gwas("too_few_rows", "base", "m_short"))
 add(record_gwas("bad_method", "base", "m6", method = "bogus"))
+add(record_gwas("marker_ids_numbers", "base", "m6", marker_ids = c(100000, 250000, 1e6, 0.1 + 0.2, 1 / 3, 2.5)))
+add(record_gwas("method_null", "base", "m6", method = NULL))
+add(record_gwas("nperm_too_large", "base", "m6", method = "single", genome_wide = TRUE, n_permutations = 1e10))
+add(record_gwas("nperm_text_too_large", "base", "m6", method = "single", genome_wide = TRUE, n_permutations = "3e9"))
+add(record_gwas("nperm_infinite", "base", "m6", method = "single", genome_wide = TRUE, n_permutations = Inf))
+add(record_gwas("single_no_residual_df", "no_residual_df", "m6", method = "single"))
 add(record_gwas("marker_ids_wrong_length", "base", "m6", marker_ids = c("a", "b")))
 add(record_gwas("groups_without_loco", "base", "m6", marker_groups = groups6))
 add(record_gwas("loco_without_groups", "base", "m6", method = "loco"))

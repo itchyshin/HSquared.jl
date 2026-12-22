@@ -90,11 +90,12 @@ _r_character(x::AbstractString) = String(x)
 _r_character(x::Symbol) = String(x)
 _r_character(x::Bool) = x ? "TRUE" : "FALSE"
 _r_character(x::Integer) = string(x)
-_r_character(x::AbstractFloat) = isfinite(x) && x == trunc(x) && abs(x) < 1e15 ? string(Int(x)) : string(x)
+_r_character(x::AbstractFloat) = _fmt_double(Float64(x))      # 100000.0 is "1e+05", as in R
 
 # R: match.arg(method) with partial matching, error text as R 4.x prints it
 function _match_method(method)
     choices = ("mixed", "single", "loco")
+    method === nothing && return "mixed"                     # R: match.arg(NULL) is the first choice
     given = method isa Symbol ? String(method) : method
     err = "'arg' should be one of " * join(("\u201c" * c * "\u201d" for c in choices), ", ")
     given isa AbstractString || _gwas_stop(err)
@@ -120,7 +121,12 @@ function _as_integer_vector(x)
         v === nothing && return missing
         v isa Bool && return Int(v)
         v isa Real || return missing
-        (isfinite(v) && abs(v) < 2.0^31) ? Int(trunc(v)) : missing
+        isnan(v) && return missing
+        if abs(v) >= 2.0^31
+            @warn "NAs introduced by coercion to integer range"
+            return missing
+        end
+        Int(trunc(v))
     end
 end
 
@@ -138,7 +144,7 @@ function _validate_gwas_markers(markers, rownames, n_animals::Int, ids::Abstract
     rn = [_isna(r) ? missing : _r_character(r) for r in rownames]
     (any(ismissing, rn) || any(isempty, skipmissing(rn)) || length(unique(rn)) != length(rn)) &&
         _gwas_stop("`markers` row names must be unique, non-missing, and nonempty.")
-    pedigree_ids = String.(ids)
+    pedigree_ids = _r_character.(ids)
     Set(rn) == Set(pedigree_ids) ||
         _gwas_stop("`markers` row names must match the fit's pedigree IDs exactly.")
     ordered = markers[[findfirst(==(id), rn) for id in pedigree_ids], :]
@@ -148,16 +154,23 @@ function _validate_gwas_markers(markers, rownames, n_animals::Int, ids::Abstract
     return Matrix{Float64}(ordered)
 end
 
+# R labels a missing name with the text "missing", a side effect of its bridge to Julia. A marker
+# without a name is refused here instead.
+function _marker_labels(v, what)
+    any(_isna, v) && _gwas_stop("`" * what * "` must not contain missing values.")
+    return String[_r_character(x) for x in v]
+end
+
 function _gwas_marker_ids(marker_ids, colnames, m::Int)
     if marker_ids !== nothing
         length(marker_ids) == m || _gwas_stop(
             "`marker_ids` must have one entry per marker column (" * string(m) * ").")
-        return String[_r_character(v) for v in marker_ids]
+        return _marker_labels(marker_ids, "marker_ids")
     end
     if colnames === nothing || length(colnames) != m
         return string.(1:m)
     end
-    return String[_r_character(v) for v in colnames]
+    return _marker_labels(colnames, "colnames")
 end
 
 function _gwas_marker_groups(marker_groups, m::Int, method::String)
@@ -415,7 +428,7 @@ function gwas(fit, markers; rownames = markers isa HSMatrix ? markers.rownames :
     single_mse = method == "single" && !gw ? _single_ols_residual_mse(y, X, Mrec) : nothing
 
     scan = if method == "mixed"
-        ped = normalize_pedigree(String.(f.ids), _parents_for_engine(f.sire), _parents_for_engine(f.dam))
+        ped = normalize_pedigree(_r_character.(f.ids), _parents_for_engine(f.sire), _parents_for_engine(f.dam))
         mixed_model_marker_scan(y, X, f.Z, pedigree_inverse(ped), Mrec, sigma_a2, sigma_e2;
                                 marker_ids = names)
     elseif method == "loco"
@@ -588,10 +601,11 @@ function _qchisq1(q::Float64)
 end
 const _QCHISQ1_HALF = _qchisq1(0.5)
 
-function _median_with_inf(v::Vector{Float64})
-    s = sort(v)
+# median(qchisq(1 - p, df = 1)). The quantile falls as p rises, so only the middle p is inverted.
+function _median_qchisq1(p::Vector{Float64})
+    s = sort(p)
     n = length(s)
-    isodd(n) ? s[(n + 1) ÷ 2] : (s[n ÷ 2] + s[n ÷ 2 + 1]) / 2
+    isodd(n) ? _qchisq1(1 - s[(n + 1) ÷ 2]) : (_qchisq1(1 - s[n ÷ 2]) + _qchisq1(1 - s[n ÷ 2 + 1])) / 2
 end
 
 function _gwas_method_note(method::String)
@@ -645,7 +659,7 @@ function gwas_plot_data(x::HSGwas; type = "manhattan")
     a = m <= 10 ? 3 / 8 : 1 / 2
     expected = -log10.(((1:m) .- a) ./ (m + 1 - 2a))
     observed = -log10.(sort(pf))
-    lambda = _median_with_inf([_qchisq1(1 - v) for v in pf]) / _QCHISQ1_HALF
+    lambda = _median_qchisq1(pf) / _QCHISQ1_HALF
     lab = _fixed(lambda, 2)
     return (data = (expected = expected, observed = observed), lambda_gc = lambda, title = "Marker scan (QQ)",
             subtitle = "EXPERIMENTAL: nominal Wald p-values, NOT genome-wide calibrated (no R threshold " *

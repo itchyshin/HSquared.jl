@@ -100,7 +100,7 @@ function build_fit(name)
     has_ped = only(f["has_pedigree"])
     return (family = only(f["family"]), converged = only(f["converged"]),
             optimizer_status = only(f["optimizer_status"]), y = Float64.(f["y"]), X = X,
-            Z = only(f["has_Z"]) ? ZMAT : nothing, ids = has_ped ? IDS : nothing,
+            Z = only(f["has_Z"]) ? ZMAT[1:length(f["y"]), :] : nothing, ids = has_ped ? IDS : nothing,
             sire = has_ped ? SIRE : nothing, dam = has_ped ? DAM : nothing,
             components = _str(f["components"]), estimates = Float64.(f["estimates"]))
 end
@@ -127,7 +127,8 @@ function call_gwas(c)
     a = Dict(Symbol(k) => _one(v) for (k, v) in c["args"])
     kw = Dict{Symbol,Any}(:rownames => rn, :colnames => cn)
     for (k, v) in a
-        kw[k] = v isa Vector ? (k == :marker_groups || k == :marker_ids ? v : v) : v
+        kw[k] = k == :method && v isa Vector && isempty(v) ? nothing :                    # R's NULL
+                k == :marker_ids && all(x -> x isa Real, v) ? Float64.(v) : v             # R's doubles
     end
     return gwas(build_fit(only(c["fit"])), M; kw...)
 end
@@ -245,8 +246,8 @@ end
             end
         end
     end
-    @test ncase_ok == 23    # results compared with R
-    @test ncase_err == 37   # refusals compared with R (the two scalar-marker-id cases are separate)
+    @test ncase_ok == 25    # results compared with R
+    @test ncase_err == 41   # refusals compared with R (the two scalar-marker-id cases are separate)
 end
 
 @testset "gwas: one marker (R's own mixed/genome-wide path fails on a scalar marker id)" begin
@@ -428,4 +429,13 @@ end
     b = gwas(f, M; rownames = rn, colnames = cn, method = "single", genome_wide = true, n_permutations = 40, seed = 3)
     @test a.columns.genome_wide_p == b.columns.genome_wide_p
     @test a.calibration.package_version == string(pkgversion(HSquared))
+end
+
+@testset "marker names R would label \"missing\" are refused" begin
+    M, rn, cn = build_markers("m6")
+    f = build_fit("base")
+    for kw in ((; colnames = cn, marker_ids = [missing; cn[2:end]]), (; colnames = [missing; cn[2:end]]))
+        e = try gwas(f, M; rownames = rn, kw...) catch e; e end
+        @test occursin("must not contain missing values", sprint(showerror, e))
+    end
 end
