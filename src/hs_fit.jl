@@ -338,10 +338,12 @@ mutable struct HSquaredFit
     result::AbstractDict{Symbol,Any}
     warnings::Vector{String}
     engine::String
+    bridge_errors::Dict{String,String}   # full text of post-fit steps that failed, by engine function
 end
 HSquaredFit(; formula = nothing, spec = (; method = "REML", family = (; family = "gaussian", link = "identity"), target = nothing),
-    payload = nothing, native = nothing, result = HSList(), warnings = String[], engine = "HSquared.jl") =
-    HSquaredFit(formula, spec, payload, native, result, warnings, engine)
+    payload = nothing, native = nothing, result = HSList(), warnings = String[], engine = "HSquared.jl",
+    bridge_errors = Dict{String,String}()) =
+    HSquaredFit(formula, spec, payload, native, result, warnings, engine, bridge_errors)
 
 # Field of a NamedTuple, dictionary or struct; `nothing` when absent.
 function _fit_field(x, name::Symbol)

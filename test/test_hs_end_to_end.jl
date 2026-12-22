@@ -103,7 +103,7 @@ const HS_E2E_ELSEWHERE = ("autoplot", "plot", "print", "summary")
         err = try HSEndToEnd.fit(want.inputs); nothing catch e; e end
         @test err isa HSquaredError
         @test String(err.class) in a.error.class
-        @test err.message == String(a.error.message)
+        @test err.message == HSquared._julia_text(String(a.error.message))
         continue
     end
     fit = @test_logs min_level = Base.CoreLogging.Error HSEndToEnd.fit(want.inputs)
@@ -113,7 +113,7 @@ const HS_E2E_ELSEWHERE = ("autoplot", "plot", "print", "summary")
     for (k, w) in pairs(a.result_entries)
         haskey(fit.result, k) && append!(problems, HSEndToEnd.differences(fit.result[k], w, "result\$$k", 4e-6))
     end
-    fit.warnings == collect(String, a.warnings) || push!(problems, "warnings $(fit.warnings), R gave $(a.warnings)")
+    fit.warnings == HSquared._julia_text.(collect(String, a.warnings)) || push!(problems, "warnings $(fit.warnings), R gave $(a.warnings)")
     missing_functions = String[]
     for (name, w) in pairs(a.functions)
         String(name) in HS_E2E_ELSEWHERE && continue

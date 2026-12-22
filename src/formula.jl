@@ -618,6 +618,9 @@ macro hs(ex)
     root = _hs_from_expr(ex)
     _hs_emit(root, r_deparse(root))
 end
+macro hs(parts...)
+    throw(HSFormulaError("@hs needs exactly one formula, as in `@hs(y ~ x)`; got $(length(parts)) parts"))
+end
 
 # --- Julia expression -> normal form ----------------------------------------------------
 

@@ -77,6 +77,11 @@ function _control_dict(ec)
             many ? " are" : " is", " not recognised. A typo would fall back to the default and be ",
             "ignored. Recognised names are ", join(string.("`", _known_control_names(), "`"), ", "), ".")
     end
+    for k in (:initial, :variance_components)
+        values_ = _ctl(d, k, nothing)
+        values_ isa Union{NamedTuple,AbstractDict} && any(v -> v === nothing || v isa Union{Missing,AbstractString,Symbol,Bool}, values(values_)) &&
+            _plain_error("`", k, "` variance values must be positive and finite.")
+    end
     haskey(d, :max_dense_cells) && _validate_max_dense_cells(d[:max_dense_cells])
     return d
 end
@@ -311,7 +316,7 @@ function _route_fit_animal_model(payload, ec)
     raw = _attach_plot_data(raw, fit, be; breeding_values = !skip)
     result = _mark_skipped_pev(_normalize_result(raw, payload), skip)
     spec = (method = String(_pget(payload, :method)), family = (family = String(_pget(payload, :family)), link = "identity"))
-    return (native = fit, result = result, spec = spec, warnings = _bridge_warnings(be))
+    return (native = fit, result = result, spec = spec, warnings = _bridge_warnings(be), bridge_errors = be.errors)
 end
 
 # sparse_reml and ai_reml (R: hs_fit_julia_sparse_reml_payload / hs_fit_julia_ai_reml_payload).
@@ -336,7 +341,7 @@ function _route_sparse_ai(payload, ec, se_method::Symbol, target::Symbol; defaul
         target === :ai_reml ? "estimated_ai_reml" : "estimated_sparse_reml"))
     result = _mark_skipped_pev(_stamp_se_method(result, se_method), skip)
     spec = (method = "REML", family = (family = String(_pget(payload, :family)), link = "identity"), target = String(target))
-    return (native = fit, result = result, spec = spec, warnings = _bridge_warnings(be))
+    return (native = fit, result = result, spec = spec, warnings = _bridge_warnings(be), bridge_errors = be.errors)
 end
 
 # ---- repeatability, two_effect (R: hs_fit_julia_repeatability_payload / _two_effect_payload) ------------
@@ -462,7 +467,7 @@ function _route_repeatability(payload, ec, se::Symbol)
             upper = [Float64(ri.upper)], level = [Float64(lvl)], se = [Float64(ri.se)]),))
     end
     spec = (method = "REML", family = (family = String(_pget(payload, :family)), link = "identity"), target = "repeatability")
-    return (native = fit, result = result, spec = spec, warnings = vcat(warns, _bridge_warnings(be)))
+    return (native = fit, result = result, spec = spec, warnings = vcat(warns, _bridge_warnings(be)), bridge_errors = be.errors)
 end
 
 function _normalize_ratio_interval(estimate, lower, upper, se, lc, uc, boundary, level, with_method)
@@ -517,7 +522,7 @@ function _route_two_effect(payload, ec)
         result = merge(result, type2 == "common_env" ? (common_env_proportion_interval = i2,) : (maternal_proportion_interval = i2,))
     end
     spec = (method = "REML", family = (family = String(_pget(payload, :family)), link = "identity"), target = "two_effect")
-    return (native = fit, result = result, spec = spec, warnings = _bridge_warnings(be))
+    return (native = fit, result = result, spec = spec, warnings = _bridge_warnings(be), bridge_errors = be.errors)
 end
 
 # ---- multi_effect, direct_maternal: payload v2 (R: hs_fit_julia_n_effect_payload / _direct_maternal_payload) -----
@@ -649,7 +654,7 @@ function _route_multi_effect(payload, ec)
         result = merge(result, (variance_ratio_intervals = vri, heritability_interval = one(ai, true)))
     end
     spec = (method = "REML", family = (family = String(_pget(payload, :family)), link = "identity"), target = "multi_effect")
-    return (native = fit, result = result, spec = spec, warnings = _bridge_warnings(be))
+    return (native = fit, result = result, spec = spec, warnings = _bridge_warnings(be), bridge_errors = be.errors)
 end
 function _route_direct_maternal(payload, ec)
     blocks = _pget(payload, :random_effects)
@@ -734,7 +739,7 @@ function _route_direct_maternal(payload, ec)
                                               ci.genetic_correlation.se, ci.genetic_correlation.method)))
     end
     spec = (method = "REML", family = (family = String(_pget(payload, :family)), link = "identity"), target = "direct_maternal")
-    return (native = fit, result = result, spec = spec, warnings = _bridge_warnings(be))
+    return (native = fit, result = result, spec = spec, warnings = _bridge_warnings(be), bridge_errors = be.errors)
 end
 
 # ---- relationship routes: genomic, single_step, relmat, precision (R: hs_fit_julia_genomic_payload) -----------
@@ -863,7 +868,7 @@ function _route_genomic(payload, ec, se::Symbol, rel::Symbol)
         end
     end
     spec = (method = "REML", family = (family = String(_pget(payload, :family)), link = "identity"), target = relname)
-    return (native = fit, result = result, spec = spec, warnings = _bridge_warnings(be))
+    return (native = fit, result = result, spec = spec, warnings = _bridge_warnings(be), bridge_errors = be.errors)
 end
 
 # ---- supplied-variance and construction routes: henderson_mme, metafounder, single_step_construct,
@@ -973,7 +978,7 @@ function _route_single_step_construct(payload, ec, target::Symbol)
         d = _with(d, :variance_components, "estimated_single_step_construct_ai_reml")
     end
     result = _with(result, :diagnostics, d)
-    return (native = fit, result = result, spec = _spec_of(payload, String(target)), warnings = _bridge_warnings(be))
+    return (native = fit, result = result, spec = _spec_of(payload, String(target)), warnings = _bridge_warnings(be), bridge_errors = be.errors)
 end
 
 # R: hs_marker_variance_explained_from_snp_blup
@@ -1246,7 +1251,7 @@ function _route_multivariate(payload, ec, gs::String; message_target::Symbol = :
     plots = _mv_plot_data(fit, traits, be)
     result = _normalize_multivariate(fit, structured, mvse, plots, payload, Y, traits)
     spec = (method = "REML", family = (family = String(_pget(payload, :family)), link = "identity"), target = "multivariate")
-    return (native = fit, result = result, spec = spec, warnings = _bridge_warnings(be))
+    return (native = fit, result = result, spec = spec, warnings = _bridge_warnings(be), bridge_errors = be.errors)
 end
 
 function _normalize_multivariate(fit, structured, mvse, plots, payload, Y, expected_traits)
@@ -1514,7 +1519,7 @@ function _route_random_regression(payload, ec)
     plots = _rr_plot_data(fit, rrn, be)
     result = _normalize_rr(fit, payload, rr, y, plots)
     spec = (method = "REML", family = (family = String(_pget(payload, :family)), link = "identity"), target = "random_regression")
-    return (native = fit, result = result, spec = spec, warnings = _bridge_warnings(be))
+    return (native = fit, result = result, spec = spec, warnings = _bridge_warnings(be), bridge_errors = be.errors)
 end
 
 function _normalize_rr(fit, payload, rr, y, plots)
@@ -2164,6 +2169,8 @@ end
 # No explicit target: R's default `fit_animal_model` where the model allows it, else the one
 # target that does, else an error listing the choices.
 function _default_target(extra, mv, rr, family, permanent)
+    # R refuses these families without an explicit target; :genetic_gllvm answers with its opt-in keys
+    mv && family == "poisson" && return :genetic_gllvm
     mv && return permanent ? :multivariate_repeatability : :multivariate
     rr && return :random_regression
     family == "gaussian" || return :nongaussian

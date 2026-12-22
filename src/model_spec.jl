@@ -1210,6 +1210,8 @@ function _validate_genomic_ginv(ginv, what)
 end
 
 function _validate_genomic_markers(markers)
+    markers isa AbstractMatrix && Missing <: eltype(markers) && any(ismissing, markers) &&
+        _stop("`markers` must contain only finite, non-missing dosages.")
     (markers isa AbstractMatrix && eltype(markers) <: Real) || _stop("`markers` must be a numeric marker matrix.")
     (size(markers, 1) < 1 || size(markers, 2) < 1) && _stop("`markers` must have at least one row and one marker column.")
     any(!isfinite, markers) && _stop("`markers` must contain only finite, non-missing dosages.")

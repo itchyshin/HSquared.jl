@@ -15,10 +15,9 @@ struct HSFitControl
 end
 
 function _match_choice(value, choices, name)
-    v = lowercase(String(value))
-    v in choices && return v
+    value isa Union{AbstractString,Symbol} && String(value) in choices && return String(value)
     throw(HSquaredError(:error, string("`", name, "` must be one of ",
-        join(string.('"', choices, '"'), ", "), "; got \"", value, "\".")))
+        join(string.('"', choices, '"'), ", "), "; got ", repr(value), ".")))
 end
 
 """
@@ -44,7 +43,15 @@ hs_control(engine_control = (target = "repeatability",))
 ```
 """
 function hs_control(; engine = "auto", backend = "auto", accelerator = "auto",
-        precision = "float64", save = "minimal", engine_control = (;), se_method = "ai")
+        precision = "float64", save = "minimal", engine_control = (;), se_method = "ai",
+        unknown...)
+    isempty(unknown) || throw(HSquaredError(:error, string("`hs_control()` has no argument ",
+        join(string.('`', keys(unknown), '`'), ", "), ". Fitting options such as `target` or `iterations` go in ",
+        "`engine_control = (target = \"ai_reml\",)`.")))
+    for (name, value) in (("backend", backend), ("accelerator", accelerator), ("save", save))
+        value isa Union{AbstractString,Symbol} ||
+            throw(HSquaredError(:error, string("`", name, "` must be text; got ", repr(value), ".")))
+    end
     engine_control isa Union{NamedTuple,AbstractDict} || throw(HSquaredError(:error,
         "`engine_control` must be a named tuple, for example `(target = \"sparse_reml\",)`."))
     controls = _control_dict(engine_control)
@@ -69,7 +76,7 @@ end
 # What resolve_target() needs to know about a model.
 function _spec_summary(spec, REML)
     animal = haskey(spec.random, :animal) ? spec.random[:animal] : nothing
-    return (random = collect(keys(spec.random)),
+    return (formula = spec.formula isa HSFormula ? spec.formula.source : "<formula>", random = collect(keys(spec.random)),
         multivariate = _fit_field(spec.response, :multivariate) === true,
         random_regression = _fit_field(animal, :design) == "random_regression",
         family = spec.family.family, reml = REML)
@@ -110,6 +117,10 @@ Write the formula with `@hs(...)`. Where Julia would read it differently from R,
 `@hs` stops and prints the `hs"..."` text to use instead. `data` is any table: a
 DataFrame, a CSV file read with CSV.jl, or a named tuple of columns.
 
+Text columns become factors whose levels are sorted as an English R session sorts
+them (`a`, `A`, `b`, `B`); the first level is the reference. R in the C locale
+sorts capitals first. To set the order yourself, make the column an [`HSFactor`](@ref).
+
 ```julia
 ped = (id = ["a", "b", "c"], sire = [missing, missing, "a"], dam = [missing, missing, "b"])
 fit = hsquared(@hs(y ~ sex + animal(1 | id, pedigree = ped)), dat)
@@ -129,8 +140,48 @@ function hsquared(formula::HSFormula, data; family = :gaussian, REML = true,
         join(string.('`', keys(kwargs), '`'), ", "), ". Those arguments would be ignored. ",
         "Engine options belong in `control = hs_control(engine_control = (...,))`.")))
 
-    spec = build_model_spec(formula, data; family, REML,
-        allow_families = ("gaussian", "poisson", "binomial"))
+    try
+        return _hsquared(formula, data, family, REML, control)
+    catch err
+        err isa HSquaredError || rethrow()
+        throw(HSquaredError(err.class, _julia_text(err.message)))
+    end
+end
+
+# R allows count families only on the targets that fit them; "auto" may still pick one.
+function _allowed_families(control::HSFitControl)
+    target = get(control.engine_control, :target, nothing)
+    target == "genetic_gllvm" && return ("poisson",)
+    picks = target === nothing && control.engine != "fit" && !haskey(control.engine_control, :variance_components)
+    return target == "nongaussian" || picks ? ("gaussian", "poisson", "binomial") : ("gaussian",)
+end
+
+# The checks and engine routes carry R's messages word for word. Shown to a Julia user, the
+# code inside them must run in Julia: `list(target = "x")` becomes `(target = "x",)`, and so on.
+function _julia_text(text::AbstractString)
+    s = replace(String(text), r"\b(engine_control|initial)\$" => s"\1.", "attr(fit, \"bridge_errors\")" => "fit.bridge_errors",
+        "TRUE" => "true", "FALSE" => "false", "Suppress with suppressWarnings() if" => "Ignore this warning if",
+        r"hsquared\(\n(\s+)(.+?),\n(\s+)data = ([^\s,]+),\n" => s"hsquared(\n\1hs\"\2\",\n\3\4;\n",
+        r"hsquared\(\n(\s+)(.+?),\n(\s+)data = ([^\s,]+)\n" => s"hsquared(\n\1hs\"\2\",\n\3\4\n")
+    while (at = findfirst(r"\blist\(", s)) !== nothing
+        open_, depth, commas, close_ = last(at), 0, 0, nothing
+        for i in eachindex(s)
+            i < open_ && continue
+            depth += s[i] == '(' ? 1 : s[i] == ')' ? -1 : 0
+            commas += depth == 1 && s[i] == ','
+            depth == 0 && (close_ = i; break)
+        end
+        close_ === nothing && break
+        inner = replace(s[nextind(s, open_):prevind(s, close_)], r"\b(\d+)L\b" => s"\1")
+        s = string(s[1:prevind(s, first(at))], '(', inner, commas == 0 ? ",)" : ")", s[nextind(s, close_):end])
+    end
+    occursin(r"row(/column)? names matching", s) &&
+        (s *= " In Julia, attach them with `HSMatrix(M; rownames = ids, colnames = names)`.")
+    return s
+end
+
+function _hsquared(formula, data, family, REML, control)
+    spec = build_model_spec(formula, data; family, REML, allow_families = _allowed_families(control))
     control.engine == "validate" && return spec
 
     summary = _spec_summary(spec, REML)
@@ -146,10 +197,11 @@ function hsquared(formula::HSFormula, data; family = :gaussian, REML = true,
     if target !== :fit && !haskey(control.engine_control, :target)
         @info "hsquared(): fitting with target = \"$(target)\"."
     end
-    append!(warned, fitted.warnings)
+    warned = _julia_text.(vcat(warned, fitted.warnings))
     foreach(text -> @warn(text), warned)
     return HSquaredFit(; formula, spec = fitted.spec, payload,
-        native = fitted.native, result = _wrap_result(fitted.result), warnings = warned)
+        native = fitted.native, result = _wrap_result(fitted.result), warnings = warned,
+        bridge_errors = get(fitted, :bridge_errors, Dict{String,String}()))
 end
 
 hsquared(::HSFormula; kwargs...) = throw(HSquaredError(:error, "`data` is required."))

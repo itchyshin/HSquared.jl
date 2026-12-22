@@ -1,0 +1,71 @@
+# What a user meets at the door: which families each target takes, the checks on settings,
+# and messages whose code runs in Julia. R's own answers are in the other test_hs_* files.
+using Test, HSquared, Logging
+using HSquared: HSquaredError, HSFormulaError, _julia_text, _HONOURED_KEYS
+
+quietly(f) = with_logger(f, NullLogger())
+failure(f) = try (quietly(f); nothing) catch e; e end
+
+ids = string.("a", 1:12)
+ped = (id = ids, sire = [missing, missing, missing, missing, "a1", "a1", "a2", "a2", "a5", "a5", "a7", "a7"],
+    dam = [missing, missing, missing, missing, "a3", "a4", "a3", "a4", "a8", "a8", "a6", "a6"])
+dat = (id = ids, sex = repeat(["f", "m"], 6), y = [3, 1, 2, 4, 0, 2, 5, 1, 3, 2, 1, 4],
+    t1 = [3, 1, 2, 4, 0, 2, 5, 1, 3, 2, 1, 4], t2 = [1, 1, 2, 3, 0, 1, 4, 1, 2, 2, 0, 3])
+F = @hs(y ~ 1 + animal(1 | id, pedigree = ped))
+refusal = "is not fitted on this path"
+
+@testset "count families only where a target fits them" begin
+    for family in (:poisson, :binomial)
+        gaussian_targets = filter(t -> !(t in (:nongaussian, :genetic_gllvm)), collect(keys(_HONOURED_KEYS)))
+        @test length(gaussian_targets) == 19
+        for target in gaussian_targets
+            e = failure(() -> hsquared(F, dat; family, control = hs_control(engine_control = (target = String(target),))))
+            @test e isa HSquaredError && occursin(refusal, e.message)
+        end
+        e = failure(() -> hsquared(F, dat; family, control = hs_control(engine = "fit")))
+        @test e isa HSquaredError && occursin(refusal, e.message)
+        e = failure(() -> hsquared(F, dat; family,
+            control = hs_control(engine_control = (variance_components = (sigma_a2 = 1.0, sigma_e2 = 1.0),))))
+        @test e isa HSquaredError && occursin(refusal, e.message)
+    end
+    # Several counts: never the Gaussian multivariate fit; the message names the GLLVM settings.
+    e = failure(() -> hsquared(@hs(cbind(t1, t2) ~ 1 + animal(1 | id, pedigree = ped)), dat; family = :poisson))
+    @test e isa HSquaredError && occursin("experimental_gllvm = true", e.message)
+end
+
+@testset "settings are checked with a readable message" begin
+    @test occursin("no argument `foo`", failure(() -> hs_control(foo = 1)).message)
+    for bad in (nothing, 1, ["fit", "julia"], "Julia")
+        e = failure(() -> hs_control(engine = bad))
+        @test e isa HSquaredError && occursin("`engine` must be one of", e.message)
+    end
+    @test failure(() -> hs_control(se_method = "AI")) isa HSquaredError
+    @test failure(() -> hs_control(backend = nothing)) isa HSquaredError
+    for bad in ("a", nothing, missing)
+        e = failure(() -> hsquared(F, dat; control = hs_control(engine_control = (target = "ai_reml", initial = (sigma_a2 = bad, sigma_e2 = 1.0)))))
+        @test e isa HSquaredError && occursin("must be positive and finite", e.message)
+    end
+    @test_throws HSFormulaError HSquared.eval(:(@macroexpand1 @hs()))
+    @test_throws HSFormulaError HSquared.eval(:(@macroexpand1 @hs(a, b)))
+end
+
+@testset "code inside messages is Julia code" begin
+    @test _julia_text("Set `engine_control = list(target = \"x\")`.") == "Set `engine_control = (target = \"x\",)`."
+    @test _julia_text("list(target = \"g\", rank = 2L, a = TRUE)") == "(target = \"g\", rank = 2, a = true)"
+    @test _julia_text("a list(b = c(1, 2)) z") == "a (b = c(1, 2),) z"
+    @test _julia_text("`engine_control\$target` and `initial\$sigma_a2`") == "`engine_control.target` and `initial.sigma_a2`"
+    @test _julia_text("a plain sentence with a list (of things)") == "a plain sentence with a list (of things)"
+    @test _julia_text("unbalanced list(a = 1") == "unbalanced list(a = 1"
+    # A pasted "closest working call" parses and names the formula the user wrote.
+    e = failure(() -> hsquared(@hs(y ~ 1 + animal(1 | id, pedigree = ped) + common_env(1 | sex)), dat; control = hs_control(engine = "fit")))
+    call = match(r"hsquared\(.*\n  \)"s, e.message).match
+    parsed = Meta.parse(replace(call, "<data>" => "dat"))
+    @test parsed.head === :call && occursin("common_env(1 | sex)", call)
+    @test !occursin("list(", e.message)
+end
+
+@testset "failed post-fit steps keep their full text" begin
+    fit = quietly(() -> hsquared(F, (; dat..., y = Float64.(dat.y))))
+    @test fit.bridge_errors isa Dict{String,String}
+    @test isempty(fit.bridge_errors) == !any(w -> occursin("fit.bridge_errors", w), fit.warnings)
+end
