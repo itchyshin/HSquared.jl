@@ -377,7 +377,8 @@ scan = gwas(fit, markers; rownames = ids, method = "single")
 scan.columns.p_value
 ```
 """
-function gwas(fit, markers; rownames = nothing, colnames = nothing, marker_ids = nothing,
+function gwas(fit, markers; rownames = markers isa HSMatrix ? markers.rownames : nothing,
+              colnames = markers isa HSMatrix ? markers.colnames : nothing, marker_ids = nothing,
               method = "mixed", marker_groups = nothing, genome_wide = false,
               n_permutations = 1000, seed = 1)
     method = _match_method(method)

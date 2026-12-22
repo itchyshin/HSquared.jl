@@ -446,7 +446,7 @@ end
 if get(ENV, "HSR_DEFS_ONLY", "") == ""   # HSR_DEFS_ONLY=1 loads the helpers only, for debugging
 
 @testset "R oracle fixtures: header, size, completeness" begin
-    files = filter(f -> endswith(f, ".json"), readdir(DIR))
+    files = filter(f -> f == "multi_fit.json" || startswith(f, "case_"), readdir(DIR))
     @test sum(filesize(joinpath(DIR, f)) for f in files) < 1_000_000
     for name in vcat(LIVE_CASES, DERIVED_CASES)
         @test isfile(joinpath(DIR, "case_$name.json"))

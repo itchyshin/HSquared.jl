@@ -153,7 +153,7 @@ end
 # ---- result building (R: hs_normalize_julia_result and friends) ----------------------------
 
 _table(pairs...) = NamedTuple(pairs)
-_named(names_, values_) = (names = String.(names_), values = Float64.(values_))
+_route_named(names_, values_) = (names = String.(names_), values = Float64.(values_))
 _id_values(x) = (id = String.(x.ids), value = Float64.(x.values))
 _hasprop(x, k) = x isa NamedTuple ? haskey(x, k) : hasproperty(x, k)
 
@@ -200,7 +200,7 @@ end
 function _normalize_result(raw::NamedTuple, payload)
     fixed = Float64.(raw.fixed_effects)
     fnames = _fixed_names(payload)
-    fixed_nv = length(fixed) == length(fnames) ? _named(fnames, fixed) : (names = nothing, values = fixed)
+    fixed_nv = length(fixed) == length(fnames) ? _route_named(fnames, fixed) : (names = nothing, values = fixed)
     r = (
         variance_components = (component = ["animal", "residual"],
                                estimate = [Float64(raw.variance_components.sigma_a2), Float64(raw.variance_components.sigma_e2)]),
@@ -442,7 +442,7 @@ function _route_repeatability(payload, ec, se::Symbol)
         repeatability = (term = ["individual"], estimate = [Float64(rep)]),
         breeding_values = animal_bv, permanent_effects = pe,
         random_effects = (animal = animal_bv, permanent = pe),
-        fixed_effects = length(beta) == length(fnames) ? _named(fnames, beta) : (names = nothing, values = beta),
+        fixed_effects = length(beta) == length(fnames) ? _route_named(fnames, beta) : (names = nothing, values = beta),
         loglik = Float64(fit.loglik), nobs = length(y), converged = fit.converged === true,
         diagnostics = _repeatability_diagnostics(fit, scale_method, warns))
     if scale_method != "dense" && unc !== nothing
@@ -502,7 +502,7 @@ function _route_two_effect(payload, ec)
         heritability = (term = ["animal"], estimate = [Float64(fit.ratio1)]),
         breeding_values = animal_bv,
         random_effects = NamedTuple{(:animal, Symbol(type2))}((animal_bv, second)),
-        fixed_effects = length(beta) == length(fnames) ? _named(fnames, beta) : (names = nothing, values = beta),
+        fixed_effects = length(beta) == length(fnames) ? _route_named(fnames, beta) : (names = nothing, values = beta),
         loglik = Float64(fit.loglik), nobs = length(y), converged = fit.converged === true,
         diagnostics = (variance_components = "estimated_two_effect_reml",))
     prop = (term = [type2], estimate = [Float64(fit.ratio2)])
@@ -634,7 +634,7 @@ function _route_multi_effect(payload, ec)
         variance_ratios = (component = block_names, estimate = bvar ./ total),
         heritability = (term = ["animal"], estimate = [bvar[ai] / total]),
         breeding_values = re.animal, random_effects = re,
-        fixed_effects = length(beta) == length(fnames) ? _named(fnames, beta) : (names = nothing, values = beta),
+        fixed_effects = length(beta) == length(fnames) ? _route_named(fnames, beta) : (names = nothing, values = beta),
         loglik = Float64(res.loglik), df = meta.df, nobs = meta.nobs, converged = raw.converged === true,
         diagnostics = _modify_list((variance_components = "estimated_multi_effect_reml",), meta.diagnostics))
     nci = _guard(be, "multi_effect_ratio_interval") do
@@ -713,7 +713,7 @@ function _route_direct_maternal(payload, ec)
         genetic_correlation = (term_1 = ["direct"], term_2 = ["maternal"], estimate = [Float64(fit.genetic_correlation)]),
         direct_variance = sad, partner_variance = sam, covariance = sdm,
         breeding_values = direct_bv, random_effects = (animal = direct_bv, maternal = maternal_bv), maternal_effects = maternal_bv,
-        fixed_effects = length(beta) == length(fnames) ? _named(fnames, beta) : (names = nothing, values = beta),
+        fixed_effects = length(beta) == length(fnames) ? _route_named(fnames, beta) : (names = nothing, values = beta),
         loglik = converged ? Float64(res.loglik) : missing, df = meta.df, nobs = meta.nobs, converged = converged,
         diagnostics = _modify_list((target = "direct_maternal", variance_components = "estimated_direct_maternal_reml",
             optimizer_status = converged ? "converged" : "not_converged", conditioning_caveat = caveat), meta.diagnostics))

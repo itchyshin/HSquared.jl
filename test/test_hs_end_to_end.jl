@@ -161,6 +161,7 @@ end
     scan = gwas(fit, M; rownames = ids)
     # Row order must not matter: rows are matched to the pedigree by name.
     @test gwas(fit, M[end:-1:1, :]; rownames = reverse(ids)).columns == scan.columns
+    @test gwas(fit, HSMatrix(M; rownames = ids)).columns == scan.columns
     vc = fit.result[:variance_components]
     estimate = last(only(filter(c -> first(c) == :estimate, getfield(vc, :columns))))
     marked = [findfirst(>(0), row) for row in eachrow(fit.payload.Z)]

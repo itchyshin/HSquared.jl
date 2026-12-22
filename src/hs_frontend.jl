@@ -70,8 +70,8 @@ end
 function _spec_summary(spec, REML)
     animal = haskey(spec.random, :animal) ? spec.random[:animal] : nothing
     return (random = collect(keys(spec.random)),
-        multivariate = _field(spec.response, :multivariate) === true,
-        random_regression = _field(animal, :design) == "random_regression",
+        multivariate = _fit_field(spec.response, :multivariate) === true,
+        random_regression = _fit_field(animal, :design) == "random_regression",
         family = spec.family.family, reml = REML)
 end
 
@@ -164,12 +164,12 @@ function gwas_inputs(fit::HSquaredFit)
     p, r = fit.payload, fit.result
     vc = get(r, :variance_components, nothing)
     column(name) = vc isa HSTable ? last(only(c for c in getfield(vc, :columns) if first(c) === name)) : nothing
-    pedigree = _field(p, :pedigree)
+    pedigree = _fit_field(p, :pedigree)
     return gwas_inputs((
-        family = _field(p, :family), converged = get(r, :converged, nothing),
-        optimizer_status = _field(get(r, :diagnostics, nothing), :optimizer_status),
-        y = _field(p, :y), X = _field(p, :X), Z = _field(p, :Z), ids = _field(p, :ids),
-        sire = _field(pedigree, :sire), dam = _field(pedigree, :dam),
+        family = _fit_field(p, :family), converged = get(r, :converged, nothing),
+        optimizer_status = _fit_field(get(r, :diagnostics, nothing), :optimizer_status),
+        y = _fit_field(p, :y), X = _fit_field(p, :X), Z = _fit_field(p, :Z), ids = _fit_field(p, :ids),
+        sire = _fit_field(pedigree, :sire), dam = _fit_field(pedigree, :dam),
         components = column(:component), estimates = column(:estimate),
     ))
 end

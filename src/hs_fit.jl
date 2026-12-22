@@ -123,9 +123,16 @@ struct HSMatrix{T} <: AbstractMatrix{T}
     rownames::Union{Nothing,Vector{String}}
     colnames::Union{Nothing,Vector{String}}
 end
-HSMatrix(values::AbstractMatrix{T}, rn = nothing, cn = nothing) where {T} =
-    HSMatrix{T}(Matrix{T}(values), rn === nothing ? nothing : String.(rn),
-        cn === nothing ? nothing : String.(cn))
+function HSMatrix(values::AbstractMatrix{T}, rn = nothing, cn = nothing;
+        rownames = rn, colnames = cn) where {T}
+    rows = rownames === nothing ? nothing : String[string(x) for x in rownames]
+    cols = colnames === nothing ? nothing : String[string(x) for x in colnames]
+    rows === nothing || length(rows) == size(values, 1) ||
+        throw(ArgumentError("rownames length must match the number of rows"))
+    cols === nothing || length(cols) == size(values, 2) ||
+        throw(ArgumentError("colnames length must match the number of columns"))
+    return HSMatrix{T}(Matrix{T}(values), rows, cols)
+end
 Base.size(m::HSMatrix) = size(m.values)
 Base.getindex(m::HSMatrix, i::Int, j::Int) = m.values[i, j]
 Base.IndexStyle(::Type{<:HSMatrix}) = IndexCartesian()
@@ -337,28 +344,28 @@ HSquaredFit(; formula = nothing, spec = (; method = "REML", family = (; family =
     HSquaredFit(formula, spec, payload, native, result, warnings, engine)
 
 # Field of a NamedTuple, dictionary or struct; `nothing` when absent.
-function _field(x, name::Symbol)
+function _fit_field(x, name::Symbol)
     x === nothing && return nothing
     x isa AbstractDict && return get(x, name, nothing)
     hasproperty(x, name) ? getproperty(x, name) : nothing
 end
-_field(x, names::Symbol...) = foldl((a, n) -> _field(a, n), names; init = x)
+_fit_field(x, names::Symbol...) = foldl((a, n) -> _fit_field(a, n), names; init = x)
 
 # Value or `default` when `x` is `nothing` (R's `%||%`).
 _or(x, default) = x === nothing ? default : x
 
 function _target_label(fit::HSquaredFit)
-    t = _field(fit.spec, :target)
+    t = _fit_field(fit.spec, :target)
     (t === nothing || isempty(string(t))) ? "default animal" : string(t)
 end
-_target(fit::HSquaredFit) = (t = _field(fit.spec, :target); t === nothing ? nothing : string(t))
+_target(fit::HSquaredFit) = (t = _fit_field(fit.spec, :target); t === nothing ? nothing : string(t))
 
 function _formula_label(fit::HSquaredFit)
     f = fit.formula
-    f === nothing && (f = _field(fit.spec, :formula))
+    f === nothing && (f = _fit_field(fit.spec, :formula))
     f === nothing && return nothing
     f isa AbstractString && return String(f)
-    s = _field(f, :source)
+    s = _fit_field(f, :source)
     s === nothing ? string(f) : String(s)
 end
 
@@ -373,8 +380,8 @@ function Base.show(io::IO, ::MIME"text/plain", fit::HSquaredFit)
     f === nothing || println(io, "  formula: ", f)
     println(io, "  target: ", _target_label(fit))
     println(io, "  engine: ", _or(fit.engine, "unknown"))
-    println(io, "  family: ", _or(_field(fit.spec, :family, :family), "unknown"))
-    println(io, "  method: ", _or(_field(fit.spec, :method), "unknown"))
+    println(io, "  family: ", _or(_fit_field(fit.spec, :family, :family), "unknown"))
+    println(io, "  method: ", _or(_fit_field(fit.spec, :method), "unknown"))
     conv = get(fit.result, :converged, nothing)
     conv === nothing || println(io, "  converged: ", conv === true ? "TRUE" : "FALSE")
     if _gen_corr_boundary(fit) === true
@@ -440,9 +447,9 @@ function Base.summary(fit::HSquaredFit)
     gated(name) = reportable ? get(r, name, nothing) : nothing
     HSquaredFitSummary(HSList(
         :engine => fit.engine,
-        :method => _field(fit.spec, :method),
-        :target => _field(fit.spec, :target),
-        :family => _field(fit.spec, :family),
+        :method => _fit_field(fit.spec, :method),
+        :target => _fit_field(fit.spec, :target),
+        :family => _fit_field(fit.spec, :family),
         :variance_components => get(r, :variance_components, nothing),
         :heritability => get(r, :heritability, nothing),
         :fixed_effects => get(r, :fixed_effects, nothing),

@@ -1188,7 +1188,7 @@ _eval_matrix_arg(expr, md, what) =
 
 _rownames(m) = m isa HSMatrix ? m.rownames : nothing
 _colnames(m) = m isa HSMatrix ? m.colnames : nothing
-_dense(m) = Matrix{Float64}(m isa HSMatrix ? m.data : m)
+_dense(m) = Matrix{Float64}(m isa HSMatrix ? m.values : m)
 
 function _invalid_ids(x)
     return x === nothing || any(isempty, x) || length(unique(x)) != length(x)

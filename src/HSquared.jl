@@ -259,6 +259,7 @@ include("errors.jl")
 include("pedigree.jl")
 include("data.jl")
 include("sparse_bridge.jl")
+include("hs_fit.jl")
 include("spec_frame.jl")
 include("model_spec.jl")
 include("genomic.jl")
@@ -278,8 +279,10 @@ include("placeholders.jl")
 include("formula.jl")
 include("plotting_ext.jl")
 include("gpu_ext.jl")
-include("hs_fit.jl")
 include("hs_extractors.jl")
+include("hs_gwas.jl")
+include("hs_route.jl")
+include("hs_frontend.jl")
 
 export HSTable, HSNamed, HSMatrix, HSList, HSquaredError, HSquaredFit, HSquaredFitSummary,
     r_format, print_table,
@@ -291,8 +294,7 @@ export HSTable, HSNamed, HSMatrix, HSList, HSquaredError, HSquaredFit, HSquaredF
     common_env_proportion, maternal_proportion, common_env_proportion_interval,
     maternal_proportion_interval, covariance_standard_errors, lod_scores, rr_covariance,
     random_coefficients, direct_heritability, direct_variance, partner_variance,
-    direct_maternal_covariance, total_heritability, rr_correlation
-include("hs_gwas.jl")
-include("hs_route.jl")
+    direct_maternal_covariance, total_heritability, rr_correlation,
+    hs_control, HSFitControl
 
 end

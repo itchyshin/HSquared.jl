@@ -5,19 +5,6 @@
 
 # ---------------------------------------------------------------- errors
 
-"""
-    HSquaredError(class, message)
-
-Error raised by the R-twin spec builder. `class` is R's condition class when R
-has one (`:hsquared_unsupported_syntax`, `:hsquared_out_of_range`), else `:error`.
-"""
-struct HSquaredError <: Exception
-    class::Symbol
-    message::String
-end
-
-Base.showerror(io::IO, e::HSquaredError) = print(io, "HSquaredError(:", e.class, "): ", e.message)
-
 _stop(parts...) = throw(HSquaredError(:error, string(parts...)))
 _abort_unsupported(parts...) = throw(HSquaredError(:hsquared_unsupported_syntax, string(parts...)))
 _abort_out_of_range(parts...) = throw(HSquaredError(:hsquared_out_of_range, string(parts...)))
@@ -53,34 +40,6 @@ end
 
 Base.size(f::HSFactor) = size(f.codes)
 Base.getindex(f::HSFactor, i::Int) = f.codes[i] == 0 ? missing : f.levels[f.codes[i]]
-
-"""
-    HSMatrix(data; rownames = nothing, colnames = nothing)
-
-A numeric matrix that carries R-style dimnames. Relationship matrices, marker
-matrices and `Gamma` are passed to the spec builder in this form because the
-ids live in the dimnames.
-
-```julia
-HSMatrix([1.0 0.0; 0.0 1.0]; rownames = ["a", "b"], colnames = ["a", "b"])
-```
-"""
-struct HSMatrix{T<:Number} <: AbstractMatrix{T}
-    data::Matrix{T}
-    rownames::Union{Nothing,Vector{String}}
-    colnames::Union{Nothing,Vector{String}}
-end
-
-function HSMatrix(data::AbstractMatrix{T}; rownames = nothing, colnames = nothing) where {T<:Number}
-    rn = rownames === nothing ? nothing : String[string(r) for r in rownames]
-    cn = colnames === nothing ? nothing : String[string(c) for c in colnames]
-    rn !== nothing && length(rn) != size(data, 1) && throw(ArgumentError("rownames length must match nrow"))
-    cn !== nothing && length(cn) != size(data, 2) && throw(ArgumentError("colnames length must match ncol"))
-    return HSMatrix{T}(Matrix{T}(data), rn, cn)
-end
-
-Base.size(m::HSMatrix) = size(m.data)
-Base.getindex(m::HSMatrix, i::Int, j::Int) = m.data[i, j]
 
 # Numeric matrix value inside an expression (poly(), scale(), cbind()).
 struct _NumMat

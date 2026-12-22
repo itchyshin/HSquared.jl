@@ -20,7 +20,7 @@ for f in (:repeatability, :permanent_effects, :common_env_effects, :maternal_eff
     @eval function $f end
 end
 
-_stop(parts...) = throw(HSquaredError(:error, join(string.(parts))))
+_fit_stop(parts...) = throw(HSquaredError(:error, join(string.(parts))))
 _warn(parts...) = @warn join(string.(parts))
 
 # ---------------------------------------------------------------------------
@@ -34,20 +34,20 @@ end
 
 function _skipped_hint(fit::HSquaredFit, name::Symbol)
     name in (:prediction_error_variance, :reliability) &&
-        _field(fit.result, :diagnostics, :skip_pev_reliability) === true ?
+        _fit_field(fit.result, :diagnostics, :skip_pev_reliability) === true ?
     " This fit used `skip_pev_reliability = true`; refit without it to get prediction error variances and reliability." : ""
 end
 
 function _fit_result(fit::HSquaredFit, name::Symbol, label::AbstractString)
     value = get(fit.result, name, nothing)
-    value === nothing && _stop("This `hsquared_fit` object (target = \"", _target_label(fit),
+    value === nothing && _fit_stop("This `hsquared_fit` object (target = \"", _target_label(fit),
         "\") does not contain ", label, ". The current result payload did not provide this field.",
         _result_sibling(name), _skipped_hint(fit, name))
     value
 end
 
 _not_converged(fit::HSquaredFit) = get(fit.result, :converged, nothing) === false ||
-    _field(fit.result, :diagnostics, :optimizer_status) == "not_converged"
+    _fit_field(fit.result, :diagnostics, :optimizer_status) == "not_converged"
 
 function _gen_corr_boundary(fit::HSquaredFit; tol = 1e-6)
     _target_label(fit) == "multivariate" || return nothing
@@ -103,7 +103,7 @@ function _warn_if_unusable(fit::HSquaredFit; what = "heritability")
     extra = boundary ?
         " A variance component is also at or near a boundary, so a near-zero value is a failed-fit artefact, not evidence that heritability is zero." :
         " A near-zero value is not evidence that heritability is zero."
-    iters = _field(fit.result, :diagnostics, :iterations)
+    iters = _fit_field(fit.result, :diagnostics, :iterations)
     remedy = _target_label(fit) == "multivariate" && iters isa Real && isfinite(iters) ?
         string(" The optimizer used ", Int(iters), " iterations. If that is the requested limit, ",
             "retry with a larger `iterations` value.") : ""
@@ -114,14 +114,14 @@ function _warn_if_unusable(fit::HSquaredFit; what = "heritability")
 end
 
 _is_genomic(fit) = _target(fit) == "genomic"
-_is_multivariate(fit) = _target(fit) == "multivariate" || _field(fit.payload, :Y) !== nothing
+_is_multivariate(fit) = _target(fit) == "multivariate" || _fit_field(fit.payload, :Y) !== nothing
 _is_random_regression(fit) = _target(fit) == "random_regression" ||
     get(fit.result, :coefficient_covariance, nothing) !== nothing
 _is_direct_maternal(fit) = _target(fit) == "direct_maternal" ||
     (get(fit.result, :direct_variance, nothing) !== nothing &&
      get(fit.result, :partner_variance, nothing) !== nothing)
 
-_reject_dots(kwargs, fn) = isempty(kwargs) || _stop(fn, " does not accept ",
+_reject_dots(kwargs, fn) = isempty(kwargs) || _fit_stop(fn, " does not accept ",
     join(("`$k`" for k in keys(kwargs)), ", "), " in `...`. Those arguments would be ignored.")
 
 # ---------------------------------------------------------------------------
@@ -165,7 +165,7 @@ stop.
     heritability(fit)
 """
 function heritability(fit::HSquaredFit)
-    _target(fit) == "genetic_gllvm" && _stop("Heritability is not defined by this genetic GLLVM route. G and trait genetic conditional modes are on the link scale; no response-scale heritability is supplied.")
+    _target(fit) == "genetic_gllvm" && _fit_stop("Heritability is not defined by this genetic GLLVM route. G and trait genetic conditional modes are on the link scale; no response-scale heritability is supplied.")
     _warn_if_unusable(fit)
     if _is_direct_maternal(fit)
         w = _willham(fit)
@@ -195,7 +195,7 @@ function heritability(fit::HSquaredFit)
             "this warning.")
         return out
     end
-    _is_random_regression(fit) && _stop("`heritability()` is not defined for the opt-in random-regression ",
+    _is_random_regression(fit) && _fit_stop("`heritability()` is not defined for the opt-in random-regression ",
         "(reaction-norm) model (`target = \"random_regression\"`), where heritability is a TRAJECTORY ",
         "h2(t) over the covariate rather than a scalar. Use `rr_heritability()` for the h2(t) curve, and ",
         "`rr_genetic_variance()` / `rr_correlation()` / `rr_eigenfunctions()` for the other ",
@@ -232,10 +232,10 @@ Square root of reliability. Stops when a reliability value is missing or outside
 function accuracy(fit::HSquaredFit)
     _warn_if_unusable(fit; what = "accuracy")
     rel = reliability(fit)
-    rel isa HSTable && haskey(rel, :value) || _stop("Reliability results must be a data frame with a `value` column to compute accuracy.")
+    rel isa HSTable && haskey(rel, :value) || _fit_stop("Reliability results must be a data frame with a `value` column to compute accuracy.")
     v = rel.value
     (any(ismissing, v) || any(<(0), v) || any(>(1), v)) &&
-        _stop("Reliability values must be between 0 and 1 to compute accuracy.")
+        _fit_stop("Reliability values must be between 0 and 1 to compute accuracy.")
     cols = Pair{Symbol,AbstractVector}[k => (k === :value ? sqrt.(x) : x) for (k, x) in rel.columns]
     HSTable(cols; rownames = rel.rownames, attrs = rel.attrs)
 end
@@ -296,10 +296,10 @@ end
 _r_signif(x, d) = string(round(Float64(x); digits = d))
 
 function gamma_matrix(fit::HSquaredFit)
-    g = _field(fit.payload, :Gamma)
-    g === nothing && _stop("This `hsquared_fit` object does not contain a supplied metafounder `Gamma` matrix. Use it only for opt-in metafounder or `H^Gamma` fits.")
+    g = _fit_field(fit.payload, :Gamma)
+    g === nothing && _fit_stop("This `hsquared_fit` object does not contain a supplied metafounder `Gamma` matrix. Use it only for opt-in metafounder or `H^Gamma` fits.")
     m = Matrix{Float64}(g)
-    labels = _field(fit.payload, :gamma_labels)
+    labels = _fit_field(fit.payload, :gamma_labels)
     if labels !== nothing
         labels = labels isa AbstractString ? [labels] : collect(labels)
         length(labels) == size(m, 1) == size(m, 2) && return HSMatrix(m, labels, labels)
@@ -308,30 +308,30 @@ function gamma_matrix(fit::HSquaredFit)
 end
 
 function metafounder_groups(fit::HSquaredFit)
-    group_of = _field(fit.payload, :group_of)
-    group_of === nothing && _stop("This `hsquared_fit` object does not contain supplied metafounder group assignments. Use it only for opt-in metafounder or `H^Gamma` fits.")
-    ids = _field(fit.payload, :ids)
+    group_of = _fit_field(fit.payload, :group_of)
+    group_of === nothing && _fit_stop("This `hsquared_fit` object does not contain supplied metafounder group assignments. Use it only for opt-in metafounder or `H^Gamma` fits.")
+    ids = _fit_field(fit.payload, :ids)
     ids === nothing && group_of isa HSNamed && (ids = group_of.names)
     g = String.(group_of isa HSNamed ? group_of.values : group_of isa AbstractString ? [group_of] : collect(group_of))
     ids === nothing || length(ids isa AbstractString ? [ids] : ids) == length(g) ||
-        _stop("This `hsquared_fit` object has malformed metafounder group metadata; the ID and group vectors do not align.")
-    ids === nothing && _stop("This `hsquared_fit` object has malformed metafounder group metadata; the ID and group vectors do not align.")
+        _fit_stop("This `hsquared_fit` object has malformed metafounder group metadata; the ID and group vectors do not align.")
+    ids === nothing && _fit_stop("This `hsquared_fit` object has malformed metafounder group metadata; the ID and group vectors do not align.")
     ids = ids isa AbstractString ? [ids] : collect(ids)
     HSTable(:id => String.(ids),
         :metafounder_group => Union{Missing,String}[isempty(x) ? missing : x for x in g],
         :is_metafounder => [!isempty(x) for x in g])
 end
 
-metafounder_effects(fit::HSquaredFit) = _stop("`metafounder_effects()` is reserved but not implemented. Current ",
+metafounder_effects(fit::HSquaredFit) = _fit_stop("`metafounder_effects()` is reserved but not implemented. Current ",
     "experimental metafounder and `H^Gamma` fits expose supplied provenance through `gamma_matrix()` and ",
     "`metafounder_groups()` only; the engine does not yet return explicit metafounder solutions for this extractor.")
 
 function _factor_g_planned(name, quantity, effect, rotate = nothing)
-    effect == "animal" || _stop("`", name, "()` currently reserves only `effect = \"animal\"`; other effects are planned, not implemented.")
-    rotate === nothing || _stop("`", name, "()` rotation controls are planned, not implemented. Loading axes need a validated rotation or constraint policy before interpretation.")
-    name == "specific_variance" && _stop("`", name, "()` for ", quantity,
+    effect == "animal" || _fit_stop("`", name, "()` currently reserves only `effect = \"animal\"`; other effects are planned, not implemented.")
+    rotate === nothing || _fit_stop("`", name, "()` rotation controls are planned, not implemented. Loading axes need a validated rotation or constraint policy before interpretation.")
+    name == "specific_variance" && _fit_stop("`", name, "()` for ", quantity,
         " requires a fitted rank-one `factor_analytic` G object with reported `Psi`; it is unavailable for this fit. Loadings remain unreported.")
-    _stop("`", name, "()` for ", quantity, " is planned, not implemented for `hsquared_fit` objects. Current ",
+    _fit_stop("`", name, "()` for ", quantity, " is planned, not implemented for `hsquared_fit` objects. Current ",
         "multivariate fits report invariant `genetic_covariance()` and `genetic_correlation()`; loading axes ",
         "remain rotation-nonunique until validated.")
 end
@@ -341,7 +341,7 @@ genetic_loadings(fit::HSquaredFit; effect = "animal", rotate = nothing) =
 latent_breeding_values(fit::HSquaredFit; effect = "animal") =
     _factor_g_planned("latent_breeding_values", "latent breeding values from a factor-analytic G matrix", effect)
 function specific_variance(fit::HSquaredFit; effect = "animal")
-    effect == "animal" || _stop("`specific_variance()` currently supports only `effect = \"animal\"`.")
+    effect == "animal" || _fit_stop("`specific_variance()` currently supports only `effect = \"animal\"`.")
     if get(fit.result, :genetic_structure, nothing) == "factor_analytic" &&
        get(fit.result, :genetic_uniqueness, nothing) !== nothing
         return fit.result[:genetic_uniqueness]
@@ -352,28 +352,28 @@ end
 # G of a multivariate fit, checked symmetric and positive semidefinite (or definite).
 function _fit_genetic_G(fit::HSquaredFit; require_pd = false)
     G0 = get(fit.result, :genetic_covariance, nothing)
-    G0 === nothing && _stop("G-matrix geometry requires a multivariate fit that reports a `genetic_covariance()` ",
+    G0 === nothing && _fit_stop("G-matrix geometry requires a multivariate fit that reports a `genetic_covariance()` ",
         "matrix -- a `cbind(trait1, trait2, ...)` response with `animal(1 | id, pedigree = ped)`.")
-    size(G0, 1) == size(G0, 2) || _stop("The genetic covariance matrix must be square.")
-    all(x -> !ismissing(x) && isfinite(x), G0) || _stop("The genetic covariance matrix must be finite.")
+    size(G0, 1) == size(G0, 2) || _fit_stop("The genetic covariance matrix must be square.")
+    all(x -> !ismissing(x) && isfinite(x), G0) || _fit_stop("The genetic covariance matrix must be finite.")
     G = Matrix{Float64}(G0)
     gscale = max(1.0, maximum(abs, G))
-    maximum(abs, G .- G') <= 1e-8 * gscale * max(1.0, 1.0) || _stop("The genetic covariance matrix must be symmetric.")
+    maximum(abs, G .- G') <= 1e-8 * gscale * max(1.0, 1.0) || _fit_stop("The genetic covariance matrix must be symmetric.")
     G = (G .+ G') ./ 2
     ev = eigvals(Symmetric(G))
     escale = max(1.0, maximum(abs, ev))
-    minimum(ev) < -1e-8 * escale && _stop("The genetic covariance matrix must be positive semidefinite.")
-    require_pd && minimum(ev) <= 1e-10 * escale && _stop("This metric requires a positive-definite genetic covariance matrix ",
+    minimum(ev) < -1e-8 * escale && _fit_stop("The genetic covariance matrix must be positive semidefinite.")
+    require_pd && minimum(ev) <= 1e-10 * escale && _fit_stop("This metric requires a positive-definite genetic covariance matrix ",
         "(it inverts G); a singular / reduced-rank G has no conditional evolvability or autonomy.")
     G
 end
 
 function _normalize_direction(direction, t)
     (direction isa AbstractVector{<:Real} && length(direction) == t) ||
-        _stop("`direction` must be a numeric vector with one entry per trait (length ", t, ").")
-    all(isfinite, direction) || _stop("`direction` must contain only finite values.")
+        _fit_stop("`direction` must be a numeric vector with one entry per trait (length ", t, ").")
+    all(isfinite, direction) || _fit_stop("`direction` must contain only finite values.")
     scale = maximum(abs, direction)
-    scale <= 0 && _stop("`direction` must be a nonzero direction.")
+    scale <= 0 && _fit_stop("`direction` must be a nonzero direction.")
     s = Float64.(direction) ./ scale
     s ./ sqrt(sum(abs2, s))
 end
@@ -428,7 +428,7 @@ function variance_along_gradient(fit::HSquaredFit, direction; normalize::Bool = 
         b = _normalize_direction(direction, t)
     else
         (direction isa AbstractVector{<:Real} && length(direction) == t && all(isfinite, direction)) ||
-            _stop("`direction` must be a finite numeric vector with one entry per trait (length ", t, ").")
+            _fit_stop("`direction` must be a finite numeric vector with one entry per trait (length ", t, ").")
         b = Float64.(direction)
     end
     max(0.0, b' * G * b)
@@ -439,9 +439,9 @@ end
 # ---------------------------------------------------------------------------
 
 function _stop_if_genomic_boundary(fit::HSquaredFit, what)
-    status = _field(fit.result, :genomic_boundary, :status)
+    status = _fit_field(fit.result, :genomic_boundary, :status)
     status isa AbstractString && status in ("boundary_lower", "boundary_upper") &&
-        _stop("`", what, "()` is not available for this genomic fit: the ratio is at a variance-component ",
+        _fit_stop("`", what, "()` is not available for this genomic fit: the ratio is at a variance-component ",
             "boundary (", status, "), where the Wald standard error and logit-delta interval do not apply. ",
             "See `fit_diagnostics()` and `summary()` for the boundary classification.")
     nothing
@@ -476,7 +476,7 @@ end
 
 function _heritability_se_frame(fit::HSquaredFit, se)
     if se isa HSTable
-        (haskey(se, :term) && haskey(se, :se)) || _stop("`heritability_se` on the fit must be a numeric or a data frame with columns `term` and `se`.")
+        (haskey(se, :term) && haskey(se, :se)) || _fit_stop("`heritability_se` on the fit must be a numeric or a data frame with columns `term` and `se`.")
         return HSTable(:term => String.(se.term), :se => Float64.(se.se))
     end
     term = "animal"
@@ -527,28 +527,28 @@ REML, or differ in data, fixed effects, pedigree or family.
 """
 function covariance_structure_lrt(constrained::HSquaredFit, full::HSquaredFit)
     (get(constrained.result, :converged, nothing) === true && get(full.result, :converged, nothing) === true) ||
-        _stop("`constrained` and `full` must both have converged before a covariance-structure LRT can be computed.")
+        _fit_stop("`constrained` and `full` must both have converged before a covariance-structure LRT can be computed.")
     field(fit, nm) = (v = get(fit.result, nm, nothing);
-        v === nothing && _stop("This `hsquared_fit` does not carry `", nm, "`. The covariance-structure LRT needs ",
+        v === nothing && _fit_stop("This `hsquared_fit` does not carry `", nm, "`. The covariance-structure LRT needs ",
             "converged multivariate fits that report `loglik` and `n_genetic_params`."); v)
-    (_field(constrained.spec, :method) == "REML" && _field(full.spec, :method) == "REML") ||
-        _stop("The covariance-structure LRT requires two REML fits.")
+    (_fit_field(constrained.spec, :method) == "REML" && _fit_field(full.spec, :method) == "REML") ||
+        _fit_stop("The covariance-structure LRT requires two REML fits.")
     Int(field(constrained, :nobs)) == Int(field(full, :nobs)) ||
-        _stop("`constrained` and `full` must use the same number of observations.")
+        _fit_stop("`constrained` and `full` must use the same number of observations.")
     cp, fp = constrained.payload, full.payload
-    (isequal(_field(cp, :Y), _field(fp, :Y)) &&
-     isequal(_field(cp, :metadata, :trait_names), _field(fp, :metadata, :trait_names))) ||
-        _stop("`constrained` and `full` must use the same response data and traits.")
-    (isequal(_field(cp, :X), _field(fp, :X)) &&
-     isequal(_field(cp, :metadata, :fixed_colnames), _field(fp, :metadata, :fixed_colnames))) ||
-        _stop("`constrained` and `full` must use the same fixed-effect design.")
-    isequal(_field(cp, :pedigree), _field(fp, :pedigree)) || _stop("`constrained` and `full` must use the same pedigree.")
-    isequal(_field(constrained.spec, :family), _field(full.spec, :family)) ||
-        _stop("`constrained` and `full` must use the same response family.")
+    (isequal(_fit_field(cp, :Y), _fit_field(fp, :Y)) &&
+     isequal(_fit_field(cp, :metadata, :trait_names), _fit_field(fp, :metadata, :trait_names))) ||
+        _fit_stop("`constrained` and `full` must use the same response data and traits.")
+    (isequal(_fit_field(cp, :X), _fit_field(fp, :X)) &&
+     isequal(_fit_field(cp, :metadata, :fixed_colnames), _fit_field(fp, :metadata, :fixed_colnames))) ||
+        _fit_stop("`constrained` and `full` must use the same fixed-effect design.")
+    isequal(_fit_field(cp, :pedigree), _fit_field(fp, :pedigree)) || _fit_stop("`constrained` and `full` must use the same pedigree.")
+    isequal(_fit_field(constrained.spec, :family), _fit_field(full.spec, :family)) ||
+        _fit_stop("`constrained` and `full` must use the same response family.")
     llc, llf = Float64(field(constrained, :loglik)), Float64(field(full, :loglik))
     npc, npf = Int(field(constrained, :n_genetic_params)), Int(field(full, :n_genetic_params))
     df = npf - npc
-    df <= 0 && _stop("`full` must have more genetic covariance parameters than `constrained` (df = ", df,
+    df <= 0 && _fit_stop("`full` must have more genetic covariance parameters than `constrained` (df = ", df,
         "); call as `covariance_structure_lrt(constrained, full)`.")
     sc = get(constrained.result, :genetic_structure, missing)
     sf = get(full.result, :genetic_structure, missing)
@@ -611,16 +611,16 @@ function fit_diagnostics(fit::HSquaredFit)
     diag = get(fit.result, :diagnostics, nothing)
     diag === nothing && (diag = HSList())
     diag isa HSList || (diag = HSList(:diagnostics => diag))
-    y = _field(fit.payload, :y)
+    y = _fit_field(fit.payload, :y)
     nobs_v = get(fit.result, :nobs, nothing)
     nobs_v === nothing && y !== nothing && (nobs_v = length(y))
     flag = _boundary_flag(fit)
     sflag = _search_boundary_flag(fit)
     base = Pair{Symbol,Any}[
         :engine => fit.engine,
-        :method => _or(_field(fit.spec, :method), diag.method),
-        :family => _field(fit.spec, :family, :family),
-        :target => _or(_or(_field(fit.spec, :target), diag.target), "variance_components"),
+        :method => _or(_fit_field(fit.spec, :method), diag.method),
+        :family => _fit_field(fit.spec, :family, :family),
+        :target => _or(_or(_fit_field(fit.spec, :target), diag.target), "variance_components"),
         :converged => _or(get(fit.result, :converged, nothing), diag.converged),
         :optimizer_status => diag.optimizer_status,
         :iterations => diag.iterations,
@@ -666,30 +666,30 @@ function marker_variance_explained(fit::HSquaredFit)
     mve = get(fit.result, :marker_variance_explained, nothing)
     mve === nothing || return mve
     if _target(fit) == "snp_blup" && get(fit.result, :marker_effects, nothing) !== nothing &&
-       _field(fit.payload, :markers) !== nothing
-        M = Matrix{Float64}(_field(fit.payload, :markers))
-        Z = _field(fit.payload, :Z)
+       _fit_field(fit.payload, :markers) !== nothing
+        M = Matrix{Float64}(_fit_field(fit.payload, :markers))
+        Z = _fit_field(fit.payload, :Z)
         Z === nothing || (M = Matrix{Float64}(Z * M))
         me = fit.result[:marker_effects]
         af = get(fit.result, :marker_allele_frequencies, nothing)
         (af isa AbstractVector && isempty(af)) && (af = nothing)
-        return _marker_variance_explained(me.effect, M, me.marker, af)
+        return _fit_marker_variance_explained(me.effect, M, me.marker, af)
     end
     _fit_result(fit, :marker_variance_explained, "marker variance explained")
 end
 
-function _marker_variance_explained(effects, markers::Matrix{Float64}, labels, af)
+function _fit_marker_variance_explained(effects, markers::Matrix{Float64}, labels, af)
     effects = Float64.(effects isa Real ? [effects] : collect(effects))
     size(markers, 2) == length(effects) ||
-        _stop("Internal bridge error: marker effects and marker matrix columns are not aligned.")
-    isempty(markers) && _stop("Internal bridge error: marker matrix is empty.")
+        _fit_stop("Internal bridge error: marker effects and marker matrix columns are not aligned.")
+    isempty(markers) && _fit_stop("Internal bridge error: marker matrix is empty.")
     (all(isfinite, effects) && all(isfinite, markers)) ||
-        _stop("Internal bridge error: marker variance explained requires finite marker effects and marker dosages.")
+        _fit_stop("Internal bridge error: marker variance explained requires finite marker effects and marker dosages.")
     if af !== nothing
         af = Float64.(af isa Real ? [af] : collect(af))
         (length(af) == size(markers, 2) && all(isfinite, af)) ||
-            _stop("Internal bridge error: allele frequencies must align with marker columns.")
-        any(x -> x < 0 || x > 1, af) && _stop("Internal bridge error: allele frequencies must lie in [0, 1].")
+            _fit_stop("Internal bridge error: allele frequencies must align with marker columns.")
+        any(x -> x < 0 || x > 1, af) && _fit_stop("Internal bridge error: allele frequencies must lie in [0, 1].")
     end
     labels = labels isa AbstractString ? [labels] : collect(labels)
     length(labels) == length(effects) || (labels = string.(1:length(effects)))
@@ -713,9 +713,9 @@ ranef(fit::HSquaredFit) = _fit_result(fit, :random_effects, "random-effect estim
 
 # The log-likelihood as R's `logLik()` returns it, or R's refusal.
 function _loglik_value(fit::HSquaredFit)
-    _target(fit) == "genetic_gllvm" && _stop("The genetic GLLVM Laplace objective integrates fixed effects under flat measure and is not ordinary non-Gaussian ML. Inspect fit_diagnostics(); logLik() and AIC() are unavailable.")
-    get(fit.result, :converged, nothing) === false && _stop("Log-likelihood is unavailable because this `hsquared_fit` object did not converge.")
-    _field(fit.result, :diagnostics, :loglik_stochastic) === true && _stop("Log-likelihood is a stochastic approximation for this fit. Inspect fit_diagnostics(); logLik() and AIC() are unavailable.")
+    _target(fit) == "genetic_gllvm" && _fit_stop("The genetic GLLVM Laplace objective integrates fixed effects under flat measure and is not ordinary non-Gaussian ML. Inspect fit_diagnostics(); logLik() and AIC() are unavailable.")
+    get(fit.result, :converged, nothing) === false && _fit_stop("Log-likelihood is unavailable because this `hsquared_fit` object did not converge.")
+    _fit_field(fit.result, :diagnostics, :loglik_stochastic) === true && _fit_stop("Log-likelihood is a stochastic approximation for this fit. Inspect fit_diagnostics(); logLik() and AIC() are unavailable.")
     Float64(_fit_result(fit, :loglik, "log-likelihood"))
 end
 
@@ -747,30 +747,30 @@ end
 function nobs(fit::HSquaredFit)
     n = get(fit.result, :nobs, nothing)
     if n === nothing
-        y = _field(fit.payload, :y)
+        y = _fit_field(fit.payload, :y)
         y === nothing || (n = length(y))
     end
-    n === nothing && _stop("This `hsquared_fit` object does not contain number-of-observations metadata.")
+    n === nothing && _fit_stop("This `hsquared_fit` object does not contain number-of-observations metadata.")
     Int(n)
 end
 
 function _ic_table(fits, k_of, name)
     lls = [_loglik_value(f) for f in fits]
     for f in fits
-        _field(f.result, :diagnostics, :loglik_comparable_across_routes) === false &&
-            _stop(name, " is unavailable for this fit: its log-likelihood convention is not comparable across routes. ",
+        _fit_field(f.result, :diagnostics, :loglik_comparable_across_routes) === false &&
+            _fit_stop(name, " is unavailable for this fit: its log-likelihood convention is not comparable across routes. ",
                 "Inspect fit_diagnostics() for the constant and method.")
     end
     ref = fits[1]
     for f in fits[2:end]
-        same = isequal(_field(f.result, :diagnostics, :method), _field(ref.result, :diagnostics, :method)) &&
+        same = isequal(_fit_field(f.result, :diagnostics, :method), _fit_field(ref.result, :diagnostics, :method)) &&
                isequal(get(f.result, :marginal_method, nothing), get(ref.result, :marginal_method, nothing)) &&
-               isequal(_field(f.result, :diagnostics, :loglik_convention), _field(ref.result, :diagnostics, :loglik_convention)) &&
-               isequal(_field(f.spec, :family), _field(ref.spec, :family)) &&
-               isequal(_field(f.payload, :y), _field(ref.payload, :y)) &&
-               isequal(_field(f.payload, :Y), _field(ref.payload, :Y)) &&
-               isequal(_field(f.payload, :X), _field(ref.payload, :X))
-        same || _stop(name, " comparison requires matching data, fixed-effect design, family, method, ",
+               isequal(_fit_field(f.result, :diagnostics, :loglik_convention), _fit_field(ref.result, :diagnostics, :loglik_convention)) &&
+               isequal(_fit_field(f.spec, :family), _fit_field(ref.spec, :family)) &&
+               isequal(_fit_field(f.payload, :y), _fit_field(ref.payload, :y)) &&
+               isequal(_fit_field(f.payload, :Y), _fit_field(ref.payload, :Y)) &&
+               isequal(_fit_field(f.payload, :X), _fit_field(ref.payload, :X))
+        same || _fit_stop(name, " comparison requires matching data, fixed-effect design, family, method, ",
             "marginal method, and likelihood convention.")
     end
     df = Union{Missing,Float64}[(d = get(f.result, :df, nothing); d === nothing ? missing : Float64(d)) for f in fits]
@@ -834,13 +834,13 @@ function _interval_sibling_hint(fit::HSquaredFit)
     "Experimental `heritability_interval()` and `variance_component_standard_errors()` exist when the engine returned those fields; they are not coverage-calibrated."
 end
 
-confint(fit::HSquaredFit; parm = nothing, level = 0.95) = _stop("Validated confidence intervals for `hsquared_fit` quantities are not implemented. ",
+confint(fit::HSquaredFit; parm = nothing, level = 0.95) = _fit_stop("Validated confidence intervals for `hsquared_fit` quantities are not implemented. ",
     _interval_sibling_hint(fit), " Point estimates remain `variance_components()`, `heritability()`, and `fit_diagnostics()`.")
-vcov(fit::HSquaredFit) = _stop("A validated estimator variance-covariance matrix is not implemented for `hsquared_fit` objects. ",
+vcov(fit::HSquaredFit) = _fit_stop("A validated estimator variance-covariance matrix is not implemented for `hsquared_fit` objects. ",
     _interval_sibling_hint(fit))
-profile(fit::HSquaredFit; kwargs...) = _stop("Profile-likelihood intervals for `hsquared_fit` objects are planned, not implemented. ",
+profile(fit::HSquaredFit; kwargs...) = _fit_stop("Profile-likelihood intervals for `hsquared_fit` objects are planned, not implemented. ",
     "v0.1 reports point estimates and convergence diagnostics only.")
-anova(fit::HSquaredFit, others...) = _stop("Likelihood-ratio / ANOVA comparison for `hsquared_fit` objects is planned, not implemented. ",
+anova(fit::HSquaredFit, others...) = _fit_stop("Likelihood-ratio / ANOVA comparison for `hsquared_fit` objects is planned, not implemented. ",
     "v0.1 exposes `logLik()` and `AIC()` for converged fits, but does not yet validate LRT guidance.")
 
 # ---------------------------------------------------------------------------
@@ -851,9 +851,9 @@ struct _NoArg end
 const _NOARG = _NoArg()
 
 function _response_scale_checks(fit::HSquaredFit, newdata, kwargs, fn, what)
-    (newdata === _NOARG && !haskey(kwargs, :newdata)) || _stop("`newdata` is not supported; ", what, " are in-sample only.")
+    (newdata === _NOARG && !haskey(kwargs, :newdata)) || _fit_stop("`newdata` is not supported; ", what, " are in-sample only.")
     _reject_dots(kwargs, string("`", fn, "()`"))
-    _is_multivariate(fit) && _stop("`", fn, "()` on the response scale is univariate-only in v0.1 and is not defined for ",
+    _is_multivariate(fit) && _fit_stop("`", fn, "()` on the response scale is univariate-only in v0.1 and is not defined for ",
         "the multivariate model (a `cbind()` response), which fits multiple traits jointly. Use ",
         "`breeding_values()`, `genetic_covariance()`, and `residual_covariance()` for multivariate results.")
 end
@@ -878,10 +878,10 @@ function fitted(fit::HSquaredFit, newdata = _NOARG; kwargs...)
 end
 function residuals(fit::HSquaredFit, newdata = _NOARG; kwargs...)
     _response_scale_checks(fit, newdata, kwargs, "residuals", "residuals")
-    y = _field(fit.payload, :y)
-    y === nothing && _stop("This `hsquared_fit` object does not contain response values.")
+    y = _fit_field(fit.payload, :y)
+    y === nothing && _fit_stop("This `hsquared_fit` object does not contain response values.")
     f = Float64.(fitted(fit))
-    length(y) == length(f) || _stop("Response and fitted values must have the same length to compute residuals.")
+    length(y) == length(f) || _fit_stop("Response and fitted values must have the same length to compute residuals.")
     Float64.(y) .- f
 end
 
@@ -890,14 +890,14 @@ end
 # ---------------------------------------------------------------------------
 
 function _require_random_regression(fit::HSquaredFit, name)
-    _is_random_regression(fit) || _stop("`", name, "()` requires a fit from the opt-in random-regression model ",
+    _is_random_regression(fit) || _fit_stop("`", name, "()` requires a fit from the opt-in random-regression model ",
         "(`target = \"random_regression\"`), fitted with an `animal(rr(covariate, order = k) | id, pedigree = ped)` term.")
     nothing
 end
 
 function _rr_eval_points(fit::HSquaredFit, at, n)
     rr = get(fit.result, :random_regression, nothing)
-    rr === nothing && _stop("This random-regression `hsquared_fit` is missing its covariate standardization metadata.")
+    rr === nothing && _fit_stop("This random-regression `hsquared_fit` is missing its covariate standardization metadata.")
     lo, hi = Float64(rr.lower), Float64(rr.upper)
     std(a) = 2 .* (a .- lo) ./ (hi - lo) .- 1
     if at === nothing
@@ -905,7 +905,7 @@ function _rr_eval_points(fit::HSquaredFit, at, n)
         return (; at = a, t = std(a), covariate = rr.covariate, order = Int(rr[:order]))
     end
     a = Float64.(at isa Real ? [at] : collect(at))
-    (isempty(a) || any(!isfinite, a)) && _stop("`at` must be finite covariate values.")
+    (isempty(a) || any(!isfinite, a)) && _fit_stop("`at` must be finite covariate values.")
     t = std(a)
     bad = (t .< -1 - 1e-10) .| (t .> 1 + 1e-10)
     any(bad) && throw(HSquaredError(:hsquared_out_of_range,
@@ -949,7 +949,7 @@ function rr_correlation(fit::HSquaredFit; at = nothing, n::Integer = 25)
     G = phi * K * phi'
     G = 0.5 .* (G .+ G')
     d = diag(G)
-    any(<=(0), d) && _stop("`rr_correlation()` is undefined: at least one covariate point has non-positive genetic ",
+    any(<=(0), d) && _fit_stop("`rr_correlation()` is undefined: at least one covariate point has non-positive genetic ",
         "variance. Evaluate at points inside the genetic variance support, or inspect `rr_genetic_variance()`.")
     corr = G ./ sqrt.(d * d')
     nm = strip.(r_format(p.at))
@@ -976,7 +976,7 @@ end
 # ---------------------------------------------------------------------------
 
 function _require_direct_maternal(fit::HSquaredFit, name)
-    _is_direct_maternal(fit) || _stop("`", name, "()` requires a fit from the opt-in direct-maternal correlated model ",
+    _is_direct_maternal(fit) || _fit_stop("`", name, "()` requires a fit from the opt-in direct-maternal correlated model ",
         "(`target = \"direct_maternal\"`), fitted with `animal(1 | id, pedigree = ped) + maternal_genetic(1 | dam)`.")
     nothing
 end

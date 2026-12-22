@@ -39,6 +39,9 @@ include("test_issue_275_mixedmodels_surface.jl")
 include("test_r_oracle_files.jl")  # R answer files for the R-like API: every file present, hashes match
 include("test_hs_formula.jl")
 include("test_hs_gwas.jl")
+include("test_hs_results.jl")
+include("test_hs_route.jl")
+include("test_hs_end_to_end.jl")  # R formula text to every result, against R
 
 # dense NRM helper lives in src now: HSquared._numerator_relationship (src/pedigree.jl)
 
@@ -11438,4 +11441,3 @@ include("test_coverage_data_show.jl")
 include("test_coverage_nongaussian_tail.jl")
 include("test_coverage_multivariate_gamma.jl")
 include("test_coverage_iterative_mc_helpers.jl")
-include("test_hs_route.jl")
