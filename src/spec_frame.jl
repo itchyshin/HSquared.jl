@@ -385,22 +385,39 @@ function _eval_poly(nms, vals, scope)
     xpos === nothing && _stop("argument \"x\" is missing in `poly()`")
     deg_expr = 1
     raw = false
-    positional = 0
+    others = Any[]                       # R's `...`: a degree, or more variables
     for i in eachindex(vals)
         i == xpos && continue
         nm = nms[i]
-        if nm == "degree" || (nm == "" && (positional += 1) == 1)
+        if nm == ""
+            push!(others, vals[i])
+        elseif nm == "degree"
             deg_expr = vals[i]
         elseif nm == "raw"
             raw = vals[i] === true
             vals[i] isa Bool || _stop("poly(raw = ) must be TRUE or FALSE in the Julia spec builder")
         else
-            _stop("`poly()` argument `", nm == "" ? "<positional>" : nm, "` is not supported by the Julia spec builder.")
+            _stop("`poly()` argument `", nm, "` is not supported by the Julia spec builder.")
         end
+    end
+    if length(others) == 1 && _is_num(others[1])
+        deg_expr = popfirst!(others)
     end
     _is_num(deg_expr) || _stop("poly(degree = ) must be a number in the Julia spec builder")
     d = Int(deg_expr)
-    x = _tonum(_eval(vals[xpos], scope), "math")
+    variables = [_tonum(_eval(v, scope), "math") for v in vcat(Any[vals[xpos]], others)]
+    all(v -> length(v) == length(variables[1]), variables) || _stop("arguments must have the same length")
+    isempty(others) && return _poly_one(variables[1], d, raw)
+    # R's polym(): every product of the variables' columns up to total degree d,
+    # with the first variable's power moving fastest; columns are named "1.0", "0.1", ...
+    parts = [hcat(ones(length(v)), _poly_one(v, d, raw).data) for v in variables]
+    powers = [p for p in vec(collect(Iterators.product(ntuple(_ -> 0:d, length(parts))...))) if 0 < sum(p) <= d]
+    M = reduce(hcat, [reduce((a, b) -> a .* b, [parts[k][:, p[k] + 1] for k in eachindex(parts)]) for p in powers])
+    return _NumMat(Matrix{Union{Missing,Float64}}(M), String[join(p, ".") for p in powers])
+end
+
+# R's poly() for one variable: columns for powers 1 to d.
+function _poly_one(x, d::Int, raw::Bool)
     x isa _NumMat && _stop("poly() needs a numeric vector")
     any(ismissing, x) && _stop("missing values are not allowed in 'poly'")
     xs = Float64[e for e in x]
