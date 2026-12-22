@@ -28,10 +28,10 @@ oneAPI, AI-REML, Takahashi selected inversion, Woodbury paths, APY, and backend
 claim gates.
 
 The Julia functions `genomic()`, `single_step()`, `markers()`, `marker_scan()`,
-and `qtl_scan()` are placeholders and throw planned-not-implemented errors.
-The R package owns formula parsing; similarly named formula or expert-control
-routes have their own status there. These Julia placeholders do not fit genomic
-models or run QTL/eQTL scans. Direct Julia utilities such as `fit_snp_blup()`
+and `qtl_scan()` are placeholders when called on their own, and throw
+planned-not-implemented errors. `genomic()` and `single_step()` work inside a
+formula ([Coming from R](coming-from-r.md)). The placeholders themselves do not
+fit genomic models or run QTL/eQTL scans. Direct Julia utilities such as `fit_snp_blup()`
 and `single_marker_scan()` remain separate engine APIs.
 
 Do **not** read every reserved name as unimplemented. On the R twin,

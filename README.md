@@ -47,9 +47,16 @@ at that clone (hsquared#261).
 This engine already has experimental validation-scale fitting: pedigree
 checks, sparse `Ainv`, low-level REML and Henderson MME solves, and
 extractors for heritability, EBVs, and PEV. Those are engine utilities,
-not a public formula API and not a production sparse pipeline.
+not a production sparse pipeline.
 
-`hsquared()` here still throws. Lower-level `fit_animal_model` and
+`hsquared()` accepts R's formula spelling, as an experimental interface:
+
+```julia
+fit = hsquared(@hs(y ~ sex + animal(1 | id, pedigree = ped)), dat)
+heritability(fit)
+```
+
+See [Coming from R](docs/src/coming-from-r.md). Lower-level `fit_animal_model` and
 `fit_ai_reml` exist as experimental engine paths, not the applied
 default. Read `validation_status()` before treating any path as production.
 

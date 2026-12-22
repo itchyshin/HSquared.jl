@@ -1,0 +1,131 @@
+# Coming from R
+
+!!! warning "Experimental"
+    The formula interface on this page is new and experimental. It was checked
+    against saved answers from the R package
+    [hsquared](https://itchyshin.github.io/hsquared/). R runs most of its models
+    through this same Julia engine, so a match shows that the two interfaces
+    agree. It is not separate evidence that the statistics are right. Read
+    [Validation status](validation-status.md) before you report a number.
+
+If you can fit a model with `hsquared` in R, you can fit it here with the same
+formula. Two things change: the formula goes inside `@hs(...)`, and lists are
+written `(name = value,)`.
+
+## From two CSV files to a heritability
+
+The example files are
+[phenotypes.csv](https://github.com/itchyshin/HSquared.jl/blob/main/docs/src/assets/coming-from-r/phenotypes.csv)
+and
+[pedigree.csv](https://github.com/itchyshin/HSquared.jl/blob/main/docs/src/assets/coming-from-r/pedigree.csv).
+They are simulated. Empty cells in the pedigree are unknown parents.
+
+```@setup fromr
+using HSquared
+folder = joinpath(pkgdir(HSquared), "docs", "src", "assets", "coming-from-r")
+cp(joinpath(folder, "phenotypes.csv"), "phenotypes.csv"; force = true)
+cp(joinpath(folder, "pedigree.csv"), "pedigree.csv"; force = true)
+```
+
+```@example fromr
+using HSquared, CSV, DataFrames
+
+dat = CSV.read("phenotypes.csv", DataFrame)
+ped = CSV.read("pedigree.csv", DataFrame)
+first(dat, 3)
+```
+
+```@example fromr
+fit = hsquared(@hs(weight ~ sex + age + animal(1 | id, pedigree = ped)), dat)
+```
+
+```@example fromr
+heritability(fit)
+```
+
+```@example fromr
+summary(fit)
+```
+
+The same analysis in R:
+
+```r
+dat <- read.csv("phenotypes.csv")
+ped <- read.csv("pedigree.csv")
+fit <- hsquared(weight ~ sex + age + animal(1 | id, pedigree = ped), dat)
+heritability(fit)
+```
+
+Result functions return tables. Turn one into a `DataFrame` to sort or save it:
+
+```@example fromr
+first(sort(DataFrame(breeding_values(fit)), :value; rev = true), 3)
+```
+
+## Add a second effect
+
+R asks you to name a fitting method (a `target`) for every model beyond the basic
+one. Julia picks the target when only one can fit the formula, and tells you
+which one it used.
+
+```@example fromr
+fit2 = hsquared(@hs(weight ~ sex + age + animal(1 | id, pedigree = ped) +
+                    common_env(1 | litter)), dat)
+variance_components(fit2)
+```
+
+When more than one target fits the formula, Julia stops and lists them. Name one
+as you would in R:
+
+```julia
+hsquared(formula, dat; control = hs_control(engine_control = (target = "direct_maternal",)))
+```
+
+## The same call in both languages
+
+| In R | In Julia |
+| :--- | :--- |
+| `y ~ sex + animal(1 \| id, pedigree = ped)` | `@hs(y ~ sex + animal(1 \| id, pedigree = ped))` |
+| `y ~ sex + sex:age + animal(1 \| id)` | `hs"y ~ sex + sex:age + animal(1 \| id)"` |
+| `cbind(t1, t2) ~ sex + animal(1 \| id, pedigree = ped)` | `@hs(cbind(t1, t2) ~ sex + animal(1 \| id, pedigree = ped))` |
+| `family = poisson()` | `family = :poisson` |
+| `hs_control(engine_control = list(iterations = 500))` | `hs_control(engine_control = (iterations = 500,))` |
+| `rownames(K) <- ids` | `HSMatrix(K; rownames = ids, colnames = ids)` |
+| `factor(x, levels = c("low", "high"))` | `HSFactor(x; levels = ["low", "high"])` |
+| `TRUE`, `NA`, `NULL` | `true`, `missing`, `nothing` |
+| `fit$result$heritability` | `heritability(fit)` |
+
+Result functions keep their R names: `heritability()`, `variance_components()`,
+`breeding_values()`, `fixef()`, `summary()`, `AIC()`, `logLik()`. The full list
+is in the [reference](api.md).
+
+## When to use `hs"..."`
+
+Julia reads some R formulas in a different order. In `sex + age:sex`, Julia joins
+`sex + age` before it applies `:`. `@hs` stops when that would change the model,
+says why, and prints the text to paste instead:
+
+```@example fromr
+heritability(hsquared(hs"weight ~ sex + age:sex + animal(1 | id, pedigree = ped)", dat))
+```
+
+`hs"..."` always follows R's rules, so it is safe for any formula.
+
+## What differs from R
+
+- **Target.** Julia may pick it for you, as above. It is stored in `fit.spec.target`.
+- **`BIC()`.** Julia refuses it for the fits where R's own `AIC()` refuses. R
+  still returns a `BIC()` for some of those.
+- **`logLik()`** returns a plain number. Use `dof(fit)` and `nobs(fit)` for the rest.
+- **Unknown settings and arguments** are errors that name the valid ones.
+- **Text columns** are ordered as an English R session orders them (`a`, `A`, `b`,
+  `B`). Use `HSFactor` to set the order.
+- **Functions inside a formula.** `factor()`, `poly()`, `I()` and common arithmetic
+  work. For others, such as `round()`, compute the column first.
+- **The warning about experimental `cbind()` models** appears on every such fit. R
+  shows it once per session.
+- **Several packages at once.** `fixef`, `ranef` and `profile` are also exported by
+  MixedModels.jl. If both are loaded, write `HSquared.fixef(fit)`.
+
+Where R refuses, Julia refuses too, with the same advice. For example, `confint()`
+and `vcov()` are not available, and `dominance()` is planned but not fitted.

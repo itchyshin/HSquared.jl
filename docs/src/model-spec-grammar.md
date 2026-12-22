@@ -90,9 +90,10 @@ normalizes to the explicit `animal(1 | id, pedigree = ped)` contract.
 
 ## Reserved Phase 2+ Quantitative-Genetic Terms
 
-These Julia functions are inert placeholders. The R package owns formula
-parsing, and similarly named R terms may have their own parsed or fitted
-routes; this list describes only the Julia placeholder API:
+R defines the formula grammar, and Julia mirrors it. Terms that R can fit work
+inside a formula, `@hs(y ~ animal(1 | id, pedigree = ped) + permanent(1 | id))`;
+see [Coming from R](coming-from-r.md). Called on their own, outside a formula,
+these Julia functions are inert placeholders:
 
 ```julia
 planned_quantgen_terms()
@@ -120,8 +121,8 @@ dominance, epistasis, custom relationship, or custom precision-kernel models.
 
 ## Reserved Genomic, Marker, And QTL Terms
 
-These Julia functions are inert placeholders. This does not describe the
-separate R formula or opt-in model routes:
+Called on their own, outside a formula, these Julia functions are inert
+placeholders. `genomic()` and `single_step()` work inside `@hs(...)`:
 
 ```julia
 planned_genomic_qtl_terms()

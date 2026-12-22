@@ -67,13 +67,15 @@ not version 1.0.
 
 `HSquared.jl` is the Julia engine twin of the R package
 [hsquared](https://itchyshin.github.io/hsquared/).
-This is not the package you type a formula into.
+Applied users should start in R. This package also accepts R's formula
+spelling, as an experimental interface.
 
 R users: start at `hsquared(y ~ sex + age + animal(1 | id, pedigree = ped))`,
 or the [hsquared pkgdown site](https://itchyshin.github.io/hsquared/).
-That is the applied-user interface. These pages document the engine.
+That is the applied-user interface. Most of these pages document the engine.
+To write the same formula in Julia, see [Coming from R](coming-from-r.md).
 
-`hsquared()` here still throws. Lower-level `fit_animal_model` and
+Lower-level `fit_animal_model` and
 `fit_ai_reml` exist as experimental engine paths, not the applied
 default. Choose a route before fitting, then read
 [Validation status](validation-status.md) before treating any result as
