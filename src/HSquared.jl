@@ -5,6 +5,7 @@ using Optim
 using Random
 using SHA
 using SparseArrays
+using Tables
 
 export AMDGPUBackend,
     AutoBackend,
@@ -25,6 +26,13 @@ export AMDGPUBackend,
     HSControl,
     HSAnnotationSpec,
     HSData,
+    HSFactor,
+    HSMatrix,
+    HSModelSpec,
+    HSPayload,
+    HSPedigreeSpec,
+    HSSpecList,
+    HSquaredError,
     HSDataExpressionStatusRow,
     HSDataGenotypeStatusRow,
     HSDataIDMap,
@@ -44,6 +52,9 @@ export AMDGPUBackend,
     ValidationStatusRow,
     accuracy,
     animal_model_spec,
+    build_model_spec,
+    build_payload,
+    hs_data,
     backend_info,
     bootstrap_variance_component_interval,
     breeding_values,
@@ -241,6 +252,7 @@ include("errors.jl")
 include("pedigree.jl")
 include("data.jl")
 include("sparse_bridge.jl")
+include("spec_frame.jl")
 include("model_spec.jl")
 include("genomic.jl")
 include("takahashi_selinv.jl")
