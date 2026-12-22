@@ -149,6 +149,22 @@ DATA$rr <- simulate_rr(20261901L)
 DATA$rr_scaled <- simulate_rr(20261901L, scale = 1000)
 DATA$rr_boundary <- simulate_rr(20261903L, K = diag(c(1e-8, 1e-8)))
 
+# Three Poisson traits on every pedigree animal, driven by two genetic factors.
+simulate_counts <- function(seed, n = 40L, n_founders = 12L) {
+  base <- simulate_animal(seed, 1, n = n, n_founders = n_founders)
+  ped <- base$pedigree; ids <- ped$id
+  set.seed(seed + 5L)
+  L <- matrix(c(0.7, 0.5, 0.3, 0.0, 0.4, 0.5), 3, 2)
+  f <- matrix(0, n, 2)
+  for (i in seq_len(n)) f[i, ] <- if (i <= n_founders) rnorm(2) else 0.5 * (f[match(ped$sire[i], ids), ] + f[match(ped$dam[i], ids), ]) + sqrt(0.5) * rnorm(2)
+  eta <- sweep(f %*% t(L), 2, c(1.2, 0.8, 1.0), "+")
+  d <- data.frame(id = ids, sex = base$data$sex, c1 = rpois(n, exp(eta[, 1])), c2 = rpois(n, exp(eta[, 2])), c3 = rpois(n, exp(eta[, 3])), stringsAsFactors = FALSE)
+  list(data = d, pedigree = ped)
+}
+DATA$gl <- simulate_counts(20262001L)
+DATA$gl_zero <- local({ d <- DATA$gl; d$data$c3 <- 0L; d })
+DATA$gl_rep <- local({ d <- DATA$gl; d$data <- rbind(d$data, d$data[1:10, ]); d })
+
 CASES <- list()
 add_case <- function(target, case, data, control, formula = "y ~ sex + animal(1 | id, pedigree = ped)",
                      family = "gaussian", REML = TRUE) {
@@ -321,6 +337,22 @@ add_case("random_regression", "wrong_target_refused", "rr", ctl("julia", "ai_rem
 add_case("random_regression", "default_path_refused", "rr", ctl("fit"), formula = F_RR)
 add_case("random_regression", "target_without_rr_refused", "interior", ctl("julia", "random_regression"))
 
+# --- group 6: genetic_gllvm ----------------------------------------------------------------------------
+F_GL <- "cbind(c1, c2, c3) ~ 1 + animal(1 | id, pedigree = ped)"
+GLC <- list(genetic_structure = "lowrank", rank = 2L, experimental_gllvm = TRUE, julia_project = jl_project)
+glc <- function(..., drop = NULL) { a <- modifyList(GLC, list(...)); a[drop] <- NULL; do.call(ctl, c(list("julia", "genetic_gllvm"), a)) }
+add_case("genetic_gllvm", "interior", "gl", glc(), formula = F_GL, family = "poisson")
+add_case("genetic_gllvm", "iterations_1", "gl", glc(iterations = 1L), formula = F_GL, family = "poisson")
+add_case("genetic_gllvm", "missing_opt_in_refused", "gl", glc(drop = "experimental_gllvm"), formula = F_GL, family = "poisson")
+add_case("genetic_gllvm", "no_project_refused", "gl", glc(drop = "julia_project"), formula = F_GL, family = "poisson")
+add_case("genetic_gllvm", "rank_3_refused", "gl", glc(rank = 3L), formula = F_GL, family = "poisson")
+add_case("genetic_gllvm", "bad_key", "gl", glc(initial = c(sigma_a2 = 1, sigma_e2 = 1)), formula = F_GL, family = "poisson")
+add_case("genetic_gllvm", "fixed_effect_refused", "gl", glc(), formula = "cbind(c1, c2, c3) ~ sex + animal(1 | id, pedigree = ped)", family = "poisson")
+add_case("genetic_gllvm", "two_traits_refused", "gl", glc(), formula = "cbind(c1, c2) ~ 1 + animal(1 | id, pedigree = ped)", family = "poisson")
+add_case("genetic_gllvm", "all_zero_trait_refused", "gl_zero", glc(), formula = F_GL, family = "poisson")
+add_case("genetic_gllvm", "repeated_rows_refused", "gl_rep", glc(), formula = F_GL, family = "poisson")
+add_case("genetic_gllvm", "fit_engine_refused", "gl", ctl("fit", target = "genetic_gllvm"), formula = F_GL, family = "poisson")
+
 # ---- run -------------------------------------------------------------------------------------
 payload_js <- function(p) {
   p <- unclass(p)
@@ -364,6 +396,10 @@ run_case <- function(cs) {
     ans$spec <- compact(val_js(res$value$spec))
     ans$result <- compact(val_js(res$value$result))
     inputs$payload <- payload_js(res$value$payload)
+    if (identical(cs$target, "genetic_gllvm")) {   # R relabels `method` after its checks; keep the payload R was sent
+      sp <- hs_build_model_spec(f, ds$data, family = fam, REML = TRUE, allow_families = "poisson")
+      inputs$payload <- payload_js(hs_build_bridge_payload(sp))
+    }
   } else {
     ans$error <- res$error
     # The payload R would have sent, so Julia can be asked the same question.
