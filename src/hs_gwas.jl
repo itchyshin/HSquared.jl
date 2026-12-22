@@ -371,7 +371,7 @@ const _GWAS_VALIDATION_REFERENCE =
          marker_groups = nothing, genome_wide = false, n_permutations = 1000, seed = 1)
 
 Post-fit marker scan of a fitted Gaussian animal model, as R's `gwas()`. `fit` is read through
-[`gwas_inputs`](@ref). `markers` is an animals-by-markers dosage matrix whose rows are named by
+`gwas_inputs`. `markers` is an animals-by-markers dosage matrix whose rows are named by
 `rownames` (they must be the fit's pedigree ids; the rows are reordered to the pedigree).
 
 - `method = "mixed"`: relatedness-corrected GLS scan ([`mixed_model_marker_scan`](@ref)).
