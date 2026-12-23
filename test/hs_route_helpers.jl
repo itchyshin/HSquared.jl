@@ -20,7 +20,8 @@ const TOL_VC = 4e-6
 const TOL_LOGLIK = 1e-6
 const TOL_SE = 4e-6
 # `se_method = "observed"` takes finite differences, so its standard errors carry rounding noise that depends on the
-# processor. Measured on six OpenBLAS code paths (2026-12-22): up to 1.1e-5. Exact standard errors keep TOL_SE.
+# processor. Measured on six OpenBLAS code paths (2026-12-22): up to 1.1e-5 for repeatability, below 6e-7 for every
+# other target. Only repeatability gets the wider limit: elsewhere the two methods differ by as little as 3e-5.
 const TOL_SE_FINITE_DIFFERENCE = 5e-5
 const SE_LIMIT = Ref(TOL_SE)
 const TOL_OTHER = 4e-6
@@ -211,7 +212,8 @@ function check_case(label, case, payloads, answer; fault = nothing)
     end
     err === nothing || return (["$label: Julia threw: $(_msg(err))"], gaps)
     fault === nothing || (out = fault(out))
-    SE_LIMIT[] = get(case.control, :se_method, "ai") == "observed" ? TOL_SE_FINITE_DIFFERENCE : TOL_SE
+    finite_difference = get(case.control, :se_method, "ai") == "observed" && get(case, :target, "") == "repeatability"
+    SE_LIMIT[] = finite_difference ? TOL_SE_FINITE_DIFFERENCE : TOL_SE
     b, g = try compare_result(out.result, answer.result) finally SE_LIMIT[] = TOL_SE end
     append!(bad, ["$label: $x" for x in b]); append!(gaps, g)
     # spec and warnings
