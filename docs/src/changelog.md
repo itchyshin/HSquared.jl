@@ -11,7 +11,8 @@
   for a supplied `Ginv`, whose `precision_fingerprint` is already a digest of an input. The internal
   genomic boundary check still refuses a matrix whose digest does not match. It now also accepts
   a marker-built matrix that differs only by rounding (relative tolerance `1e-10`), but only when the
-  caller gives it the markers to rebuild the matrix from. No estimate changes.
+  caller gives it the markers to rebuild the matrix from. No R or Julia user route does that yet,
+  so no fit you run today is newly accepted. No estimate changes.
 
 - Changed: standard errors from `multivariate_covariance_standard_errors()` and
   `direct_maternal_interval()` change where a covariance is near zero. The

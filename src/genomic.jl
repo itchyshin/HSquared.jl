@@ -300,6 +300,9 @@ Internal digest of everything that determines a marker-built relationship: the r
 ID-order and marker-content digests, the method, the allele-frequency source, and the ridge, written
 in that order under the kind tag `construction`. No computed matrix goes into it, so it is the same
 on every machine. Use it, not the `K` or `Q` digest, to compare fits from two computers.
+
+It is complete only for sample allele frequencies without weights, the one recipe in use. If supplied
+frequencies or weights are ever allowed, add their values here and change the recipe version.
 """
 function _genomic_construction_fingerprint(id_order_fingerprint::AbstractString,
                                            marker_content_fingerprint::AbstractString,
