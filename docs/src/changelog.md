@@ -2,6 +2,38 @@
 
 ## Unreleased
 
+- Changed: standard errors from `multivariate_covariance_standard_errors()` and
+  `direct_maternal_interval()` change where a covariance is near zero. The
+  finite-difference step for a covariance is now ten times `fd_step` times the
+  own-trait standard deviation (for a direct-maternal fit, times the square root of
+  the product of the two variances), so it no longer shrinks to about 1e-7 there. The
+  meaning of an explicit `fd_step` for covariances also changes: it is no longer
+  scaled by the size of the covariance. An `fd_step` above about 1e-3 makes
+  covariance standard errors worse. Agreement with the exact formula is checked
+  only in the test cases (two traits and direct-maternal with a covariance near zero,
+  three traits with small covariances). It does not hold in general: when a trait's
+  genetic variance is close to zero relative to its own residual variance, the
+  standard error of that variance can be badly off (5% to 18% in three simulated
+  datasets, 32% in another), or the function can refuse with an error. A small ratio
+  that comes only from measurement units does not cause this.
+
+- Changed: the warning for a `target = "multivariate"` fit that did not converge now says that, if
+  the iterations used equal the limit (2000 by default), the optimizer stopped at the limit before
+  the fit finished, and shows how to raise it: set `iterations` in your existing `engine_control` to a larger value than your
+  current limit (for example `10000`) and keep its other entries (`target`, `genetic_structure`, `rank`,
+  `julia_project`). Replacing `engine_control`
+  with `(iterations = 10000,)` alone would refit a different model (an unstructured G instead of a
+  factor-analytic one). Only the text changes; no fit changes.
+
+- Changed: `gwas()` now refuses a fit that has a variance component besides `animal` and
+  `residual`, such as `permanent` or `common_env`, with the same message as R. It used to scan
+  the fit as if that variance were absent, which could make the standard errors too small. The message also says that the
+  variance left out then goes into the animal variance, the residual, or both, so heritability
+  should not be read from the animal-only fit. Only the methods that use the variances refuse
+  (`"mixed"`, `"loco"`, and `"single"` with `genome_wide = true`, which passes the fit's residual
+  variance to the scan). Plain `method = "single"` reads neither variance, so it works on such a fit
+  and gives the same scan as the animal-only fit. Fits with only `animal` and `residual` are unchanged.
+
 - New, experimental: `hsquared()` fits models from R's formula spelling,
   `hsquared(@hs(y ~ sex + animal(1 | id, pedigree = ped)), dat)`, with R's result
   functions, `hs_control()` and `gwas()`. It covers the model types the R package

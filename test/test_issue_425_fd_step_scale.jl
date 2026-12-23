@@ -40,8 +40,10 @@ end
     h = HSquared._mv_logchol_component_steps(theta, t, fd_step)
 
     # Off-diagonal G is a raw Cholesky entry in sqrt(variance) units. The old
-    # absolute h = 1e-4 was a third of this coordinate; the relative step is not.
-    @test h[2] ≈ fd_step * abs(theta[2])
+    # absolute h = 1e-4 was a third of this coordinate. The step is now on the
+    # own-trait scale (a covariance near zero must not get a step near 1e-7):
+    # 10 * fd_step * sqrt(G[2,2]). It still scales with the units of trait 2.
+    @test h[2] ≈ 10 * fd_step * sqrt(G[2, 2])
     @test h[2] < 1e-4
 
     # Log-diagonal steps stay fd_step: d log L = dL / L is already unit-free.
