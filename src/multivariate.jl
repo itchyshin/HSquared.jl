@@ -356,6 +356,27 @@ function _mv_logchol_component_steps(theta::AbstractVector, t::Integer, fd_step:
             h[k] = hL[k] / Lcoords[k]
         end
     end
+    # Covariance parameters (off-diagonal L[i,j]) take a step on the own-trait
+    # scale: `_COV_STEP_FACTOR * fd_step * sqrt(C[i,i])`, where C = L L' is that
+    # block's covariance matrix. The relative rule above gives a covariance near
+    # zero a step near 1e-7, where rounding noise in the log-likelihood is as
+    # large as the curvature. Variances (log-diagonals) are not changed.
+    for b in 0:(nblocks - 1)
+        L = zeros(t, t)
+        idx = 1
+        for j in 1:t, i in j:t
+            L[i, j] = Lcoords[b * nblock + idx]
+            idx += 1
+        end
+        idx = 1
+        for j in 1:t, i in j:t
+            k = b * nblock + idx
+            if i != j
+                h[k] = _COV_STEP_FACTOR * step * norm(@view L[i, 1:i])
+            end
+            idx += 1
+        end
+    end
     all(x -> isfinite(x) && x > 0, h) ||
         throw(ArgumentError("fd_step must produce finite positive log-Cholesky steps"))
     return h
@@ -1783,6 +1804,14 @@ Returns a `NamedTuple` of `t×t` SE matrices `genetic_covariance`,
 the raw `information` matrix.
 
 Requires `converged = true` and a finite positive representable difference step.
+`fd_step` is the relative step for the log-variances. A covariance (a
+Cholesky off-diagonal) uses ten times `fd_step`, times the own-trait standard
+deviation `sqrt(C[i,i])`, so the default `1e-4` gives `1e-3` and a covariance near
+zero still gets a usable step. The covariance steps therefore follow trait
+units, but the variance steps still have a floor relative to the largest factor
+entry. Traits whose scales differ by about 1e5 or more should be rescaled first.
+Warning: an `fd_step` above about 1e-3 makes the covariance standard errors worse,
+because covariances use ten times it (a step of 1e-2 becomes 1e-1 for them).
 Experimental, asymptotic, dense/validation-scale, REML-only. SEs are
 finite-difference approximations and are wide/unreliable at small `n`; not
 coverage-calibrated. Throws if the observed information is not finite

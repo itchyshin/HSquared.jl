@@ -13,6 +13,21 @@
   a marker-built matrix that differs only by rounding (relative tolerance `1e-10`), but only when the
   caller gives it the markers to rebuild the matrix from. No estimate changes.
 
+- Changed: standard errors from `multivariate_covariance_standard_errors()` and
+  `direct_maternal_interval()` change where a covariance is near zero. The
+  finite-difference step for a covariance is now ten times `fd_step` times the
+  own-trait standard deviation (for a direct-maternal fit, times the square root of
+  the product of the two variances), so it no longer shrinks to about 1e-7 there. The
+  meaning of an explicit `fd_step` for covariances also changes: it is no longer
+  scaled by the size of the covariance. An `fd_step` above about 1e-3 makes
+  covariance standard errors worse. Agreement with the exact formula is checked
+  only in the test cases (two traits and direct-maternal with a covariance near zero,
+  three traits with small covariances). It does not hold in general: when a trait's
+  genetic variance is close to zero relative to its own residual variance, the
+  standard error of that variance can be badly off (5% to 18% in three simulated
+  datasets, 32% in another), or the function can refuse with an error. A small ratio
+  that comes only from measurement units does not cause this.
+
 - Changed: the warning for a `target = "multivariate"` fit that did not converge now says that, if
   the iterations used equal the limit (2000 by default), the optimizer stopped at the limit before
   the fit finished, and shows how to raise it: set `iterations` in your existing `engine_control` to a larger value than your
