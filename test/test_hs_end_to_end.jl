@@ -60,6 +60,12 @@ function differences(value, want, path, rtol)
     return out
 end
 
+# Tables that mix text and numbers hold numbers as text. A gradient size of 4.1e-14 against 4.3e-14 is rounding.
+function both_rounding(h, w)
+    a, b = tryparse(Float64, string(h)), tryparse(Float64, string(w))
+    return a !== nothing && b !== nothing && 0 < abs(a) < 1e-10 && 0 < abs(b) < 1e-10
+end
+
 function compare(have, want, path, rtol)
     length(have) == length(want) || return ["$path: length $(length(have)), R has $(length(want))"]
     for (i, (h, w0)) in enumerate(zip(have, want))
@@ -68,7 +74,7 @@ function compare(have, want, path, rtol)
         ok = ismissing(w) || ismissing(h) ? ismissing(w) && ismissing(h) :
             w isa Bool || h isa Bool ? w == h :
             w isa Number && h isa Number ? (isnan(w) && isnan(h)) || isapprox(h, w; rtol, atol = rtol) :
-            string(h) == string(w)
+            string(h) == string(w) || both_rounding(h, w)
         ok || return ["$path[$i]: $h, R has $w"]
     end
     return String[]

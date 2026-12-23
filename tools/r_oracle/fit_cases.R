@@ -96,7 +96,34 @@ simulate_family <- function(seed, sigma_a2 = 0.5, records = 1L, n = 90L, n_found
                          success = success, failure = failure, c1 = c1, c2 = c2, c3 = c3, stringsAsFactors = FALSE),
        pedigree = data.frame(id = ids, sire = sire, dam = dam, stringsAsFactors = FALSE))
 }
+# Two correlated traits and three counts whose estimates are well determined: genetic and residual
+# covariances away from zero (the finite-difference standard errors are rounding noise at zero), and
+# counts driven by two genetic factors, so a rank-2 fit has two clear eigenvalues.
+simulate_traits <- function(seed, sigma_a2 = 1, n = 120L, n_founders = 30L) {
+  set.seed(seed)
+  ids <- sprintf("p%03d", seq_len(n))
+  sire <- dam <- rep(NA_character_, n)
+  half <- n_founders / 2L
+  for (i in (n_founders + 1L):n) { sire[i] <- ids[sample.int(half, 1L)]; dam[i] <- ids[half + sample.int(half, 1L)] }
+  factor_scores <- function() {
+    f <- numeric(n); f[seq_len(n_founders)] <- rnorm(n_founders, 0, sqrt(sigma_a2))
+    for (i in (n_founders + 1L):n)
+      f[i] <- 0.5 * (f[match(sire[i], ids)] + f[match(dam[i], ids)]) + rnorm(1L, 0, sqrt(0.5 * sigma_a2))
+    f
+  }
+  f1 <- factor_scores(); f2 <- factor_scores()
+  sex <- factor(sample(c("f", "m"), n, TRUE), levels = c("f", "m"))
+  e1 <- rnorm(n, 0, 0.7); e2 <- 0.5 * e1 + rnorm(n, 0, 0.6)
+  t1 <- 5 + (sex == "m") + 0.8 * f1 + e1
+  t2 <- 8 - 0.5 * (sex == "m") + 0.4 * f1 + 0.7 * f2 + e2
+  c1 <- rpois(n, exp(1.5 + 0.7 * f1)); c2 <- rpois(n, exp(1.4 + 0.5 * f1 + 0.5 * f2)); c3 <- rpois(n, exp(1.5 - 0.3 * f1 + 0.6 * f2))
+  list(data = data.frame(id = ids, t1 = round(t1, 6), t2 = round(t2, 6), sex = sex, c1 = c1, c2 = c2, c3 = c3,
+                         stringsAsFactors = FALSE),
+       pedigree = data.frame(id = ids, sire = sire, dam = dam, stringsAsFactors = FALSE))
+}
 DATASETS <- list(
+  traits = list(seed = 20261240L, sigma_a2 = 1, make = "simulate_traits",
+    note = "120 animals, one record each; two traits with clear genetic and residual covariance; three counts driven by two genetic factors."),
   family = list(seed = 20261230L, sigma_a2 = 0.5, make = "simulate_family", records = 1L,
     note = "90 animals over three generations, one record each; dam, litter and cage effects; correlated traits t1 and t2."),
   family_repeated = list(seed = 20261231L, sigma_a2 = 0.5, make = "simulate_family", records = 3L,
@@ -167,7 +194,7 @@ add_case("two_effect_common_env", "family", ctl("julia", "two_effect"), paste("y
 add_case("two_effect_maternal", "family", ctl("julia", "two_effect"), paste("y ~ sex +", A, "+ maternal_genetic(1 | dam)"))
 add_case("multi_effect", "family_repeated", ctl("julia", "multi_effect"), paste("y ~ sex +", A, "+ (1 | litter) + (1 | cage)"))
 add_case("direct_maternal", "family", ctl("julia", "direct_maternal"), paste("y ~ sex +", A, "+ maternal_genetic(1 | dam)"))
-add_case("multivariate_default", "family", ctl("fit"), paste("cbind(t1, t2) ~ sex +", A))
+add_case("multivariate_default", "traits", ctl("fit"), paste("cbind(t1, t2) ~ sex +", A))
 add_case("multivariate_diagonal", "family", ctl("julia", "multivariate", genetic_structure = "diagonal"), paste("cbind(t1, t2) ~ sex +", A))
 add_case("multivariate_repeatability", "family_repeated", ctl("julia", "multivariate_repeatability"),
          paste("cbind(t1, t2) ~ sex +", A, "+ permanent(1 | id)"))
@@ -176,7 +203,7 @@ add_case("random_regression", "family_repeated", ctl("julia", "random_regression
 add_case("poisson", "family_repeated", ctl("julia", "nongaussian"), paste("count ~ 1 +", A), family = "poisson")
 add_case("poisson_variational", "family_repeated", ctl("julia", "nongaussian", marginal = "variational"), paste("count ~ 1 +", A), family = "poisson")
 add_case("binomial", "family_repeated", ctl("julia", "nongaussian"), paste("cbind(success, failure) ~ 1 +", A), family = "binomial")
-add_case("genetic_gllvm", "family", ctl("julia", "genetic_gllvm", genetic_structure = "lowrank", rank = 2L,
+add_case("genetic_gllvm", "traits", ctl("julia", "genetic_gllvm", genetic_structure = "lowrank", rank = 2L,
          experimental_gllvm = TRUE, julia_project = "<HSquared.jl>"), paste("cbind(c1, c2, c3) ~ 1 +", A), family = "poisson")
 
 # ---------------------------------------------------------------------------
