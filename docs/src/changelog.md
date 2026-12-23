@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- New: the provenance of a genomic fit from markers has a `construction_fingerprint`, a digest of
+  the individuals and their order, the marker values and names, the method, the allele-frequency
+  source, the ridge, and a recipe version. No computed matrix goes into it, so it is the same on
+  every computer. `kernel_fingerprint` and `precision_fingerprint` hash every bit of computed
+  matrices, so they can differ between computers when the matrices agree to rounding. They stay as
+  records of one run and should not be used to compare fits from two computers. The field is empty
+  for a supplied `Ginv`, whose `precision_fingerprint` is already a digest of an input. The internal
+  genomic boundary check still refuses a matrix whose digest does not match. It now also accepts
+  a marker-built matrix that differs only by rounding (relative tolerance `1e-10`), but only when the
+  caller gives it the markers to rebuild the matrix from. No R or Julia user route does that yet,
+  so no fit you run today is newly accepted. No estimate changes.
+
 - Changed: standard errors from `multivariate_covariance_standard_errors()` and
   `direct_maternal_interval()` change where a covariance is near zero. The
   finite-difference step for a covariance is now ten times `fd_step` times the

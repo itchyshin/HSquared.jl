@@ -777,7 +777,7 @@ function _normalize_provenance(raw)
            allele_frequency_source = s(:allele_frequency_source), ridge = n(:ridge), scale_denominator = n(:scale_denominator),
            relationship_scale = s(:relationship_scale), id_order_fingerprint = s(:id_order_fingerprint),
            marker_content_fingerprint = s(:marker_content_fingerprint), kernel_fingerprint = s(:kernel_fingerprint),
-           precision_fingerprint = s(:precision_fingerprint))
+           precision_fingerprint = s(:precision_fingerprint), construction_fingerprint = s(:construction_fingerprint))
     (!ismissing(out.relationship_source) && out.relationship_source in ("markers", "supplied_Ginv")) ||
         _plain_error("Internal bridge error: genomic provenance source must be exactly `markers` or `supplied_Ginv`.")
     markers = out.relationship_source == "markers"
@@ -785,6 +785,9 @@ function _normalize_provenance(raw)
                     [out.id_order_fingerprint, out.precision_fingerprint]
     all(x -> !ismissing(x) && occursin(r"^[0-9a-f]{64}$", x), req) ||
         _plain_error("Internal bridge error: genomic provenance fingerprints must be lowercase SHA-256 values.")
+    # Optional, as in R: an engine without this field gives `missing`.
+    markers && !ismissing(out.construction_fingerprint) && !occursin(r"^[0-9a-f]{64}$", out.construction_fingerprint) &&
+        _plain_error("Internal bridge error: the genomic construction fingerprint must be a lowercase SHA-256 value.")
     if markers
         ok = !ismissing(out.relationship_method) && !ismissing(out.allele_frequency_source) && !ismissing(out.ridge) &&
              !ismissing(out.scale_denominator) && out.relationship_method == "vanraden1" && out.allele_frequency_source == "sample" &&
@@ -792,8 +795,8 @@ function _normalize_provenance(raw)
         ok || _plain_error("Internal bridge error: marker provenance does not match the frozen VanRaden-1/sample-p/ridge-0.01 contract.")
     else
         ok = all(ismissing, (out.relationship_method, out.allele_frequency_source, out.ridge, out.scale_denominator,
-                             out.marker_content_fingerprint, out.kernel_fingerprint)) && isequal(out.relationship_scale, "inverse_of_supplied_precision")
-        ok || _plain_error("Internal bridge error: supplied-Ginv provenance must leave its construction method, allele frequencies, ridge, denominator, and kernel unknown.")
+                             out.marker_content_fingerprint, out.kernel_fingerprint, out.construction_fingerprint)) && isequal(out.relationship_scale, "inverse_of_supplied_precision")
+        ok || _plain_error("Internal bridge error: supplied-Ginv provenance must leave its construction method, allele frequencies, ridge, denominator, kernel, and construction fingerprint unknown.")
     end
     return out
 end

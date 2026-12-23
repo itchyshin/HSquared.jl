@@ -15,8 +15,10 @@ public-activation candidate now routes Gaussian REML models with one genomic
 random intercept from raw markers or a supplied `Ginv` into the existing
 supplied-precision solver. For marker input, the internal bridge construction
 freezes sample-frequency, unweighted VanRaden method 1 with
-`K_lambda = G + 0.01I`, and records engine-owned ID, marker, kernel, and precision
-fingerprints. The deterministic cross-twin fixture in
+`K_lambda = G + 0.01I`, and records engine-owned ID, marker, kernel, precision, and
+construction fingerprints. Only the kernel and precision fingerprints hash computed
+matrices; they describe one run and may differ between computers, so compare fits from
+two computers by the construction fingerprint. The deterministic cross-twin fixture in
 `test/fixtures/genomic_public_activation_target/` is construction and route-
 identity evidence. A later fail-closed boundary candidate matched an independent
 base-R oracle on all 240 sealed holdouts and corrected 30 classifications with
