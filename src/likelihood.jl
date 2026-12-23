@@ -515,12 +515,26 @@ function _two_variance_converged(objective, result)
     x = Vector{Float64}(Optim.minimizer(result))
     v = exp.(x)
     free = _nelder_mead_interior(v)
-    _nelder_mead_converged(objective, result; free = free) && return true
+    if _nelder_mead_converged(objective, result; free = free)
+        # Optim's own verdict does not look at a boundary variance: it still has to pass the
+        # tenfold-worse check, or a run stuck on the wrong boundary is certified.
+        all(free) && return true
+        return _boundary_tenfold_worse(objective, x, v, free)
+    end
     (Optim.converged(result) || all(free)) && return false
     minimum(v) / sum(v) <= _NELDER_MEAD_COLLAPSED_SHARE || return false
     boundary = log(_NELDER_MEAD_BOUNDARY_SHARE * sum(v))
     x[.!free] .= boundary
     _nelder_mead_stationarity(objective, x; free = free).stationary || return false
+    return _boundary_tenfold_worse(objective, x, v, free)
+end
+
+# Boundary optimality: with each boundary variance set to the `_NELDER_MEAD_BOUNDARY_SHARE` scale,
+# raising it tenfold makes the objective worse.
+function _boundary_tenfold_worse(objective, x, v, free)
+    x = copy(x)
+    boundary = log(_NELDER_MEAD_BOUNDARY_SHARE * sum(v))
+    x[.!free] .= boundary
     base = objective(x)
     for i in findall(.!free)
         trial = copy(x)
