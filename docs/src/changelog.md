@@ -11,9 +11,11 @@
   scaled by the size of the covariance. An `fd_step` above about 1e-3 makes
   covariance standard errors worse. Agreement with the exact formula is checked
   only in the test cases (two traits and direct-maternal with a covariance near zero,
-  three traits with small covariances). It does not hold in general: when one trait's
-  genetic variance was 1e-6 of the other's, the standard error of that variance was
-  off by 5% to 18% in three simulated datasets.
+  three traits with small covariances). It does not hold in general: when a trait's
+  genetic variance is close to zero relative to its own residual variance, the
+  standard error of that variance can be badly off (5% to 18% in three simulated
+  datasets, 32% in another), or the function can refuse with an error. A small ratio
+  that comes only from measurement units does not cause this.
 
 - New, experimental: `hsquared()` fits models from R's formula spelling,
   `hsquared(@hs(y ~ sex + animal(1 | id, pedigree = ped)), dat)`, with R's result
