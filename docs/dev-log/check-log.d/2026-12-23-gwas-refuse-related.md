@@ -6,7 +6,7 @@ Stop the genome-wide permutation test running where it reports too many false po
 
 ## Commands and results
 
-Targeted test files only, Julia 1.10.12, Linux (Totoro). The full suite was not run here.
+Targeted test files only, Julia 1.10.12, Linux (Totoro). Afterwards the full suite ran at `1ae656ed2` on Linux: 22,252 pass on Julia 1.10.10 and 22,256 on 1.12.5, 0 failures, 6 old broken tests. The docs build and `tools/preamble_cap.sh` passed on macOS.
 
 | Check | Command | Result |
 | :--- | :--- | :--- |

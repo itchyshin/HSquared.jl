@@ -39,4 +39,4 @@ None added. One claim is narrowed.
 - Open for the owner: whether the nominal columns of a `genome_wide = true` scan should use each marker regression's own residual variance, as plain `method = "single"` does. In 1,000 datasets with no effect (300 unrelated animals, 20 markers, variance split 0.5/0.5 in the fit), 0.480 had a `bonferroni_p` of 0.05 or less, against 0.052 for the plain scan and 0.047 for `genome_wide_p`. This defect is older than this change.
 
 ## Next actions
-Run the full suite, and merge together with the R half.
+Merge this half first, then the R half. The full suite has passed (see the check log).
