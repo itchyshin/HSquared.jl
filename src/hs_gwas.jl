@@ -40,7 +40,7 @@ function gwas_inputs(x::NamedTuple)
 end
 
 # R: hs_validate_gwas_fit
-function _validate_gwas_fit(f)
+function _validate_gwas_fit(f; uses_variances = true)
     family = f.family === nothing ? "gaussian" : String(f.family)
     family == "gaussian" || _gwas_stop(
         "`gwas()` reuses an additive/residual variance decomposition, so it needs a Gaussian " *
@@ -61,7 +61,7 @@ function _validate_gwas_fit(f)
             "multivariate, genomic, single-step, SNP-BLUP, and second-effect fits are not supported.")
     end
     ignored = [c for c in f.components if !(c in ("animal", "residual"))]
-    isempty(ignored) || _gwas_stop(
+    (!uses_variances || isempty(ignored)) || _gwas_stop(
         "`gwas()` uses only the `animal` and `residual` variances. This fit also has " *
         join(("`" * c * "`" for c in ignored), ", ") *
         ", which the scan would ignore, so its standard errors and p-values could be too small. " *
@@ -375,9 +375,11 @@ Post-fit marker scan of a fitted Gaussian animal model, as R's `gwas()`. `fit` i
 `rownames` (they must be the fit's pedigree ids; the rows are reordered to the pedigree).
 The scan uses only the `animal` and `residual` variances. A fit that also has another variance
 component (a `permanent` or `common_env` effect, a second random effect, or a direct-maternal or
-random-regression model) is refused, because the scan would ignore that variance and report standard
-errors that could be too small. Use a fit with only the animal effect; the variance you leave out
-then goes into the animal variance, the residual, or both, so do not read heritability from that fit.
+random-regression model) is refused by `method = "mixed"`, `"loco"` and `genome_wide = true`, because the
+scan would ignore that variance and report standard errors that could be too small. Use a fit with only
+the animal effect; the variance you leave out then goes into the animal variance, the residual, or both,
+so do not read heritability from that fit. `method = "single"` without `genome_wide` reads neither
+variance, so it works on such a fit and gives the same scan as the animal-only fit.
 
 - `method = "mixed"`: relatedness-corrected GLS scan ([`mixed_model_marker_scan`](@ref)).
 - `"single"`: relatedness-uncorrected OLS scan, one marker at a time ([`single_marker_scan`](@ref)).
@@ -417,7 +419,8 @@ function gwas(fit, markers; rownames = markers isa HSMatrix ? markers.rownames :
         seed_i = sd[1]
     end
     f = gwas_inputs(fit)
-    _validate_gwas_fit(f)
+    # plain `single` reads neither variance (its own OLS residual variance), so it is not refused
+    _validate_gwas_fit(f; uses_variances = method != "single" || gw)
     gw && _validate_gwas_genome_wide_design(f.X)
     sigma_a2 = Float64(f.estimates[findfirst(==("animal"), f.components)])
     sigma_e2 = Float64(f.estimates[findfirst(==("residual"), f.components)])

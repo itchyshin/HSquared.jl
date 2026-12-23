@@ -246,13 +246,14 @@ end
             end
         end
     end
-    @test ncase_ok == 25    # results compared with R
-    @test ncase_err == 48   # refusals compared with R (the two scalar-marker-id cases are separate)
+    @test ncase_ok == 26    # results compared with R
+    @test ncase_err == 49   # refusals compared with R (the two scalar-marker-id cases are separate)
 end
 
 @testset "gwas: a fit with a variance the scan would ignore is refused, with R's text" begin
     byname = Dict(only(c["name"]) => c for c in O["gwas_cases"])
-    for (name, extra) in (("repeatability_fit", "`permanent`"), ("repeatability_fit_single", "`permanent`"),
+    for (name, extra) in (("repeatability_fit", "`permanent`"), ("repeatability_fit_loco", "`permanent`"),
+                          ("repeatability_fit_genome_wide", "`permanent`"),
                           ("two_effect_fit", "`common_env`"), ("multi_effect_fit", "`g`"),
                           ("two_extras_fit", "`permanent`, `common_env`"))
         e = try call_gwas(byname[name]); nothing catch err; err end
@@ -266,6 +267,19 @@ end
         @test e isa HSquaredError && e.message == only(byname[name]["error"])
         @test occursin("needs a fit reporting `animal` and `residual`", e.message)
     end
+end
+
+@testset "gwas: plain single is not refused for an extra variance and equals the animal-only scan" begin
+    byname = Dict(only(c["name"]) => c for c in O["gwas_cases"])
+    # R's saved answers: the repeatability fit and the animal-only fit have the same data and the same scan
+    @test haskey(byname["repeatability_fit_single"], "result") && !haskey(byname["repeatability_fit_single"], "error")
+    @test byname["repeatability_fit_single"]["result"] == byname["single_default"]["result"]
+    # Julia: the same, run live; mixed refuses the same fit
+    M, rn, cn = build_markers("m6")
+    rep = gwas(build_fit("repeatability"), M; rownames = rn, colnames = cn, method = "single")
+    one = gwas(build_fit("base"), M; rownames = rn, colnames = cn, method = "single")
+    @test rep isa HSGwas && rep.columns == one.columns
+    @test_throws HSquaredError gwas(build_fit("repeatability"), M; rownames = rn, colnames = cn, method = "mixed")
 end
 
 @testset "gwas: one marker (R's own mixed/genome-wide path fails on a scalar marker id)" begin
