@@ -164,16 +164,20 @@ custom-kernel term names.
 planned_quantgen_terms() = PLANNED_QUANTGEN_TERMS
 
 function _planned_model_term_error(name::Symbol)
-    name in FITTED_FORMULA_TERMS && throw(ArgumentError(
-        "`$(name)()` is a formula term, not a function to call on its own. Use it inside a formula, for example " *
-        "`hsquared(@hs(y ~ animal(1 | id, pedigree = ped) + ...), data)`; see `formula_status()`."))
-    direct = if name === :markers
+    direct = if name === :genomic
+        " For direct genomic fitting, see `fit_gblup()` or `fit_gblup_reml()`."
+    elseif name === :single_step
+        " For direct single-step fitting, see `fit_single_step()` or `fit_single_step_reml()`."
+    elseif name === :markers
         " For direct marker-effect fitting, see `fit_snp_blup()` or `fit_snp_blup_reml()`."
     elseif name === :marker_scan
         " For a direct marker scan, see `single_marker_scan()` or `mixed_model_marker_scan()`."
     else
         ""
     end
+    name in FITTED_FORMULA_TERMS && throw(ArgumentError(
+        "`$(name)()` is a formula term, not a function to call on its own. Use it inside a formula, for example " *
+        "`hsquared(@hs(y ~ animal(1 | id, pedigree = ped) + ...), data)`; see `formula_status()`." * direct))
     throw(
         ArgumentError(
             "`$(name)()` is a reserved formula term; this formula-term route is not implemented." * direct,
