@@ -3,6 +3,74 @@
 const _FA_RANK_TAU = 1e-6
 const _FA_RANK_RECHECK_TOL = 1e-8
 
+# ARC1 routes refuse a trait whose phenotypic variance is so small that the
+# uniqueness floor decides its genetic variance. G_jj >= floor always, so the
+# floor alone holds heritability j at or above about floor / variance_j. At
+# the limit 1e-3 that is at most 0.001, below the third decimal of a reported
+# heritability; one order looser (1e-2) already moved a heritability by 0.011
+# in review. The limit is variance_j >= 0.1 squared units (SD >= 0.32).
+const _ARC1_FA_FLOOR_VARIANCE_RATIO_MAX = 1e-3
+# A uniqueness counts as near its floor when its excess is at most this
+# fraction of the trait's phenotypic variance (1e-6 squared units at unit variance).
+const _ARC1_FA_NEAR_FLOOR_FRACTION = 1e-6
+
+# Sample variance of each trait in its recorded units, with no fallback: a
+# constant column gives exactly zero (or rounding dust far below the limit).
+function _arc1_fa_recorded_variances(Y)
+    n = size(Y, 1)
+    return [begin
+        column = @view Y[:, j]
+        sum(abs2, column .- sum(column) / n) / (n - 1)
+    end for j in axes(Y, 2)]
+end
+
+function _arc1_fa_unit_refusal(variances, traits)
+    # A constant trait has no variance to split: the likelihood can only put
+    # its genetic variance on the floor and its residual variance at zero,
+    # which reads as heritability 1. It is the limit of the small-unit case
+    # below (floor / variance = Inf) and is refused first, by name.
+    constant = findfirst(v -> !(isfinite(v) && v > 0), variances)
+    constant === nothing ||
+        return "trait $(repr(traits[constant])) is constant or has no finite variance " *
+            "(phenotypic variance $(variances[constant])); it carries no information about " *
+            "genetic or residual variance, so no heritability can be estimated for it. " *
+            "Remove the trait or correct the column before fitting"
+    ratios = FA_UNIQUENESS_FLOOR ./ variances
+    j = argmax(ratios)
+    ratios[j] > _ARC1_FA_FLOOR_VARIANCE_RATIO_MAX || return nothing
+    factor = 10.0^ceil(log10(1 / sqrt(variances[j])))
+    return "trait $(repr(traits[j])) has phenotypic variance $(variances[j]) in its recorded units squared; " *
+        "the fixed uniqueness floor $(FA_UNIQUENESS_FLOOR) is in the same squared units and is " *
+        "$(round(ratios[j]; sigdigits = 3)) of that variance, above the limit $(_ARC1_FA_FLOOR_VARIANCE_RATIO_MAX), " *
+        "so the floor would decide this trait's genetic variance and heritability. " *
+        "Rescale the trait to larger units (for example multiply it by $(factor), which brings its " *
+        "standard deviation near 1) and convert the estimates back afterwards"
+end
+
+# Likelihood that an attempt which was not accepted is known to reach. The
+# independently recomputed value is used whenever it exists, also when it
+# misses the optimizer's value by more than the recheck tolerance or the
+# rounded covariance fails `isposdef`: a better point must block a selection
+# however it was lost. Validity is judged from the retained factor (finite
+# estimates, uniqueness above its floor), not from a rounded matrix.
+function _arc1_unaccepted_loglik(a)
+    a.attempted && !a.eligible || return nothing
+    a.finite_estimates === true || return nothing
+    a.floor_distances !== nothing && all(>(0), a.floor_distances) || return nothing
+    a.reevaluated_loglik !== nothing && isfinite(a.reevaluated_loglik) &&
+        return a.reevaluated_loglik
+    a.optimizer_assessment_status === :accepted && a.optimizer_objective !== nothing &&
+        isfinite(a.optimizer_objective) && return -a.optimizer_objective
+    return nothing
+end
+
+function _arc1_better_unaccepted(rows, candidate_loglik)
+    return any(rows) do a
+        value = _arc1_unaccepted_loglik(a)
+        value !== nothing && value > candidate_loglik + _FA_RANK_TAU / 2
+    end
+end
+
 _fa_rank_structure(k) = k == 0 ? :diagonal : :factor_analytic
 _fa_rank_q(k) = k == 0 ? 14 : 18
 
@@ -445,7 +513,12 @@ function _arc1_fa_v2_certify_observations(observations, spectral, Y, X, B, rank,
 end
 
 function _fa_rank_evaluate_attempt(ctx, k, start_id, retry_index, params0, out;
-                                   optimizer_policy = "arc1_v1")
+                                   optimizer_policy = "arc1_v1",
+                                   relative_near_floor = false)
+    # ARC1 routes measure "near the floor" against each trait's phenotypic
+    # variance; the earlier route keeps its absolute 1e-6.
+    near_limit = relative_near_floor && hasproperty(ctx, :phen) ?
+        _ARC1_FA_NEAR_FLOOR_FRACTION .* ctx.phen : fill(1e-6, 4)
     base = _fa_rank_attempt(k, start_id, retry_index;
                             initial_parameters = copy(params0))
     if optimizer_policy == "arc1_v2"
@@ -491,7 +564,7 @@ function _fa_rank_evaluate_attempt(ctx, k, start_id, retry_index, params0, out;
         certificate = _arc1_fa_v2_certify(ctx.Y, ctx.X, ctx.Z * ctx.A * transpose(ctx.Z),
             p, k, -obj)
         distances = copy(state.delta)
-        near = any(x -> x > 0 && x <= 1e-6, distances)
+        near = any(j -> distances[j] > 0 && distances[j] <= near_limit[j], 1:4)
         discrepancy = certificate.discrepancy
         assessment_accepted = assessment_status === :accepted
         accepted = isfinite(obj) && certificate.status == :ok && assessment_accepted
@@ -510,8 +583,17 @@ function _fa_rank_evaluate_attempt(ctx, k, start_id, retry_index, params0, out;
             actual_optimizer_policy = optimizer_policy,
             genetic_covariance = state.G, residual_covariance = state.R,
             genetic_loadings = k == 0 ? nothing : vec(state.loadings),
+            # Same loadings as a 4x1 matrix with the largest loading positive,
+            # the form `arc1_v1` and the public FA fit report. `genetic_loadings`
+            # itself keeps the optimizer's sign because the v2 bootstrap links it
+            # to `factor_state.loadings` bit for bit.
+            genetic_loadings_canonical = k == 0 ? nothing : _canonicalize_loadings(state.loadings),
             uniqueness = state.psi, floor_distances = distances, near_floor = near,
-            reevaluated_loglik = loglik, independent_loglik = certificate.independent_loglik,
+            # Keep the independent value even when the certificate fails, so
+            # the better-attempt guard can see it.
+            reevaluated_loglik = isfinite(certificate.independent_loglik) ?
+                certificate.independent_loglik : nothing,
+            independent_loglik = certificate.independent_loglik,
             objective_discrepancy = discrepancy,
             loglik, criterion = loglik === nothing ? nothing : -2loglik + 2 * _fa_rank_q(k),
             best_observed_loglik = hasproperty(out, :best_observed_loglik) ? out.best_observed_loglik :
@@ -535,12 +617,27 @@ function _fa_rank_evaluate_attempt(ctx, k, start_id, retry_index, params0, out;
     pd_g = finite_estimates && isposdef(Symmetric(G))
     pd_r = finite_estimates && isposdef(Symmetric(R))
     distances = finite_estimates ? collect(ψ .- FA_UNIQUENESS_FLOOR) : nothing
-    near = distances === nothing ? nothing : any(x -> x > 0 && x <= 1e-6, distances)
+    near = distances === nothing ? nothing :
+        any(j -> distances[j] > 0 && distances[j] <= near_limit[j], 1:4)
     info = merge(base, core, (; finite_estimates, pd_genetic = pd_g,
         pd_residual = pd_r, genetic_covariance = G, residual_covariance = R,
         genetic_loadings = L, uniqueness = ψ, floor_distances = distances,
         near_floor = near))
     finite_objective || return merge(info, (; status = :failed, reason = "nonfinite optimizer objective"))
+    if finite_estimates && !(pd_g && pd_r) && minimum(distances) > 0
+        # R = L L' from a finite factor with a positive diagonal is a valid
+        # covariance even when rounding makes `isposdef` fail. The attempt is
+        # still refused here, but its likelihood is recorded (V = B⊗G + I⊗R
+        # stays positive definite) so that a better dropped fit is visible.
+        dropped = try
+            _fa_rank_dense_recheck(ctx, G, R)
+        catch err
+            err isa InterruptException && rethrow()
+            nothing
+        end
+        dropped !== nothing && isfinite(dropped) && (info = merge(info,
+            (; reevaluated_loglik = dropped, objective_discrepancy = abs(dropped + obj))))
+    end
     finite_estimates && pd_g && pd_r || return merge(info,
         (; status = :failed, reason = "nonfinite or non-positive-definite covariance estimate"))
     minimum(distances) > 0 || return merge(info,
@@ -651,6 +748,8 @@ function _fa_rank_fit(ctx, attempt, candidates, attempts; optimizer_policy = "ar
         fa_start_diagnostics = diag, traits = ctx.traits)
     optimizer_policy == "arc1_v1" && return fit
     return merge(fit, (; factor_state = attempt.factor_state,
+        genetic_loadings_canonical = hasproperty(attempt, :genetic_loadings_canonical) ?
+            attempt.genetic_loadings_canonical : nothing,
         covariance_representation = _ARC1_FA_V2_REPRESENTATION,
         factor_valid = attempt.factor_valid,
         rounded_matrix_pd,
@@ -863,6 +962,19 @@ function _arc1_select_fa_rank(Y, X, Z, pedigree::Pedigree;
             (; attempted = false, schedule_index = offset + 2,
                k0_anchor_start_id = nothing)))
     end
+    # The unit refusal is published with the design and relationship
+    # fingerprints and the full declared schedule (no start run), so a caller
+    # that checks provenance, such as the bootstrap, reads it as a refusal of
+    # this data and not as a result from a different design.
+    unit_refusal = _arc1_fa_unit_refusal(_arc1_fa_recorded_variances(ctx.Y), ctx.traits)
+    if unit_refusal !== nothing
+        candidates = NamedTuple[_fa_rank_candidate(k; status = :unsupported_input,
+            reason = unit_refusal) for k in 0:1]
+        optimizer_policy == "arc1_v2" && (actual_policy[] = optimizer_policy)
+        base = publish_context(selection_status = :unsupported_input, reason = unit_refusal)
+        return _arc1_result_with_policy(base, attempts, fixed_rank, false;
+            optimizer_policy, actual_policy = actual_policy[])
+    end
     function runstart(k, name, params0; start_metadata = NamedTuple())
         rowidx = findfirst(a -> a.rank == k && a.start_id == name && !a.attempted, attempts)
         fresh = merge(_fa_rank_attempt(k, name, 0; initial_parameters = copy(params0)),
@@ -922,7 +1034,8 @@ function _arc1_select_fa_rank(Y, X, Z, pedigree::Pedigree;
                 end
                 out = merge(out, (; optimizer_observations = observations))
             end
-            row = _fa_rank_evaluate_attempt(ctx, k, name, 0, params0, out; optimizer_policy)
+            row = _fa_rank_evaluate_attempt(ctx, k, name, 0, params0, out; optimizer_policy,
+                relative_near_floor = true)
             if hasproperty(out, :line_search_success) && !out.line_search_success
                 row = merge(row, (; status = :failed,
                     eligible = false, reason = "Hager-Zhang line search failed"))
@@ -1095,15 +1208,14 @@ function _arc1_select_fa_rank(Y, X, Z, pedigree::Pedigree;
                         count(a -> a.start_id in (:default, :balanced), k1rows) == 2 &&
                         count(a -> startswith(string(a.start_id), "derived_"), k1rows) == 16
     k0_attempts = filter(a -> a.rank == 0 && a.attempted, attempts)
-    better_unaccepted_k0 = optimizer_policy == "arc1_v1" && c0.eligible && any(a -> a.attempted &&
-        !a.eligible && a.finite_objective === true && a.finite_estimates === true &&
-        a.pd_genetic === true && a.pd_residual === true &&
-        a.reevaluated_loglik !== nothing && isfinite(a.reevaluated_loglik) &&
-        a.objective_discrepancy !== nothing && isfinite(a.objective_discrepancy) &&
-        a.objective_discrepancy <= _FA_RANK_RECHECK_TOL &&
-        a.floor_distances !== nothing && all(>(0), a.floor_distances) &&
-        a.loglik !== nothing && isfinite(a.loglik) &&
-        a.loglik > c0.loglik + _FA_RANK_TAU / 2, k0_attempts)
+    # Both policies and both ranks use one rule (`_arc1_unaccepted_loglik`).
+    better_unaccepted_k0 = c0.eligible && _arc1_better_unaccepted(k0_attempts, c0.loglik)
+    # A v2 observation above the comparison threshold whose certificate failed
+    # is a possible better point that could not be checked: it blocks.
+    uncertified_k1_observation = optimizer_policy == "arc1_v2" && c1.eligible &&
+        any(a -> hasproperty(a, :optimizer_observations) && a.optimizer_observations !== nothing &&
+            any(o -> hasproperty(o, :certificate_status) && o.certificate_status === :failed,
+                a.optimizer_observations), k1rows)
     better_unaccepted_k1 = optimizer_policy == "arc1_v2" && c1.eligible && any(a -> a.attempted &&
         hasproperty(a, :best_observation_certificate_status) &&
         a.best_observation_certificate_status === :ok &&
@@ -1111,16 +1223,8 @@ function _arc1_select_fa_rank(Y, X, Z, pedigree::Pedigree;
         a.best_observed_loglik !== nothing && isfinite(a.best_observed_loglik) &&
         a.best_observed_loglik > c1.loglik + _FA_RANK_TAU / 2 &&
         a.best_observation_accepted !== true, k1rows) ||
-        (c1.eligible && any(a -> a.attempted && !a.eligible &&
-        a.finite_objective === true && a.finite_estimates === true &&
-        (hasproperty(a, :factor_valid) ? a.factor_valid === true :
-            a.pd_genetic === true && a.pd_residual === true) &&
-        a.reevaluated_loglik !== nothing && isfinite(a.reevaluated_loglik) &&
-        a.objective_discrepancy !== nothing && isfinite(a.objective_discrepancy) &&
-        a.objective_discrepancy <= _FA_RANK_RECHECK_TOL &&
-        a.floor_distances !== nothing && all(>(0), a.floor_distances) &&
-        a.loglik !== nothing && isfinite(a.loglik) &&
-        a.loglik > c1.loglik + _FA_RANK_TAU / 2, k1rows))
+        uncertified_k1_observation ||
+        (c1.eligible && _arc1_better_unaccepted(k1rows, c1.loglik))
     better_unaccepted = better_unaccepted_k0 || better_unaccepted_k1
     nonnested = c0.eligible && c1.eligible && c1.loglik < c0.loglik - _FA_RANK_TAU / 2
     nesting_discrepancy = k0row === nothing ? nothing : _fa_rank_nesting_discrepancy(ctx, attempts[k0row])
@@ -1143,6 +1247,16 @@ function _arc1_select_fa_rank(Y, X, Z, pedigree::Pedigree;
     else
         nothing
     end
+    # The two warning flags of the selector contract, from the retained
+    # attempts. Boundary: a candidate's chosen fit has a uniqueness near its
+    # floor. Start: completed starts of one rank reach likelihoods that differ
+    # by more than tau/2, or a better attempt was not accepted.
+    boundary_sensitive = (c0.near_floor === true) || (c1.near_floor === true)
+    start_sensitive = better_unaccepted || any(0:1) do k
+        completed = [a.loglik for a in attempts if a.rank == k && a.status == :completed &&
+                     a.loglik !== nothing && isfinite(a.loglik)]
+        length(completed) > 1 && maximum(completed) - minimum(completed) > _FA_RANK_TAU / 2
+    end
     guard_results = (; schedule_complete, better_unaccepted,
         better_unaccepted_k0, better_unaccepted_k1, nonnested,
         nesting_witness = (; status = nesting_discrepancy === nothing ? :unavailable :
@@ -1152,6 +1266,7 @@ function _arc1_select_fa_rank(Y, X, Z, pedigree::Pedigree;
         base = publish_context(; selection_status = :unavailable, reason = why,
             criterion_difference = score === nothing ? nothing : score.criterion_difference,
             near_tie = score === nothing ? nothing : score.near_tie,
+            boundary_sensitive, start_sensitive,
             nesting_witness_discrepancy = nesting_discrepancy, guard_results)
         return _arc1_result_with_policy(base, attempts, fixed_rank, c0.eligible;
             optimizer_policy, actual_policy = actual_policy[])
@@ -1169,6 +1284,7 @@ function _arc1_select_fa_rank(Y, X, Z, pedigree::Pedigree;
     base = publish_context(; selection_status = fixed_rank === nothing ? :selected : :fixed_rank_fit,
         selected_rank = winner,
         criterion_difference = score.criterion_difference, near_tie = score.near_tie,
+        boundary_sensitive, start_sensitive,
         selected_fit = fit, nesting_witness_discrepancy = nesting_discrepancy, guard_results)
     return _arc1_result_with_policy(base, attempts, fixed_rank, c0.eligible;
         optimizer_policy, actual_policy = actual_policy[])

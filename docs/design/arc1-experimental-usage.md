@@ -23,6 +23,28 @@ Automatic selection remains distinct from a fixed-rank call. It does not open `c
 
 Measured cost (one Mac, one run each, not a benchmark): one `select_fa_rank` call at N=160 took 6 to 18 s and allocated about 10 GiB in total over the call. The script and log are not in this tree. Cost varies with the data and the policy.
 
+### Units, the floor and refusals you may see
+
+The uniqueness floor of the factor-analytic model is a fixed 1e-4 in the squared units of each trait as recorded. The model is not standardised behind the scenes, so the same data in different units is a slightly different model. Two things follow.
+
+- A trait that is constant (zero variance) is refused before fitting with the same status and error, and the message names the trait. It carries no information about heritability; remove it or correct the column.
+- If any trait has a phenotypic variance below 0.1 in its recorded units (a standard deviation below about 0.32), `arc1_v1` and `arc1_v2` refuse before fitting. `select_fa_rank` returns `selection_status = :unsupported_input` and `fit_multivariate_reml` throws an `ArgumentError`. The message names the trait, its variance and the floor, and tells you to rescale. Multiply the trait by a constant so that its standard deviation is near 1, fit, and convert the estimates back: variances scale with the square of the constant, heritabilities do not change.
+- Large units are accepted. The optimiser works in coordinates scaled by each trait's standard deviation, and the limits that accept or reject a start are applied in those coordinates. Because the floor is fixed in recorded units, the same data in other units is still a slightly different model, and which starts are accepted, and so whether you get a fit or `:unavailable`, can still differ between units or between orders of the trait columns. Diagnostics such as `final_gradient_inf_norm` and the finite-difference discrepancies are reported in those coordinates.
+
+A start is now rejected, with `optimizer_assessment_status = :boundary_optimality_failure`, when it stops on a boundary while the likelihood still rises away from it: a uniqueness on its floor, zero loadings, or a singular residual covariance. A start that stops with a uniqueness on its floor or with a singular residual covariance is first restarted once from the interior; `boundary_restart` on the optimizer record says whether that happened and for which of the two. A start that stops at zero loadings is not restarted.
+
+Under `arc1_v1`, a uniqueness whose best value is the floor itself is reported at 1e-16 above the floor (1e-12 times the floor), and `floor_projection` on the optimizer record lists the traits concerned. `arc1_v2` reports the excess the optimiser reached, which can be smaller.
+
+Selection is `:unavailable` when any attempt that was not accepted reaches a log-likelihood more than 5e-7 above the chosen fit of its rank (half the 1e-6 tie band of the criterion). This now holds for both ranks and both policies, including attempts dropped because a recheck missed its tolerance or a rounded covariance failed a positive-definiteness test.
+
+`boundary_sensitive` and `start_sensitive` are now computed on these routes. `boundary_sensitive = true` means a chosen K0 or K1 fit has a uniqueness within 1e-6 of the trait's phenotypic variance above its floor. `start_sensitive = true` means completed starts of one rank reached log-likelihoods more than 5e-7 apart, or a better attempt was not accepted. Both are warnings to read the attempts, not verdicts.
+
+A refusal for a constant trait or for small units is returned with the planned start schedule and the design and relationship fingerprints, and no start is run. A bootstrap whose simulated data fall below the variance limit therefore reports the replicate as a failed selection with the unit message. A trait whose variance is only just above 0.1 can lose replicates this way; rescale it before bootstrapping.
+
+With `arc1_v2`, a K1 fit reports `genetic_loadings` as a vector with the optimiser's sign, and `genetic_loadings_canonical` as a 4 by 1 matrix whose largest loading is positive, the form `arc1_v1` reports.
+
+With a policy, `fit_multivariate_reml` applies `max_dense_cells` as the default route does. `ledger_sink` without a policy is an error, because nothing would be written to it.
+
 ## Repeatability profile intervals
 
 `arc1_profile_v1` profiles five quantities: additive variance (`Va`), permanent-environment variance (`Vpe`), residual variance (`Ve`), heritability (`h2`), and repeatability (`t`). The model is univariate Gaussian, with a pedigree animal effect and a permanent-environment effect. Each observed animal must have exactly two records. The profile route cannot apply the legacy dense-cell cap. The likelihood-ratio cutoff is fixed at 3.841458820694124, the candidate nominal 95% cutoff; coverage remains unvalidated.

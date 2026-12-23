@@ -1,5 +1,5 @@
-# Candidate-only retained-factor implementation for the opt-in Arc1 v2 policy.
-# This file is intentionally not included by the package module yet. The v1
+# Retained-factor implementation for the opt-in Arc1 v2 policy
+# (`optimizer_policy="arc1_v2"`). The package module includes this file. The v1
 # objective and its strict rounded-matrix domain checks remain untouched.
 
 const _ARC1_FA_V2_REPRESENTATION = "retained_factors_v1"
@@ -126,6 +126,9 @@ function _arc1_fa_v2_exact_objective_gradient(ctx::_Arc1FASpectralContext, param
     n = ctx.n
     Ls = Vector{Matrix{Float64}}(undef, n)
     logdetV = 0.0
+    # Standardized-unit accumulation, as in the v1 objective.
+    trait_scale = _arc1_fa_trait_scales(ctx)
+    logdetV_std = 0.0
     I4 = Matrix{Float64}(I, 4, 4)
     try
         for i in 1:n
@@ -133,6 +136,7 @@ function _arc1_fa_v2_exact_objective_gradient(ctx::_Arc1FASpectralContext, param
             Li === nothing && return _arc1_fa_v2_invalid("a required spectral factor is outside the Float64 domain", q)
             Ls[i] = Li
             logdetV += 2sum(log, diag(Li))
+            logdetV_std += 2sum(log, diag(Li) ./ trait_scale)
         end
     catch err
         err isa InterruptException && rethrow()
@@ -166,13 +170,19 @@ function _arc1_fa_v2_exact_objective_gradient(ctx::_Arc1FASpectralContext, param
         err isa InterruptException && rethrow()
         return _arc1_fa_v2_invalid("fixed-effect information is not positive definite", q)
     end
+    # Same screen as v1: a near-collinear design makes the value inaccurate
+    # while the Cholesky factorization still succeeds.
+    condition_screen = _arc1_v1_fixed_effect_condition_screen(C)
+    condition_screen.status == :ok || return _arc1_fa_v2_invalid(condition_screen.reason, q)
     raw = 0.5 * (ctx.df * log(2π) + logdetV + logdet(FC))
+    raw_std = 0.5 * (ctx.df * log(2π) + logdetV_std + _arc1_fa_standardized_logdet(FC, trait_scale))
     SG = zeros(Float64, 4, 4)
     SR = zeros(Float64, 4, 4)
     for i in 1:n
         D, z, W = ctx.design_blocks[i], ctx.response_blocks[i], Ws[i]
         e = z - D * beta
         raw += 0.5 * dot(e, W * e)
+        raw_std += 0.5 * dot(e, W * e)
         WD = W * D
         H = W - WD * Cinv * transpose(WD)
         a = W * e
@@ -205,7 +215,8 @@ function _arc1_fa_v2_exact_objective_gradient(ctx::_Arc1FASpectralContext, param
             objective = raw / ctx.df, raw_objective = raw, loglik = -raw,
             gradient = grad,
             fixed_effects = permutedims(reshape(beta, 4, ctx.p)),
-            factor_state = state)
+            factor_state = state, genetic_score = SG, residual_score = SR,
+            standardized_objective = raw_std / ctx.df)
 end
 
 function _arc1_fa_v2_checked_kron(A::AbstractMatrix{Float64}, B::AbstractMatrix{Float64})
@@ -398,7 +409,7 @@ function _arc1_fa_v2_certify(Y, X, B, params, k, optimized)
                 independent_status = independent.status, independent_loglik = independent.loglik,
                 discrepancy = Inf, observations = independent.observations)
     discrepancy = abs(independent.loglik - optimized)
-    isfinite(discrepancy) && discrepancy <= 1e-8 ||
+    isfinite(discrepancy) && discrepancy <= _ARC1_FA_LIKELIHOOD_CERTIFICATE_TOL ||
         return (; status = :failed, reason = "independent likelihood discrepancy exceeds the frozen 1e-8 limit",
                 independent_status = :ok, independent_loglik = independent.loglik,
                 discrepancy, observations = independent.observations)
@@ -432,11 +443,13 @@ function _arc1_fa_v2_accuracy_check(optimized_loglik, independent_loglik,
     gnorm = norm(analytic_gradient, Inf)
     norms = (norm(fd_large, Inf), norm(fd_small, Inf))
     diffs = (norm(fd_large - analytic_gradient, Inf), norm(fd_small - analytic_gradient, Inf))
-    passed = line_search_success && ll_diff <= 1e-8 && gnorm <= 1e-6 &&
-             maximum(norms) <= 5e-6 && maximum(diffs) <= 5e-6
+    passed = line_search_success && ll_diff <= _ARC1_FA_LIKELIHOOD_CERTIFICATE_TOL &&
+             gnorm <= _ARC1_FA_FINAL_GRADIENT_TOL &&
+             maximum(norms) <= _ARC1_FA_NUMERICAL_GRADIENT_TOL &&
+             maximum(diffs) <= _ARC1_FA_NUMERICAL_GRADIENT_TOL
     reason = passed ? nothing : !line_search_success ? "line search failed" :
-             ll_diff > 1e-8 ? "independent likelihood discrepancy exceeds 1e-8" :
-             gnorm > 1e-6 ? "scaled analytic gradient exceeds 1e-6" :
+             ll_diff > _ARC1_FA_LIKELIHOOD_CERTIFICATE_TOL ? "independent likelihood discrepancy exceeds 1e-8" :
+             gnorm > _ARC1_FA_FINAL_GRADIENT_TOL ? "scaled analytic gradient exceeds 1e-6" :
              "central-difference norm or discrepancy exceeds 5e-6"
     return (; status = passed ? :ok : :failed, reason, passed,
             loglik_discrepancy = ll_diff, analytic_gradient_inf_norm = gnorm,

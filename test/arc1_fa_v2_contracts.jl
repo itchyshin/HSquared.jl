@@ -103,7 +103,9 @@ end
             dam[i] = 3 + (i - 5) % 2
         end
         ped = HSquared.normalize_pedigree(ids, sire, dam)
-        Y = [sin(0.23i + 0.41j) + cos(0.17i * j) for i in 1:n, j in 1:4]
+        # Twice the earlier values: the first trait had variance 0.074, which
+        # the ARC1 routes now refuse as too small against the 1e-4 floor.
+        Y = [2 * (sin(0.23i + 0.41j) + cos(0.17i * j)) for i in 1:n, j in 1:4]
         X = ones(n, 1)
         Z = Matrix{Float64}(I, n, n)
         legacy_runner = function (spectral, params0, rank, start_id, observe)
