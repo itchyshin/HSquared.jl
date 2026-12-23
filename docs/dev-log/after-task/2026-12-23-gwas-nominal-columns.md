@@ -10,7 +10,7 @@ Correct the ordinary p-values beside `genome_wide_p`. They were far too small. T
 - The `gwas` help, the changelog and the validation-debt row now describe this. The printed text already said that the nominal columns are not genome-wide calibrated, which is still true, so it did not change.
 
 ## Edge cases
-- Ties: the two calculations can round differently, so a marker exactly at the threshold could change sides. The threshold is moved by the last digit when needed. Where rounding in the engine had split equally associated markers across its threshold, all of them now reach the reported one.
+- Ties: the two calculations can round differently, so a marker exactly at the threshold could change sides. The threshold is moved by the last digit when needed. Where rounding in the engine had split equally associated markers across its threshold, all of them now reach the reported one. The full suite on Julia 1.12 found a case that the first version missed, next to an exact fit; it is fixed, with a test.
 - Exact fit: when only a marker that fits the phenotype exactly could reach the threshold, it has no finite value on the new scale. The largest number the computer can hold stands for it.
 - A new refusal: two records, or a marker regression with no residual variance at all, stop with the text of the plain scan, because the nominal columns do not exist there. Such a call used to run.
 - A constant phenotype and a constant marker are refused with the same text as before. Three records is the smallest number that runs.
@@ -30,7 +30,6 @@ None added. The status word and the covered count do not change.
 ## Known limitations
 - The nominal columns are still not genome-wide calibrated.
 - `calibration.threshold` is the 95% point of the permutation maxima and is for display. `genome_wide_p` is the decision rule, and the two can disagree close to the limit, as before.
-- The full suite and the docs build were not run.
 
 Open for the owner, as before: whether `genome_wide = true` should accept a fit that stopped as `unidentified_ridge`. No reported number depends on how the two variances are split any more, so the case for it is stronger.
 

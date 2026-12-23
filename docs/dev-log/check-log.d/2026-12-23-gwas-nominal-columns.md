@@ -6,7 +6,7 @@ Make the nominal columns beside `genome_wide_p` equal those of plain `method = "
 
 ## Commands and results
 
-Targeted test files only, Julia 1.10.12, Linux (Totoro). The full suite and the docs build were not run.
+Targeted test files only, Julia 1.10.12, Linux (Totoro). These ran before the tie fix described below.
 
 | Check | Command | Result |
 | :--- | :--- | :--- |
@@ -18,6 +18,14 @@ Targeted test files only, Julia 1.10.12, Linux (Totoro). The full suite and the 
 | The threshold in R and in Julia on 2,997 random inputs, with ties and exact fits | `_gwas_lod_threshold` against R's `hs_gwas_lod_threshold()` | largest relative difference 3e-12; the same markers at or above it in all |
 
 `tools/r_oracle/gwas_cases.R` and then `tools/r_oracle/data_print.R` were run against R commit `03b7c546`. The after-task report lists what changed.
+
+## Full suites and the tie fix
+
+The first full run (Linux, DRAC) passed on Julia 1.10.10 and failed one check on 1.12.5. In a dataset of three records with a nearly exact fit, three equally associated markers had LOD scores that were rounding noise, and one of them missed the reported threshold. Tied markers (within a relative 1e-12) now all reach it when one of them does. The fixed test for this failed on the old code in both packages. After the fix the full suites gave 23,256 passed on Julia 1.10.10 and 23,288 on 1.12.5, with 0 failures, 0 errors and 6 tests that were already marked broken. `test_hs_gwas.jl` alone gave 2136 pass on Julia 1.10.12.
+
+The docs build passed locally before the tie fix, which changed no documentation page.
+
+A separate AI agent checked the tie rule: about 60,000 random inputs in R, 2,994 inputs compared between R and Julia, and about 655,000 thresholds on engine output, with no wrong selection. R and Julia differ on missing values in the inputs of this internal function, which the engine does not produce.
 
 ## What was wrong
 
