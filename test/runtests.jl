@@ -11429,6 +11429,7 @@ include("likelihood_helper_identity_regression.jl")
 # Hosted rounding regression, isolated from existing fixture namespaces.
 module HostedGenomicEndpointRoundoff
 include("wave4_genomic_endpoint_roundoff.jl")
+include("test_genomic_construction_fingerprint.jl")
 end
 
 # Hosted true-residual regression, isolated from existing fixture namespaces.

@@ -1677,12 +1677,13 @@ function _build_relinv_payload(spec::HSModelSpec, primary)
     provenance = if payload_source == "markers"
         (relationship_source = "markers", relationship_method = "vanraden1", allele_frequency_source = "sample", ridge = 0.01,
             scale_denominator = missing, relationship_scale = "K_lambda", id_order_fingerprint = missing,
-            marker_content_fingerprint = missing, kernel_fingerprint = missing, precision_fingerprint = missing)
+            marker_content_fingerprint = missing, kernel_fingerprint = missing, precision_fingerprint = missing,
+            construction_fingerprint = missing)
     elseif payload_source == "supplied_Ginv"
         (relationship_source = "supplied_Ginv", relationship_method = missing, allele_frequency_source = missing,
             ridge = missing, scale_denominator = missing, relationship_scale = "inverse_of_supplied_precision",
             id_order_fingerprint = missing, marker_content_fingerprint = missing, kernel_fingerprint = missing,
-            precision_fingerprint = missing)
+            precision_fingerprint = missing, construction_fingerprint = missing)
     else
         nothing
     end

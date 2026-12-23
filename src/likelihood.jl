@@ -1339,7 +1339,11 @@ function _genomic_endpoint_adjacent_improves(context, ratio, interior_ll, lower_
     return candidate.loglik > boundary.loglik
 end
 
-function _genomic_boundary_precheck(spec::AnimalModelSpec, provenance, kernel)
+# The digests of `Q` and `K` must match exactly. For a marker-built relationship they may instead
+# differ by rounding, for example when the digest was saved on another machine, but only if the
+# caller supplies the `markers` and `_genomic_matches_markers` passes. Without them it refuses.
+function _genomic_boundary_precheck(spec::AnimalModelSpec, provenance, kernel;
+                                    markers = nothing, marker_names = nothing)
     n = length(spec.y)
     p = size(spec.X, 2)
     spec.method == :REML || return (ok = false, reason = "non_reml_method")
@@ -1392,7 +1396,11 @@ function _genomic_boundary_precheck(spec::AnimalModelSpec, provenance, kernel)
     end
     _genomic_id_order_fingerprint(ids) == id_fingerprint ||
         return (ok = false, reason = "id_fingerprint_mismatch")
+    matches_markers() = source == "markers" && markers !== nothing &&
+        _genomic_matches_markers(provenance, kernel, Q, markers, ids, marker_names)
+    rebuilt = false # true once K and Q have both passed the tolerance check
     _genomic_matrix_fingerprint("Q_lambda", Q, ids) == precision_fingerprint ||
+        (rebuilt = matches_markers()) ||
         return (ok = false, reason = "precision_fingerprint_mismatch")
     K = nothing
     if source == "markers"
@@ -1409,7 +1417,8 @@ function _genomic_boundary_precheck(spec::AnimalModelSpec, provenance, kernel)
         kernel_fingerprint = provenance.kernel_fingerprint
         kernel_fingerprint isa AbstractString ||
             return (ok = false, reason = "invalid_genomic_provenance")
-        _genomic_matrix_fingerprint("K_lambda", K, ids) == kernel_fingerprint ||
+        rebuilt || _genomic_matrix_fingerprint("K_lambda", K, ids) == kernel_fingerprint ||
+            matches_markers() ||
             return (ok = false, reason = "kernel_fingerprint_mismatch")
         maximum(abs, Q * K - Matrix{Float64}(I, n, n)) <= 1e-8 ||
             return (ok = false, reason = "kernel_precision_mismatch")
@@ -1601,12 +1610,15 @@ function _fit_ai_reml_genomic_boundary_impl(
     spec::AnimalModelSpec;
     provenance,
     kernel = nothing,
+    markers = nothing,
+    marker_names = nothing,
     initial = (sigma_a2 = 1.0, sigma_e2 = 1.0),
     iterations::Integer = 100,
     tol::Real = 1e-8,
     em_warmup::Integer = 0,
 )
-    precheck = _genomic_boundary_precheck(spec, provenance, kernel)
+    precheck = _genomic_boundary_precheck(spec, provenance, kernel;
+                                          markers = markers, marker_names = marker_names)
     precheck.ok || return _genomic_boundary_unresolved(nothing, precheck.reason)
     ai = _fit_ai_reml_diagnostics(spec; initial = initial, iterations = iterations,
                                   tol = tol, em_warmup = em_warmup)
@@ -1699,6 +1711,8 @@ function _fit_ai_reml_genomic_boundary(
     spec::AnimalModelSpec;
     provenance,
     kernel = nothing,
+    markers = nothing,
+    marker_names = nothing,
     initial = (sigma_a2 = 1.0, sigma_e2 = 1.0),
     iterations::Integer = 100,
     tol::Real = 1e-8,
@@ -1706,7 +1720,8 @@ function _fit_ai_reml_genomic_boundary(
 )
     guarded = _genomic_boundary_numerical_guard(
         () -> _fit_ai_reml_genomic_boundary_impl(spec; provenance = provenance,
-            kernel = kernel, initial = initial, iterations = iterations,
+            kernel = kernel, markers = markers, marker_names = marker_names,
+            initial = initial, iterations = iterations,
             tol = tol, em_warmup = em_warmup),
         nothing, "numerical_factorization_failure")
     return guarded.result
