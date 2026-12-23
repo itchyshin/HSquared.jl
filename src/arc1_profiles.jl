@@ -2804,11 +2804,6 @@ function _arc1_loglik_for_components(context, components)
     return result.loglik, result.status
 end
 
-function _arc1_scaled_gradient(objective, z::AbstractVector)
-    gradient = _arc1_scaled_gradient_by_coordinate(objective, z)
-    return all(isfinite, gradient) ? gradient : fill(Inf, length(z))
-end
-
 function _arc1_scaled_gradient_by_coordinate(objective, z::AbstractVector)
     gradient = similar(Float64.(z))
     for i in eachindex(z)
@@ -4618,8 +4613,7 @@ function _arc1_raw_nuisance(context, target::Symbol, fixed_value::Float64, s0::F
     end
 end
 
-function _arc1_ratio_nuisance(context, target::Symbol, ratio::Float64,
-                              s0::Float64, diagnostic_sink = nothing)
+function _arc1_ratio_nuisance(context, target::Symbol, ratio::Float64, s0::Float64)
     ratio == 1 && return (loglik = -Inf, status = :singular_proposal,
                           nuisance_statuses = Any[:ratio_one_residual_zero])
     if target === :repeatability && ratio == 0
@@ -4644,7 +4638,6 @@ function _arc1_ratio_nuisance(context, target::Symbol, ratio::Float64,
     end
     unresolved_candidates = Float64[]
     allocation_budget_exhausted = false
-    allocation_gradient_extrema = (minimum = Inf, maximum = -Inf)
     function evaluate(u)
         u = Float64(u)
         haskey(cache, u) && return cache[u]
@@ -4758,8 +4751,7 @@ function _arc1_profile_at_uncached(state::_Arc1ProfileState, target::Symbol, val
         v3_evidence_sink = nothing)
     _arc1_validate_profile_method_version(state.method_version)
     if target in (:heritability, :repeatability)
-        result = _arc1_ratio_nuisance(state.context, target, value, state.s0,
-                                      state.nuisance_statuses)
+        result = _arc1_ratio_nuisance(state.context, target, value, state.s0)
         return merge(result, (; method_version = state.method_version))
     end
     return _arc1_raw_nuisance(state.context, target, value, state.s0;
