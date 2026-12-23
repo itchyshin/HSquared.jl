@@ -1,6 +1,6 @@
 # Experimental automatic genetic FA rank selection
 
-Status: experimental Julia route. The tests in this tree exercise its mechanics. No selection-reliability or coverage study exists, and ordinary optimizer-driven K1 selection is untested. This note covers the Julia engine only; no R syntax for this route is on the R package main branch, so none is shown. Public covered count remains seven.
+Status: experimental Julia route. The tests in this tree exercise its mechanics. No selection-reliability or coverage study exists, and no test in this tree shows an ordinary optimizer-driven K1 selection. This note covers the Julia engine only; no R syntax for this route is on the R package main branch, so none is shown. Public covered count remains seven.
 
 This comparison asks whether four traits are better described by separate genetic variances or by those variances plus one shared genetic factor. It compares K0 and K1 on the same observations. K0 still estimates a genetic variance for each trait. K counts shared factors; positive uniqueness variances keep the full genetic covariance matrix of full rank.
 
@@ -23,7 +23,7 @@ Both candidates need an eligible converged fit. If either lacks one after the bo
 
 ## What was seen on small data
 
-In a check of 6 small simulated datasets, the call above (no `optimizer_policy`) returned `:unavailable` every time, while `optimizer_policy="arc1_v1"` and `optimizer_policy="arc1_v2"` each returned a selection. This was a one-off check, not a study. Its script and data are not in this tree. Do not read the default call as a working selector on small data.
+In a check of 6 small simulated datasets, the call above (no `optimizer_policy`) returned `:unavailable` every time, while `optimizer_policy="arc1_v1"` and `optimizer_policy="arc1_v2"` each returned a selection. This was a one-off check, not a study. Its script and data are not in this tree. It does not show that the Arc1 policies always return a selection; earlier development runs included failures (see the [Arc1 usage note](arc1-experimental-usage.md)). Do not read the default call as a working selector on small data.
 
 ## Iteration budget
 
@@ -35,7 +35,7 @@ Both candidate-summary rows remain visible, including refused or unattempted can
 
 The uniqueness floor is 1e-4 in each trait's squared units, so changes in trait units can affect the admissible candidates. Near-floor and start-sensitivity flags are visible. The score is an experimental comparison rule for this singular covariance family. It does not give a probability that a biological rank is true. Fit uncertainty is conditional on the selected rank; selection reliability and selection-adjusted interval coverage require separate evidence.
 
-The retained ordinary optimizer fixtures select K0. Selected-K1 fit construction has controlled witnesses built around eligible K1 fits; an ordinary optimizer-driven K1 selection has not been demonstrated. This execution gap is distinct from rank-recovery or reliability studies, which remain separate work.
+The retained ordinary optimizer fixtures select K0. Selected-K1 fit construction has controlled witnesses built around eligible K1 fits; an ordinary optimizer-driven K1 selection is not demonstrated by a test in this tree. This execution gap is distinct from rank-recovery or reliability studies, which remain separate work.
 
 ## Separate Arc1 optimizer policy
 
