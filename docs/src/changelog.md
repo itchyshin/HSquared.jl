@@ -3,7 +3,8 @@
 ## Unreleased
 
 - New, experimental and opt-in: the Arc 1 functions. `select_fa_rank()` compares no shared genetic
-  factor with one shared genetic factor for four traits. `arc1_profile_repeatability()` and
+  factor with one shared genetic factor for four traits; you must name its `optimizer_policy`,
+  `"arc1_v1"` or `"arc1_v2"`. `arc1_profile_repeatability()` and
   `arc1_confint()` give profile intervals for a repeatability model. `arc1_bootstrap()` gives
   bootstrap intervals that repeat the whole selection. No default fit changes. How often the selector
   is right and whether the intervals cover are unknown.

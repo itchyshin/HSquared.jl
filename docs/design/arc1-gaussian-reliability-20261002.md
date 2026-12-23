@@ -4,7 +4,7 @@ This document records the programme and evidence contract for the Arc 1 study pl
 
 ## Objective
 
-Establish reliable ordinary FA fitting, evaluate automatic K0/K1 selection, and validate Gaussian uncertainty through the Julia and R twins. New optimizer behavior is opt-in through `optimizer_policy="arc1_v1"`; omitting it preserves the existing expert-controlled/default policy. The capability remains experimental unless a separate promotion decision follows adequate evidence.
+Establish reliable ordinary FA fitting, evaluate automatic K0/K1 selection, and validate Gaussian uncertainty through the Julia and R twins. New optimizer behavior is opt-in through `optimizer_policy="arc1_v1"`; `fit_multivariate_reml` without it keeps the existing fit, and `select_fa_rank` without a policy is refused (amended 2026-12-23). The capability remains experimental unless a separate promotion decision follows adequate evidence.
 
 ## Frozen model and algorithm
 
@@ -34,7 +34,7 @@ Compute is planned for Totoro with four workers × four Julia threads and BLAS o
 
 ## Profile search contract for implementation
 
-The initial v1 contract below remains the default and preserves its stated numerical meaning. The v2, v3 and v4 routes below are opt-in proposals. No study is admitted by this document.
+The v1 contract below is the only profile method in the code and keeps its stated numerical meaning. The v2, v3 and v4 routes at the end of this document were opt-in proposals. They were retired by the owner on 2026-12-23 and removed from the code; their sections are kept as a record only. No study is admitted by this document.
 
 This is the candidate algorithm. Its numerical resolution and statistical calibration still require evidence. Method version: `arc1_profile_v1`; confidence level 0.95; likelihood-ratio cutoff `3.841458820694124`. Let `s0` be the ordinary least-squares residual sum of squares divided by the residual degrees of freedom.
 
@@ -159,7 +159,7 @@ Keep public loglik, max_valid_loglik, profile-cache likelihoods, likelihood-rati
 
 Regressions must preserve full maximum propagation to all five targets and unchanged behavior outside the exact centering condition. No extra starts, retries, probes, budgets or relaxed criteria are specified. The effect on real profile formation needs a separately bounded replay after source review.
 
-### Explicit profile v2 refinement contract
+### Explicit profile v2 refinement contract (retired 2026-12-23, not in the code)
 
 Preserve the v1 algorithm above, its default selection and all v1 artifacts. Add an explicit `arc1_profile_v2` request with the bounded `positive_bound_refine_v1` rule below. A v1 request must never execute or report v2. Public Julia uses `method="arc1_profile_v1"` by default. Carry the selected version through profile state and every result. A future v2 study must request v2 explicitly under a new method and source freeze. No study is admitted by this decision.
 
@@ -175,13 +175,13 @@ Retain the original failed candidate and certificate unchanged. Older low termin
 
 Required verification includes native records, shared-budget and no-chain cases, superior history at every producer/probe stage, final derivative/likelihood refusals, centered/full separation, unchanged v1 behavior and explicit Julia/R method identity. Source review precedes a bounded engineering replay. The likelihood, estimands, LR cutoff, floors, starts, numerical thresholds, scientific denominators, formation/coverage criteria, seed allocation and confirmation size remain unchanged.
 
-### Explicit profile v3 corner contract
+### Explicit profile v3 corner contract (retired 2026-12-23, not in the code)
 
 The v3 route adds one opt-in route to v2: a physical zero-component certificate when its single permitted continuation reaches the second genetic lower rail. Scope is residual target index 3 at fixed positive Ve in the existing exact centering context. Defaults, v1/v2 semantics, budgets, thresholds, seeds and scientific criteria remain unchanged. No study is admitted.
 
 Require genuine native eligibility and exact method identity; preserve both negative native convergence flags. Independently evaluate the exact corner, terminal and existing intersection. Check both physical component derivatives and marginal/joint forward differences using explicit multiplication. Preserve every full and correctly tagged centered historical maximum, including before later failures. The certificate resolves only its own candidate; competing unresolved evidence and the unrestricted point-fit guard remain authoritative.
 
-### Profile-v4 certified shared co-winners (proposal)
+### Profile-v4 certified shared co-winners (retired 2026-12-23, not in the code)
 
 The problem addressed is an order-dependent refusal among records that represent one accepted exact-zero solution at fixed residual variance. The proposed amendment permits an additional shared exact-zero face or exact-zero intersection record to be exempted from the unresolved-competitor rule only when its exact source identity matches a certificate from the corresponding production exact-zero result for the same target and `Ve`; that exact-zero search converged with an accepted status; the record and certificate carry finite centered log likelihoods that agree within absolute `1e-8` with zero relative tolerance; the certificate's score is within the existing absolute `1e-8` likelihood tolerance of the best comparison at that `Ve`; and the centering tag matches `Ve` exactly.
 
