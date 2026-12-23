@@ -84,6 +84,7 @@ None added. Arc 1 stays experimental and opt-in. No status word changed and the 
 - Two traits that nearly add up to a third are refused a little more often than before.
 - A constant such as 0.1 or 1/3 is refused, but with a message about small units. The usage note warns about this.
 - One far point can withhold a whole interval. `arc1_profile_v4` still refuses some residual-variance intervals that `arc1_profile_v1` forms, and its status can change with the units of `y`.
+- In a variance profile, when the best value of another variance is at or very near zero, the reported log-likelihood can be too low by up to 3.2e-8 and still be `ok`. This is above the 1e-8 comparison tolerance, and the new checks do not catch it. The original code did the same. The figure is the largest observed, not a proved maximum.
 - No check proves that an optimum is global. In forced searches of the heritability and repeatability profile, 14 of 1,872 cases (strip at one end) and 183 of 1,920 (strip placed at random) were still wrong and reported as `ok`. No unforced search was.
 - By reading only: after a boundary restart, a better point left behind would not be reported under `arc1_v1`. A search of 50 restarts found no case.
 - Without `optimizer_policy`, `select_fa_rank` has none of the new checks and returned no answer on 6 of 6 small datasets.
