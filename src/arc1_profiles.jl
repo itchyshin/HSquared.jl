@@ -332,6 +332,61 @@ function _arc1_validate_profile_method_version(method_version::Symbol)
     return method_version
 end
 
+# Orthonormal basis of the transformed design, built once per context.
+#
+# Write H = Q R with Q'Q = I. Q spans the same column space as H, so the
+# weighted residual quadratic is the same for both, and
+#     log|H'WH| = log|Q'WQ| + 2 log|det R|,
+# hence  loglik_H(theta) = loglik_Q(theta) - log|det R|  for every theta, and
+# beta_H = R^-1 beta_Q. The likelihood kernel works with Q, where Q'WQ is as
+# well conditioned as W itself, and adds the constant, so a recoding of X that
+# leaves its column space unchanged (an uncentred polynomial, another level
+# coding) no longer breaks the Cholesky factor of H'WH.
+#
+# Order matters. The exact zero difference block is formed first (in the
+# context); when it is all zero only the upper block is factorized, so the
+# lower block of Q stays exactly zero as fixed-Ve centring requires.
+#
+# The constant is 0.5 log det(H'H). When the exact rational determinant is
+# available it is used, so that the reported likelihood and the v4 tail bound,
+# which uses the same exact determinant, share one constant.
+function _arc1_profile_orthonormal_design(H::Matrix{Float64}, m::Int, design_data)
+    p = size(H, 2)
+    none = (design = nothing, triangular = nothing, logabsdet = 0.0)
+    all(isfinite, H) || return none
+    lower_zero = size(H, 1) == 2m && all(iszero, view(H, (m + 1):(2m), :))
+    block = lower_zero ? H[1:m, :] : H
+    size(block, 1) >= p || return none
+    factor = qr(block)
+    R = Matrix{Float64}(factor.R)
+    all(x -> isfinite(x) && x != 0, diag(R)) || return none
+    Q = Matrix{Float64}(factor.Q)[:, 1:p]
+    all(isfinite, Q) || return none
+    design = lower_zero ? vcat(Q, zeros(size(H, 1) - m, p)) : Q
+    logabsdet = if design_data.status === :ok
+        setprecision(BigFloat, 256) do
+            Float64(log(BigFloat(design_data.determinant)) / 2)
+        end
+    else
+        sum(x -> log(abs(x)), diag(R))
+    end
+    isfinite(logabsdet) || return none
+    return (design = design, triangular = UpperTriangular(R), logabsdet = logabsdet)
+end
+
+# The kernel uses the orthonormal design only when it was built from the very
+# array now stored as `transformed_design`; a context whose design was replaced
+# by hand falls back to that design with no constant.
+function _arc1_profile_kernel_design(context)
+    if hasproperty(context, :orthonormal_design) && context.orthonormal_design !== nothing &&
+       hasproperty(context, :orthonormal_source) &&
+       context.orthonormal_source === context.transformed_design
+        return (design = context.orthonormal_design, triangular = context.design_triangular,
+            logabsdet = context.design_logabsdet)
+    end
+    return (design = context.transformed_design, triangular = nothing, logabsdet = 0.0)
+end
+
 function _arc1_profile_context(y::AbstractVector, X::AbstractMatrix,
                                Z::AbstractMatrix, Ainv::AbstractMatrix)
     yv, Xs = _likelihood_design(y, X; method = :REML)
@@ -373,10 +428,32 @@ function _arc1_profile_context(y::AbstractVector, X::AbstractMatrix,
     end
     transform = vcat(eig.vectors' * pair_transform[1:m, :],
                      pair_transform[(m + 1):(2m), :])
-    baseline_beta = qr(Matrix{Float64}(Xs)) \ Vector{Float64}(yv)
-    H = transform * Matrix{Float64}(Xs)
-    z = transform * (Vector{Float64}(yv) - Matrix{Float64}(Xs) * baseline_beta)
+    Xd = Matrix{Float64}(Xs)
+    yd = Vector{Float64}(yv)
+    baseline_beta = qr(Xd) \ yd
+    # Form the paired sum and difference rows by adding or subtracting the two
+    # records first. Two equal design rows then give an exact zero difference
+    # on every platform. The product `transform * X` does not: with fused
+    # multiply-add, a*x - round(a*x) leaves about 1e-17, which switched the
+    # fixed-Ve centring off for any covariate that is constant within animal.
+    X_sum = Matrix{Float64}(undef, m, p)
+    X_difference = Matrix{Float64}(undef, m, p)
+    y_sum = Vector{Float64}(undef, m)
+    y_difference = Vector{Float64}(undef, m)
+    for (j, animal) in pairs(observed_animals)
+        rows = findall(!iszero, view(Zd, :, animal))
+        for k in 1:p
+            X_sum[j, k] = (Xd[rows[1], k] + Xd[rows[2], k]) * inv(sqrt(2.0))
+            X_difference[j, k] = (Xd[rows[1], k] - Xd[rows[2], k]) * inv(sqrt(2.0))
+        end
+        y_sum[j] = (yd[rows[1]] + yd[rows[2]]) * inv(sqrt(2.0))
+        y_difference[j] = (yd[rows[1]] - yd[rows[2]]) * inv(sqrt(2.0))
+    end
+    H = vcat(eig.vectors' * X_sum, X_difference)
+    z = vcat(eig.vectors' * (y_sum - X_sum * baseline_beta),
+             y_difference - X_difference * baseline_beta)
     profile_v4_design_data = _arc1_profile_v4_design_certificate_data(H)
+    orthonormal = _arc1_profile_orthonormal_design(H, m, profile_v4_design_data)
     convention = loglik_convention_fields(LOGLIK_CONVENTION_OMIT_2PI, n, p)
     return merge((
         y = Vector{Float64}(yv),
@@ -388,6 +465,10 @@ function _arc1_profile_context(y::AbstractVector, X::AbstractMatrix,
         transform = transform,
         transformed_response = z,
         transformed_design = H,
+        orthonormal_design = orthonormal.design,
+        orthonormal_source = H,
+        design_triangular = orthonormal.triangular,
+        design_logabsdet = orthonormal.logabsdet,
         profile_v4_design_data,
         baseline_beta = Vector{Float64}(baseline_beta),
         nobs = n,
@@ -431,16 +512,18 @@ function _arc1_profile_reml(context, sigma_a2::Real,
             return _arc1_profile_result(context, -Inf, :singular_proposal,
                                         fill(NaN, context.nfixed), components...)
         w = 1.0 ./ v
-        H, z = context.transformed_design, context.transformed_response
+        kernel = _arc1_profile_kernel_design(context)
+        H, z = kernel.design, context.transformed_response
         M = Symmetric(H' * (w .* H))
         FM = cholesky(M; check = true)
         delta = FM \ (H' * (w .* z))
-        beta = context.baseline_beta + delta
+        beta = context.baseline_beta +
+            (kernel.triangular === nothing ? delta : kernel.triangular \ delta)
         residual = z - H * delta
         q = dot(residual, w .* residual)
         logdet_v = sum(log, v)
         logdet_m = 2sum(log, diag(FM.L))
-        loglik = -0.5 * (logdet_v + logdet_m + q)
+        loglik = -0.5 * (logdet_v + logdet_m + q) - kernel.logabsdet
         isfinite(loglik) ||
             return _arc1_profile_result(context, -Inf, :singular_proposal,
                                         fill(NaN, context.nfixed), components...)
@@ -1755,7 +1838,8 @@ function _arc1_profile_centered_loglik(context, components::AbstractVector)
         all(x -> isfinite(x) && x > 0, v) ||
             return (loglik = -Inf, status = :singular_proposal)
         w = 1.0 ./ v
-        H = view(context.transformed_design, 1:m, :)
+        kernel = _arc1_profile_kernel_design(context)
+        H = view(kernel.design, 1:m, :)
         z = view(context.transformed_response, 1:m)
         FM = cholesky(Symmetric(H' * (w .* H)); check = true)
         delta = FM \ (H' * (w .* z))
@@ -1763,7 +1847,7 @@ function _arc1_profile_centered_loglik(context, components::AbstractVector)
         q = dot(residual, w .* residual)
         logdet_v_sum = sum(log, v)
         logdet_m = 2sum(log, diag(FM.L))
-        loglik = -0.5 * (logdet_v_sum + logdet_m + q)
+        loglik = -0.5 * (logdet_v_sum + logdet_m + q) - kernel.logabsdet
         return isfinite(loglik) ? (loglik = loglik, status = :ok) :
                (loglik = -Inf, status = :singular_proposal)
     catch err
@@ -1807,7 +1891,7 @@ function _arc1_profile_objective_gradient(context, components::AbstractVector;
     v = vcat(2components[1] .* context.animal_eigenvalues .+
              2components[2] .+ components[3], fill(Float64(components[3]), m))
     w = 1.0 ./ v
-    H, z = context.transformed_design, context.transformed_response
+    H, z = _arc1_profile_kernel_design(context).design, context.transformed_response
     M = Symmetric(H' * (w .* H))
     FM = cholesky(M; check = true)
     delta = FM \ (H' * (w .* z))
@@ -1844,7 +1928,7 @@ function _arc1_profile_scale(context, proportions::Tuple)
     all(x -> isfinite(x) && x > 0, h) ||
         throw(ArgumentError("Arc1 unit-proportion covariance is singular"))
     w = 1.0 ./ h
-    H, z = context.transformed_design, context.transformed_response
+    H, z = _arc1_profile_kernel_design(context).design, context.transformed_response
     Fm = cholesky(Symmetric(H' * (w .* H)); check = true)
     delta = Fm \ (H' * (w .* z))
     residual = z - H * delta
