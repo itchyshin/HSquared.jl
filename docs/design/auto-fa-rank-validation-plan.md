@@ -1,6 +1,6 @@
 # Automatic genetic FA-rank validation plan
 
-Status: predeclared plan for later implementation and validation, 2026-10-01. This design arc executes no fits, simulations, benchmark or campaign. [Contract](auto-fa-rank-contract.md) defines the proposed T4 complete-response pedigree Gaussian comparison. The frozen fixed-rank 200-seed campaign remains untouched.
+Status: predeclared plan for later implementation and validation, 2026-10-01. An experimental implementation with unit tests now exists; the validation below has not been run. This design arc executes no fits, simulations, benchmark or campaign. [Contract](auto-fa-rank-contract.md) defines the proposed T4 complete-response pedigree Gaussian comparison. The frozen fixed-rank 200-seed campaign remains untouched.
 
 ## Acceptance ladder
 
