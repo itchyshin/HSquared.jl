@@ -180,13 +180,17 @@ _arc1_fixfa_select(Y, ped, policy; kwargs...) = HSquared._arc1_select_fa_rank(
             tiny = _arc1_fixfa_select(1e-3 .* Y, ped, policy)
             @test tiny.selection_status == :unsupported_input
             @test tiny.selected_fit === nothing
-            @test isempty(tiny.attempts)
+            # The schedule is declared (so the refusal carries the same
+            # provenance as a fit) but no start is run.
+            @test !any(a -> a.attempted, tiny.attempts)
             @test occursin("units", tiny.reason) && occursin("Rescale", tiny.reason)
             @test occursin("floor", tiny.reason)
             @test_throws ArgumentError fit_multivariate_reml(1e-3 .* Y, X, Z, ped;
                 optimizer_policy = policy, genetic_structure = :factor_analytic, rank = 1)
         end
         @test HSquared._arc1_fa_unit_refusal(fill(0.1001, 4), 1:4) === nothing
+        @test occursin("constant", HSquared._arc1_fa_unit_refusal([1.0, 0.0, 1.0, 1.0], ["a", "b", "c", "d"]))
+        @test occursin("\"b\"", HSquared._arc1_fa_unit_refusal([1.0, NaN, 1.0, 1.0], ["a", "b", "c", "d"]))
         @test HSquared._arc1_fa_unit_refusal([1.0, 0.0999, 1.0, 1.0], ["a", "b", "c", "d"]) isa String
     end
 
@@ -378,5 +382,186 @@ _arc1_fixfa_select(Y, ped, policy; kwargs...) = HSquared._arc1_select_fa_rank(
         above = HSquared._arc1_fa_v2_accuracy_check(-1.0, -1.0, zeros(3),
             fill(nextfloat(HSquared._ARC1_FA_NUMERICAL_GRADIENT_TOL), 3), zeros(3), true)
         @test exact.passed && !above.passed
+    end
+end
+
+# Second dataset for the checker's findings on the first round of fixes: the
+# same pedigree, moderate heritabilities, one trait whose K1 optimum has a
+# uniqueness on the floor and a nearly singular residual covariance.
+const _ARC1_FIXFA_G1S3 = [
+    1.6967546830 3.3959452699 2.9002864951 3.6384003367
+    -1.3216691100 0.0926136874 2.9636498580 2.6548323031
+    3.3923962171 3.3278245328 4.1672544323 4.3913957180
+    -0.6911560340 2.0103770195 2.7210702390 3.3540315682
+    0.8646364011 0.8775319586 3.4809835306 5.4074242953
+    -0.0502262955 1.8257996259 3.9148856608 4.0886646883
+    1.1813542439 1.1397004949 4.4915330128 5.0628827590
+    1.5041288975 1.4816831655 1.8045864964 3.8770311414
+    1.6862180260 4.1443322091 4.1981724883 4.1638729854
+    3.1233726172 2.5732531780 3.5339292491 2.4453681043
+    1.8910341235 2.1526113198 3.5832978386 3.8757610223
+    -0.1863705483 1.0707851925 2.6227486279 4.0265725411
+    0.7905029528 3.1317329319 3.1956433985 4.7515507377
+    1.8265264609 2.9153805442 2.8191049261 4.4659920980
+    0.2518701960 0.5769291921 3.1732884240 3.7689814653
+    -0.9473270702 1.0182950004 2.8764823659 2.2392190110
+    -0.6376143777 0.1964142099 2.0576166310 3.6556728199
+    3.3483491734 3.2809146370 2.8107702851 6.1520444446
+    0.2657062323 2.0618480421 3.8894395738 4.2389738962
+    1.1511444307 1.5076863888 3.3412448048 4.0627724428
+    1.7413319183 3.0118245607 2.8805877809 4.1299424791
+    -1.2659231540 0.4128167672 1.3006381151 3.9153761290
+    1.0047238617 2.5418672082 3.7500292063 4.5655732535
+    0.6591758813 2.1072478437 3.3541963979 5.0125571224
+    0.4699170252 0.7390499911 2.9753762956 1.7078830110
+    1.8031409237 1.7381744696 3.7024900181 3.8844183555
+    -0.6446290856 0.4956162339 2.7559422447 1.9116886544
+    2.2857885810 1.3204310455 4.5457632664 4.3047523805
+    1.7711328455 1.8353098954 3.3515319890 3.0899434885
+    2.0698175798 1.3422009764 3.6167689618 4.5057381578
+    2.1984104535 3.7061403447 3.1896869075 4.2768311653
+    -1.3561526581 0.9033888659 1.6735784458 2.5143616116
+    1.0013651051 2.0822259124 2.1574211592 3.7922647388
+    0.2769551399 3.0555154800 3.6260550665 4.5327657738
+    0.9109594010 1.1160105734 1.7326330943 3.6933872577
+    0.5561451927 4.5780662609 4.8652941395 5.5011866228
+    0.5594685287 1.5294957174 3.2404620931 3.7493186657
+    2.0051460374 3.1627492725 2.9891404712 3.8948189442
+    0.8860311485 0.7719591370 3.5348385615 4.5625332720
+    1.6885433247 0.5107561409 3.9164448212 3.9215497429
+]
+
+@testset "Arc 1 FA review fixes, second round" begin
+    ped = _arc1_fixfa_pedigree()
+    W = _ARC1_FIXFA_G1S3
+    n = size(W, 1)
+    X = ones(n, 1)
+    Z = Matrix{Float64}(I, n, n)
+    labels = ["a", "b", "c", "d"]
+    # Jacobian of a common rescaling c: loglik(cY) = loglik(Y) - (n - p) * 4 log(c).
+    shift(c) = (n - 1) * 4 * log(c)
+
+    @testset "B2: a constant trait is refused by name" begin
+        for policy in ("arc1_v1", "arc1_v2"), (trait, value) in ((2, 2.5), (4, 7.0), (2, 0.0))
+            flat = copy(W)
+            flat[:, trait] .= value
+            refused = _arc1_fixfa_select(flat, ped, policy; traits = labels)
+            @test refused.selection_status == :unsupported_input
+            @test refused.selected_fit === nothing
+            @test occursin("constant", refused.reason)
+            @test occursin(repr(labels[trait]), refused.reason)
+            @test !any(a -> a.attempted, refused.attempts)
+        end
+        flat = copy(W)
+        flat[:, 2] .= 2.5
+        @test_throws ArgumentError fit_multivariate_reml(flat, X, Z, ped;
+            optimizer_policy = "arc1_v2", genetic_structure = :factor_analytic, rank = 1)
+    end
+
+    @testset "B3: a refusal for units carries the provenance a bootstrap checks" begin
+        small = copy(W)
+        small[:, 3] .*= 0.25 # variance about 0.03, below the 0.1 limit
+        for policy in ("arc1_v1", "arc1_v2")
+            refused = _arc1_fixfa_select(small, ped, policy; ids = ped.ids, traits = labels)
+            @test refused.selection_status == :unsupported_input
+            @test occursin("Rescale", refused.reason)
+            @test HSquared._arc1_bootstrap_policy_ok(refused; policy)
+            @test refused.design_fingerprint ==
+                HSquared._arc1_bootstrap_design_fingerprint(small, X, Z, labels, ped.ids)
+            @test refused.relationship_fingerprint isa String
+            @test refused.starts_attempted == 0
+        end
+    end
+
+    c1 = _arc1_fixfa_context(W, ped)
+    _, w0, w1 = HSquared._fa_rank_starts(c1)
+
+    @testset "A2: a start on the singular residual boundary is restarted from the interior" begin
+        fits = Dict((policy, name) => HSquared._arc1_fa_bfgs(c1.spectral, start, 1;
+            optimizer_policy = policy)
+            for policy in ("arc1_v1", "arc1_v2"), (name, start) in ((:default, w0), (:balanced, w1)))
+        best = maximum(f.loglik for f in values(fits) if f.accepted)
+        for policy in ("arc1_v1", "arc1_v2")
+            fit = fits[(policy, :balanced)]
+            @test fit.accepted
+            @test fit.boundary_restart.attempted && fit.boundary_restart.residual
+            @test fit.boundary_check.residual_score_min_eigenvalue >= -HSquared._ARC1_FA_BOUNDARY_TOL
+            @test fit.loglik ≈ best atol = 1e-6
+            # The point it was restarted from is a false optimum: gradient
+            # zero, likelihood lower, residual score indefinite.
+            stuck = fit.boundary_restart.origin .* fit.optimizer_coordinate_scale
+            value = HSquared._arc1_fa_policy_objective_gradient(c1.spectral, stuck, 1, "arc1_v2")
+            check = HSquared._arc1_fa_boundary_check(c1.spectral, stuck, 1, value)
+            @test value.loglik < best - 1e-2
+            @test check.residual_score_min_eigenvalue < -HSquared._ARC1_FA_BOUNDARY_TOL
+        end
+        @test fits[("arc1_v2", :default)].accepted
+        @test fits[("arc1_v2", :default)].loglik ≈ best atol = 1e-6
+        # No certified fit of either policy sits below the best one.
+        @test all(f -> !f.accepted || f.loglik >= best - 1e-6, values(fits))
+        # The lift is along the directions in which the likelihood rises.
+        @test HSquared._arc1_fa_residual_lift(ones(4), zeros(10), Matrix{Float64}(I, 4, 4)) === nothing
+        lifted = HSquared._arc1_fa_residual_lift([1.0, 2.0, 1.0, 1.0],
+            HSquared._cov_to_chol_params(Matrix(Diagonal([1.0, 4.0, 1.0, 1e-20])), 4),
+            Matrix(Diagonal([0.0, 0.0, 0.0, -1.0])))
+        @test HSquared._chol_params_to_cov(lifted, 4) ≈ Matrix(Diagonal([1.0, 4.0, 1.0, 0.1]))
+    end
+
+    @testset "A3: arc1_v1 certifies an optimum whose uniqueness is the floor" begin
+        ped63 = ped
+        c63 = _arc1_fixfa_context(_ARC1_FIXFA_Y63, ped63)
+        p0, f0, f1 = HSquared._fa_rank_starts(c63)
+        eta_min = log(HSquared._ARC1_FA_V1_MIN_EXCESS_FRACTION * HSquared.FA_UNIQUENESS_FLOOR)
+        @test eta_min ≈ log(1e-16)
+        v2 = HSquared._arc1_fa_bfgs(c63.spectral, f0, 1; optimizer_policy = "arc1_v2")
+        @test v2.accepted
+        for start in (f0, f1)
+            fit = HSquared._arc1_fa_bfgs(c63.spectral, start, 1)
+            @test fit.accepted
+            @test fit.numerical_gradient_status == :ok
+            @test !isempty(fit.floor_projection)
+            @test all(fit.phat[4 .+ fit.floor_projection] .== eta_min)
+            @test all(fit.phat[5:8] .>= eta_min)
+            # On the floor the likelihood does not rise when the uniqueness is raised.
+            @test all(fit.boundary_check.uniqueness_scores[fit.floor_projection] .>= 0)
+            # Same optimum as the policy that has no such domain edge.
+            @test fit.loglik ≈ v2.loglik atol = 1e-6
+        end
+        k0 = [HSquared._arc1_fa_bfgs(c63.spectral, s.params, 0)
+              for s in HSquared._arc1_k0_start_schedule(c63, p0)]
+        @test all(f -> f.accepted, k0)
+        @test maximum(f.loglik for f in k0) - minimum(f.loglik for f in k0) <= 1e-6
+        # arc1_v2 has no domain edge and is not moved.
+        @test isempty(v2.floor_projection)
+    end
+
+    @testset "B4: the same data give the same answer in other units and trait order" begin
+        base = Dict(policy => _arc1_fixfa_select(W, ped, policy) for policy in ("arc1_v1", "arc1_v2"))
+        for policy in ("arc1_v1", "arc1_v2")
+            @test base[policy].selection_status == :selected
+            @test base[policy].selected_rank == 1
+        end
+        @test base["arc1_v1"].candidate_summary[2].loglik ≈
+            base["arc1_v2"].candidate_summary[2].loglik atol = 1e-6
+        order = [3, 1, 4, 2]
+        for (policy, data, offset, columns) in (("arc1_v2", 30 .* W, shift(30), 1:4),
+                                                ("arc1_v1", W[:, order], 0.0, order))
+            other = _arc1_fixfa_select(data, ped, policy)
+            @test other.selection_status == :selected
+            @test other.selected_rank == 1
+            @test other.candidate_summary[2].loglik + offset ≈
+                base[policy].candidate_summary[2].loglik atol = 5e-3
+            @test other.selected_fit.heritability ≈
+                base[policy].selected_fit.heritability[columns] atol = 2e-3
+        end
+        # Direct K1 starts in units 3 and 30 times larger reach the same optimum.
+        for scale in (3.0, 30.0), policy in ("arc1_v1", "arc1_v2")
+            cs = _arc1_fixfa_context(scale .* W, ped)
+            _, s0, s1 = HSquared._fa_rank_starts(cs)
+            fits = [HSquared._arc1_fa_bfgs(cs.spectral, s, 1; optimizer_policy = policy) for s in (s0, s1)]
+            @test any(f -> f.accepted, fits)
+            @test all(f -> !f.accepted || isapprox(f.loglik + shift(scale),
+                base[policy].candidate_summary[2].loglik; atol = 5e-3), fits)
+        end
     end
 end
