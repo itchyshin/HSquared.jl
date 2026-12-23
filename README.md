@@ -426,14 +426,12 @@ info.rows
 All rows currently report `execution_available == false` and
 `status == :planned`. This is a status surface, not runtime GPU probing.
 
-The high-level modelling surface is still planned:
+The high-level interface takes a formula and a table (experimental):
 
 ```julia
 using HSquared
 
-fit = hsquared(
-    # planned formula interface
-)
+fit = hsquared(@hs(y ~ sex + animal(1 | id, pedigree = ped)), dat)
 ```
 
 For lower-level bridge-shaped engine work, the direct payload target is

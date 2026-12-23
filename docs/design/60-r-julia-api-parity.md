@@ -64,7 +64,7 @@ Rscript tools/r_oracle/manifest.R             # lists the files that must exist
 Rscript tools/r_oracle/ledger.R               # needs Julia only to read names(HSquared)
 ```
 
-`HSQUARED_R_REPO` sets the R checkout (required). All files must come from one R commit; `manifest.R` stops if they do not.
+`HSQUARED_R_REPO` sets the R checkout (required). The `fit/` and `design/` files must come from one R commit; `manifest.R` stops if they do not. Some other files (`route/`, `case_*`, `gwas_cases.json`) record `c6a31bbb`; its files are identical to those at `0df2ffd1`.
 
 ## Things to know before using the answers
 

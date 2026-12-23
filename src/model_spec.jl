@@ -252,7 +252,7 @@ function _prep_columns(pairs)
         v isa AbstractVector || _stop("`data` column `", k, "` must be a vector.")
         length(v) == n || _stop("`data` columns must all have the same length.")
         narrow = isconcretetype(nonmissingtype(eltype(v))) ? v : identity.(v)
-        cols[k] = _kind(narrow) === :other ? _UnusableColumn(eltype(narrow)) : _norm_col(narrow)
+        cols[k] = (_kind(narrow) === :other || (_kind(narrow) === :integer && any(>(typemax(Int)), skipmissing(narrow)))) ? _UnusableColumn(eltype(narrow)) : _norm_col(narrow)
     end
     return _Columns(cols), n
 end

@@ -117,6 +117,8 @@ end
     only = hs_control(; engine = "validate")
     r = hsquared(@hs(y ~ relmat(1 | id, K = K)), (; id = Float64.(n16), y = 1.0:6.0); control = only).random
     @test r[first(keys(r))].values == string.(n16)
+    @test HSMatrix([1.0 0.0; 0.0 1.0]; rownames = [1.0, 1234567890123401.0]).rownames == ["1", "1234567890123401"]
+    @test_throws HSquaredError HSquared._as_character(Any[1.0e15, 1.0e15 + 1])
     e = try hsquared(@hs(y ~ relmat(1 | id, K = K)), (; id = [missing; string.(n16[2:6])], y = 1.0:6.0); control = only) catch err; err end
     @test e isa HSquaredError && occursin("cannot contain missing", e.message)
     # an integer id column with decimal parent columns, as other software writes them when parents are missing
@@ -138,7 +140,7 @@ end
 
 @testset "a column the model does not use may have any type" begin
     p6 = (id = string.(1:6), sire = [missing, missing, "1", "1", "3", "3"], dam = [missing, missing, "2", "2", "4", "4"])
-    d6 = (id = string.(1:6), y = [1.0, 3.0, 2.0, 5.0, 4.0, 6.0], z = Any[1, 2, 3, 4, 5, 7], when = fill(HSquared, 6))
+    d6 = (id = string.(1:6), y = [1.0, 3.0, 2.0, 5.0, 4.0, 6.0], z = Any[1, 2, 3, 4, 5, 7], when = fill(HSquared, 6), big = fill(typemax(UInt64), 6))
     only_check = hs_control(; engine = "validate")
     @test hsquared(@hs(y ~ z + animal(1 | id, pedigree = p6)), d6; control = only_check).fixed.colnames == ["(Intercept)", "z"]
     e = try hsquared(@hs(y ~ when + animal(1 | id, pedigree = p6)), d6; control = only_check) catch err; err end

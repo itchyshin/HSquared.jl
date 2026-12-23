@@ -123,10 +123,12 @@ struct HSMatrix{T} <: AbstractMatrix{T}
     rownames::Union{Nothing,Vector{String}}
     colnames::Union{Nothing,Vector{String}}
 end
+# A decimal id is written as R writes it, so that 1.0 is "1", as in an id column.
+_name_text(x) = x isa AbstractFloat ? _r_as_character(x) : string(x)
 function HSMatrix(values::AbstractMatrix{T}, rn = nothing, cn = nothing;
         rownames = rn, colnames = cn) where {T}
-    rows = rownames === nothing ? nothing : String[string(x) for x in rownames]
-    cols = colnames === nothing ? nothing : String[string(x) for x in colnames]
+    rows = rownames === nothing ? nothing : String[_name_text(x) for x in rownames]
+    cols = colnames === nothing ? nothing : String[_name_text(x) for x in colnames]
     rows === nothing || length(rows) == size(values, 1) ||
         throw(ArgumentError("rownames length must match the number of rows"))
     cols === nothing || length(cols) == size(values, 2) ||

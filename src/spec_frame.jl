@@ -202,8 +202,9 @@ _as_character(col) = _column_text(_r_as_character, col)
 # (12345678.25 and 12345678.5); here that is an error, because it would join different individuals.
 function _column_text(text, col)
     out = Union{Missing,String}[ismissing(v) ? missing : text(v) for v in col]
-    if nonmissingtype(eltype(col)) <: AbstractFloat
-        length(unique(skipmissing(out))) == length(unique(x + zero(x) for x in skipmissing(col))) || _stop(      # -0.0 is 0.0
+    if any(v -> v isa AbstractFloat, col)
+        numbers = unique(v isa AbstractFloat ? v + zero(v) : v for v in skipmissing(col))      # -0.0 is 0.0
+        length(unique(skipmissing(out))) == length(numbers) || _stop(
             "Some different numbers in an ID or group column become the same text. Store the column as integers or text.")
     end
     return out
