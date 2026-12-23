@@ -1,6 +1,6 @@
 # The portable fingerprint of a marker-built relationship, and the tolerance check that goes with it.
 # The K and Q digests hash every bit of computed matrices, so they can differ between processors.
-using Test, HSquared, LinearAlgebra, Random, Serialization, SparseArrays
+using Test, HSquared, LinearAlgebra, Random, SparseArrays
 
 @testset "genomic construction fingerprint" begin
     construct = HSquared._genomic_activation_construction
@@ -45,16 +45,24 @@ using Test, HSquared, LinearAlgebra, Random, Serialization, SparseArrays
         kernel = Sys.ARCH === :aarch64 ? "ARMV8" : "Nehalem"
         mktempdir() do dir
             inputs, output = joinpath(dir, "in"), joinpath(dir, "out")
-            serialize(inputs, (big_M, big_ids))
+            write(inputs, big_M)
+            # Raw numbers and plain lines, so the test needs no serialization library.
             code = """
-                using HSquared, Serialization
-                M, ids = deserialize($(repr(inputs)))
-                c = HSquared._genomic_activation_construction(M, ids)
-                serialize($(repr(output)), (c.K, c.Q, c.provenance))
+                using HSquared
+                M = read!($(repr(inputs)), Matrix{Float64}(undef, $n, 200))
+                c = HSquared._genomic_activation_construction(M, ["id\$(i)" for i in 1:$n])
+                write($(repr(output)), c.K, c.Q)
+                println(c.provenance.construction_fingerprint)
+                println(c.provenance.kernel_fingerprint)
+                println(c.provenance.precision_fingerprint)
             """
-            run(addenv(`$(Base.julia_cmd()) --startup-file=no --project=$(Base.active_project()) -e $code`,
-                       "OPENBLAS_CORETYPE" => kernel))
-            K, Q, other = deserialize(output)
+            lines = readlines(addenv(
+                `$(Base.julia_cmd()) --startup-file=no --project=$(Base.active_project()) -e $code`,
+                "OPENBLAS_CORETYPE" => kernel))
+            other = merge(pv, (construction_fingerprint = lines[1], kernel_fingerprint = lines[2],
+                               precision_fingerprint = lines[3]))
+            K, Q = Matrix{Float64}(undef, n, n), Matrix{Float64}(undef, n, n)
+            open(io -> (read!(io, K); read!(io, Q)), output)
             @test other.construction_fingerprint == pv.construction_fingerprint
             other.precision_fingerprint == pv.precision_fingerprint &&
                 @info "this machine gives the same bits under both BLAS kernels"
