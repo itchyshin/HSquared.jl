@@ -1,5 +1,7 @@
 # After-task: Arc 1 engine and tests, split from HSquared.jl#498
 
+Later on 2026-12-23 the profile methods v2 to v4 and the call without a policy were removed; see `docs/dev-log/after-task/2026-12-23-arc1-one-profile-method.md`. What this record says about them describes the earlier code.
+
 ## Goal
 Make the engine part of HSquared.jl#498 readable and testable on its own. The owner approved opening it as a draft on 2026-12-23. Merging it is a separate decision.
 

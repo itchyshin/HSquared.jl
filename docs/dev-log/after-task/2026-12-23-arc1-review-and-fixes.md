@@ -1,5 +1,7 @@
 # After-task: Arc 1 numerical review and fixes
 
+Later on 2026-12-23 the profile methods v2 to v4 and the call without a policy were removed; see `docs/dev-log/after-task/2026-12-23-arc1-one-profile-method.md`. What this record says about them describes the earlier code.
+
 ## Goal
 Check the numerics of the Arc 1 engine in draft HSquared.jl#519 and fix what was confirmed. The owner asked for both on 2026-12-23. Merging #519 is a separate decision.
 

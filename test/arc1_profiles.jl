@@ -196,6 +196,193 @@ const P1 = HSquared
             (:exact_zero_intersection, :residual_variance, ve)
     end
 
+    @testset "one bad record is enough to refuse a residual-variance point" begin
+        # Every start, face and score is controlled. The unchanged inputs give
+        # :ok, and each case below changes one thing.
+        n = 8
+        records_count = 2n
+        Z = sparse(1:records_count, repeat(1:n, inner=2), ones(records_count),
+            records_count, n)
+        y = [0.4 + 0.15sin(0.17i) + 0.08cos(0.031i) +
+             0.2 * (isodd(i) ? 1.0 : -1.0) for i in 1:records_count]
+        context = P1._arc1_profile_context(y, ones(records_count, 1), Z,
+            Matrix{Float64}(I, n, n))
+        ve = 0.5
+        base_score = P1._arc1_profile_centered_loglik_at(context, [0.0, 0.0, ve], ve).loglik
+        winner_score = base_score + 1.0  # the face Va = 0
+        contact_value = 2.0^-40
+
+        function run_case(; start = identity, losing_face = identity,
+                face_gradient = zeros(3), polish_maximum = nothing)
+            calls = Ref(0)
+            function controlled_bfgs(ctx, base, free, start_values, scale)
+                calls[] += 1
+                values = copy(base)
+                values[free] .= start_values
+                score = base_score - 1.0
+                record = (loglik = 1.0e8, max_valid_loglik = 1.0e8,
+                    centered_loglik = score, max_valid_centered_loglik = score,
+                    centering_ve = ve, components = values, converged = true,
+                    gradient_norm = 0.0, optimizer_status = "controlled",
+                    hit_bound = false)
+                return calls[] == 1 ? start(record) : record
+            end
+            function controlled_scalar(ctx, make_components, scale; held_zero_component,
+                    kwargs...)
+                score = held_zero_component == 1 ? winner_score : base_score - 0.5
+                record = (loglik = 1.0e8, max_valid_loglik = 1.0e8, status = :ok,
+                    value = 0.75, centered_loglik = score,
+                    max_valid_centered_loglik = score, centering_ve = ve,
+                    candidates = Any[],
+                    physical_zero_endpoint_certificate = (status = :not_attempted,))
+                return held_zero_component == 1 ? record : losing_face(record)
+            end
+            # Used only by the case with a start on its lower bound: the first
+            # certificate leaves it open and the polish resolves it.
+            polished = [0.0, 0.75, ve]
+            function controlled_polish(args...; kwargs...)
+                certificate = (status = :resolved_lower_bound_by_zero_face,
+                    zero_indices = [1], components = polished,
+                    projected_components = polished, loglik = 1.0e8,
+                    original_loglik = 1.0e8, projected_loglik = 1.0e8,
+                    face_loglik = 1.0e8, likelihood_spread = 0.0,
+                    centered_active = true, projected_log_gradient_norm = 0.0,
+                    analytic_active_derivatives = Dict(1 => 0.1),
+                    forward_derivatives = Dict(1 => (0.1, 0.1)),
+                    candidate_centered_loglik = base_score,
+                    projected_centered_loglik = base_score,
+                    face_centered_loglik = base_score,
+                    candidate_max_valid_centered_loglik = base_score,
+                    likelihood_spread_centered = 0.0)
+                return (status = :resolved_projected_face_polish, loglik = 1.0e8,
+                    components = polished, boundary_certificate = certificate,
+                    continuation = (status = :resolved_projected_face_polish,
+                        continuation_gradient_norm = 0.0,
+                        max_valid_centered_loglik = polish_maximum, centering_ve = ve))
+            end
+            result = P1._arc1_raw_nuisance(context, :residual_variance, ve, 1.0;
+                bfgs_runner = controlled_bfgs,
+                scalar_profile_runner = controlled_scalar,
+                certificate_runner = (args...; kwargs...) ->
+                    (status = :projected_gradient_unresolved, projected_loglik = 1.0e8,
+                     projected_centered_loglik = base_score),
+                polish_runner = controlled_polish,
+                loglik_runner = (ctx, values) -> (1.0e8, :ok),
+                gradient_runner = (ctx, values; free_indices = collect(1:3)) ->
+                    (component_gradient = face_gradient,
+                     log_gradient = zeros(length(free_indices)), loglik = 1.0e8))
+            return result, only(result.nuisance_statuses)
+        end
+        on_bound(record) = merge(record, (converged = false, hit_bound = true,
+            components = [contact_value, 0.75, ve],
+            hit_bound_components = [(component = 1, side = :lower,
+                value = contact_value, log_value = log(contact_value))]))
+
+        clean, summary = run_case()
+        @test clean.status == :ok
+        @test clean.centered_loglik == winner_score
+        @test isempty(summary.invalid_centering_tag_indices)
+        @test isempty(summary.invalid_bfgs_record_indices)
+
+        # A start whose centred score belongs to another Ve.
+        result, summary = run_case(start = r -> merge(r, (; centering_ve = 0.6)))
+        @test result.status == :nuisance_unresolved
+        @test summary.invalid_centering_tag_indices == [1]
+        @test !summary.unresolved_competitor
+
+        # The same on a zero face that does not win.
+        result, summary = run_case(losing_face = r -> merge(r, (; centering_ve = 0.6)))
+        @test result.status == :nuisance_unresolved
+        @test [f.centering_tag_valid for f in summary.exact_zero_faces] == [true, false]
+        @test !summary.unresolved_competitor
+
+        # A start record that cannot be read.
+        result, summary = run_case(start = r -> merge(r, (; gradient_norm = missing)))
+        @test result.status == :nuisance_unresolved
+        @test summary.invalid_bfgs_record_indices == [1]
+        @test isempty(summary.invalid_centering_tag_indices)
+        @test !summary.unresolved_competitor
+
+        # The likelihood rises off the winning face, and the probe misses it.
+        result, summary = run_case(face_gradient = [-1.0, 0.0, 0.0])
+        @test result.status == :nuisance_unresolved
+        @test summary.winner_zero_face_not_stationary
+        @test !summary.winner_probe_found_higher
+
+        # A start on its bound is resolved by the polish, so it is no longer a
+        # competitor. A higher value seen on the way must still refuse.
+        result, summary = run_case(start = on_bound, polish_maximum = winner_score)
+        @test result.status == :ok
+        @test summary.resolved_by_projected_face_polish == 1
+        result, summary = run_case(start = on_bound, polish_maximum = winner_score + 1e-3)
+        @test result.status == :nuisance_unresolved
+        @test summary.resolved_by_projected_face_polish == 1
+        @test !summary.unresolved_competitor
+        @test result.max_valid_centered_loglik == winner_score + 1e-3
+    end
+
+    @testset "a start that was higher than its zero face is not resolved by it" begin
+        n = 8
+        records_count = 2n
+        Z = sparse(1:records_count, repeat(1:n, inner=2), ones(records_count),
+            records_count, n)
+        y = [0.4 + 0.15sin(0.17i) + 0.08cos(0.031i) for i in 1:records_count]
+        context = P1._arc1_profile_context(y, ones(records_count, 1), Z,
+            Matrix{Float64}(I, n, n))
+        fixed = 0.3
+        contact_value = 2.0^-40
+        function run_case(start_maximum)
+            calls = Ref(0)
+            function controlled_bfgs(ctx, base, free, start_values, scale)
+                calls[] += 1
+                values = copy(base)
+                values[free] .= start_values
+                calls[] == 1 || return (loglik = -12.0, max_valid_loglik = -12.0,
+                    components = values, converged = true, gradient_norm = 0.0,
+                    optimizer_status = "controlled", hit_bound = false)
+                return (loglik = -9.0, max_valid_loglik = start_maximum,
+                    components = [fixed, contact_value, 0.5], converged = false,
+                    gradient_norm = 0.0, optimizer_status = "controlled",
+                    hit_bound = true, hit_bound_components = [(component = 2,
+                        side = :lower, value = contact_value,
+                        log_value = log(contact_value))])
+            end
+            function controlled_scalar(ctx, make_components, scale; held_zero_component,
+                    kwargs...)
+                score = held_zero_component == 2 ? -9.0 : -11.0
+                return (loglik = score, max_valid_loglik = score, status = :ok,
+                    value = 0.5, candidates = Any[],
+                    physical_zero_endpoint_certificate = (status = :not_attempted,))
+            end
+            face = [fixed, 0.0, 0.5]
+            certificate = (status = :resolved_lower_bound_by_zero_face,
+                zero_indices = [2], components = face, projected_components = face,
+                loglik = -9.0, original_loglik = -9.0, projected_loglik = -9.0,
+                face_loglik = -9.0, likelihood_spread = 0.0, centered_active = false,
+                projected_log_gradient_norm = 0.0,
+                analytic_active_derivatives = Dict(2 => 0.1),
+                forward_derivatives = Dict(2 => (0.1, 0.1)))
+            result = P1._arc1_raw_nuisance(context, :additive_variance, fixed, 1.0;
+                bfgs_runner = controlled_bfgs,
+                scalar_profile_runner = controlled_scalar,
+                certificate_runner = (args...; kwargs...) -> certificate,
+                loglik_runner = (ctx, values) -> (-10.0, :ok),
+                gradient_runner = (ctx, values; free_indices = collect(1:3)) ->
+                    (component_gradient = zeros(3),
+                     log_gradient = zeros(length(free_indices)), loglik = -10.0))
+            return result, only(result.nuisance_statuses)
+        end
+        result, summary = run_case(-9.0)
+        @test result.status == :ok
+        @test only(summary.lower_bound_resolutions).status ==
+            :resolved_lower_bound_by_zero_face
+        result, summary = run_case(-9.0 + 1e-3)
+        @test result.status == :nuisance_unresolved
+        @test only(summary.lower_bound_resolutions).status == :candidate_maximum_mismatch
+        @test summary.resolved_lower_bound_by_zero_face == 0
+        @test summary.unresolved_competitor
+    end
+
     @testset "zero-target reduced models preserve Va and Vpe boundaries" begin
         n = 8
         records_count = 2n

@@ -22,6 +22,18 @@ The comparison covers every returned field except two groups: identities made fr
 
 One difference is intended and is not in the comparison: for a pedigree in which genetic and residual covariance cannot be told apart, both policies stopped with a `MethodError` in the old code and now return the documented `:unsupported_input`. `test/test_auto_fa_rank.jl` checks this.
 
+## After the independent check
+
+The check led to a longer refusal reason for a confounded pedigree, an internal `point_fit_runner` argument for tests, and new tests of the v1 guards. Same machine and Julia version as above.
+
+| Check | Result |
+| :--- | :--- |
+| 13 Arc 1 and rank-selection test files, without `test/auto_fa_rank_acceptance.jl` | 3,196 pass, 0 fail, 0 error |
+| Old against new, every comparison in the table above, run again with the same exclusions | identical to the bit |
+| Each guard removed alone in a copy of the source | the new tests fail for six of seven |
+| `face_centering_tag_mismatch` removed alone | the tests pass, because `invalid_centering_tag_indices` always covers it; they fail when both are removed |
+| The old reason text put back | 4 fail in `test/test_auto_fa_rank.jl` |
+
 ## Claim boundary
 
 This shows that removing code did not move any result of the kept methods on small simulated data. It says nothing about coverage or about how often the selector is right. Arc 1 stays experimental and opt-in. No status word changed and the covered count stays 7.

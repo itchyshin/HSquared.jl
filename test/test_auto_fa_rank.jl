@@ -680,6 +680,7 @@ end
     @test identity.selection_status == :unsupported_input
     @test isempty(identity.attempts)
     @test occursin("unresolved on REML contrasts", identity.reason)
+    @test occursin("cannot separate genetic from residual covariance", identity.reason)
 
     pid = ["s1", "d1", "d2", "d3", "d4", "o1", "o2", "o3", "o4"]
     psire = ["0", "0", "0", "0", "0", "s1", "s1", "s1", "s1"]
@@ -694,6 +695,7 @@ end
     @test half.selection_status == :unsupported_input
     @test isempty(half.attempts)
     @test occursin("unresolved on REML contrasts", half.reason)
+    @test occursin("cannot separate genetic from residual covariance", half.reason)
 end
 
 @testset "automatic FA selector public shape and refusal contract ($policy)" for policy in ("arc1_v1", "arc1_v2")

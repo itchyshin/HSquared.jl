@@ -11,7 +11,7 @@ The owner also decided that #519 may be merged once both are done, reviewed and 
 ## 2. Implemented
 - `src/arc1_profiles.jl` no longer has the code that only v2, v3 or v4 reached. Helpers that v1 shares have names without a version number. Asking for another method is an error that says `arc1_profile_v1` is the only one. `method_version` stays in the results because `arc1_confint` checks it.
 - `select_fa_rank` without a policy returns `:unsupported_input`, as an unknown policy does, with a reason that names both policies. The older route, with its Nelder-Mead starts and single retry, is gone.
-- One defect fixed on the way. For a pedigree in which genetic and residual covariance cannot be told apart (unrelated animals, or a plain half-sib family), `arc1_v1` and `arc1_v2` stopped with a `MethodError` instead of the documented refusal. A semicolon was missing in one call. Moving the old tests of this refusal to the two policies showed it. They now return `:unsupported_input` with the reason. This is the only difference in what the kept methods return.
+- One defect fixed on the way. For a pedigree in which genetic and residual covariance cannot be told apart (unrelated animals, or a plain half-sib family), `arc1_v1` and `arc1_v2` stopped with a `MethodError` instead of the documented refusal. A semicolon was missing in one call. Moving the old tests of this refusal to the two policies showed it. They now return `:unsupported_input` with a reason that says the pedigree cannot separate the two and that more varied relatives are needed. This is the only difference in what the kept methods return.
 
 ## 3a. Decisions and Rejected Alternatives
 - The `method` argument is kept, with one accepted value, so that results and `arc1_confint` keep their identity check.
@@ -26,6 +26,8 @@ See `docs/dev-log/check-log.d/2026-12-23-arc1-one-profile-method.md`. On 762 pro
 
 ## 6. Tests of the Tests
 Tests that only described removed code were deleted: the v4 tail bound and its rounding, the candidate histories, the evidence sink, the v3 corner certificate, and the retry of the older selector route. Checks of behaviour that v1 also has were moved to v1: the exact design determinant, the record of where a winning zero boundary came from, the zero-variance models, the refusal of a start whose likelihood does not match, and the search rules. The order, criterion, corrupted-result, interruption and refusal tests of the older selector now run on `arc1_v1`, and the public refusals on both policies. The confounded-pedigree tests failed with an error before the semicolon was added and pass now. No tolerance was loosened.
+
+An independent check then broke seven v1 guards one at a time, and the profile tests still passed. New tests in `test/arc1_profiles.jl` and `test/arc1_fixes_prof.jl` now fail when a guard is removed. Six guards were confirmed one by one. The seventh, `face_centering_tag_mismatch`, cannot be tested alone: a zero face with a wrong tag is always also listed in `invalid_centering_tag_indices`, so either check refuses it. The new test fails when both are removed. To test the point-fit guard, `_arc1_repeatability_profile_intervals` takes an internal `point_fit_runner` argument, whose default is the function it called before.
 
 ## 7. Memory Receipt
 No earlier lesson was needed beyond the repository rules. No Golden Set case applies.
