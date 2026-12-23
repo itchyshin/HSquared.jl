@@ -116,8 +116,13 @@ function _arc1_interface_profile_result(result, materialized, method_version)
     reference = materialized.fit
     point_identity = hasproperty(result, :point_identity) ? result.point_identity : nothing
     if status in (:ok, :va_vpe_not_identified) && reference === nothing
+        # No point to report, so nothing computed against it is reported
+        # either: the interval, the estimate and the identity of the point
+        # are all cleared. Leaving the stored identity would make
+        # arc1_confint compare it with `nothing` and blame a mismatch.
         failed_targets = Dict(target => merge(target_result,
-            (; confidence_set=nothing, formed=false, status=:point_fit_unconverged))
+            (; confidence_set=nothing, formed=false, status=:point_fit_unconverged,
+               estimate=NaN, point_identity=nothing))
             for (target, target_result) in result.targets)
         status = :point_fit_unconverged
         point_identity = nothing
@@ -261,6 +266,12 @@ function arc1_confint(profile_result)
        !(profile_result.point_fit_status in (:ok, :va_vpe_not_identified))
         # A failed point fit has no estimates, whatever the object carries.
         estimates = nothing
+        # Every interval is a likelihood-ratio set around the point fit, so a
+        # failed point fit cannot have one. Such an object is inconsistent.
+        for (target, result) in pairs(profile_result.targets)
+            result.formed && throw(ArgumentError(
+                "Arc1 interval for $(target) is formed although the point fit status is $(profile_result.point_fit_status)"))
+        end
     end
     rows = NamedTuple[]
     for (target, result) in pairs(profile_result.targets)

@@ -304,6 +304,38 @@ end # module
         @test isequal(arc1_confint(result), rows)
     end
 
+    @testset "E. a point that cannot be re-evaluated gives refused rows" begin
+        # The interface re-evaluates the optimizer's point to get beta and the
+        # named components. If that fails, nothing computed against the point
+        # may be reported: every row is refused, with no estimate and no
+        # stored identity left behind for arc1_confint to trip over.
+        result = unrelated_result
+        @test any(v -> v.formed, values(result.targets))
+        failure = (; fit = nothing, candidate = result.point_fit_candidate,
+            status = :reevaluation_failed, reason = "forced by the test")
+        failed = H._arc1_interface_profile_result(result, failure, result.method_version)
+        @test failed.point_fit_status == :point_fit_unconverged
+        @test failed.point_fit === nothing
+        @test failed.point_estimates === nothing
+        @test failed.point_identity === nothing
+        @test failed.point_fit_materialization_status == :reevaluation_failed
+        @test all(v -> !v.formed && v.confidence_set === nothing &&
+            v.status == :point_fit_unconverged && v.point_identity === nothing &&
+            isnan(v.estimate), values(failed.targets))
+        rows = arc1_confint(failed)
+        @test length(rows) == 5
+        @test all(r -> !r.formed && ismissing(r.estimate) && ismissing(r.lower) &&
+            ismissing(r.upper) && r.status == "point_fit_unconverged", rows)
+
+        # A failure status together with a formed interval is not a state the
+        # engine produces. arc1_confint refuses it; it does not release the
+        # interval of a fit that failed.
+        inconsistent = merge(result, (; point_fit_status = :point_fit_unconverged))
+        @test_throws ArgumentError arc1_confint(inconsistent)
+        @test_throws ArgumentError arc1_confint(
+            merge(result, (; point_fit_status = :residual_not_identified)))
+    end
+
     full && @testset "fully identified end-to-end fit" begin
         result = arc1_profile_repeatability(related.y, related.X, related.Z, related.ped)
         rows = arc1_confint(result)
