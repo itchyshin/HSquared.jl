@@ -128,7 +128,9 @@ function _arc1_profile_v4_tail_certificate(H::AbstractMatrix, E::Real,
     precision >= 256 || return unavailable(:precision_below_minimum)
     ν = n - p
     ν > 0 || return unavailable(:nonpositive_residual_df)
-    # The exact determinant is context-cached; validate its fingerprint before reuse.
+    # The context carries the exact determinant, but it is not trusted as a
+    # cache: the check below recomputes it from H and compares every field, so
+    # a record with the right fingerprint and a wrong determinant is refused.
     data = design_data === nothing ? _arc1_profile_v4_design_certificate_data(H) : design_data
     _arc1_profile_v4_design_data_matches(H, data) ||
         return unavailable(:design_context_mismatch)
@@ -1383,10 +1385,20 @@ function _arc1_profile_v3_double_zero_corner_certificate(original, continuation,
         shared_centered_maximum_seen::Union{Nothing,Base.RefValue{Float64}} = nothing)
     observations = sink_record === nothing ? Any[] : sink_record[:events]
     history_provenance_failures = Any[]
+    # The exact zero faces and their intersection are shared evidence: every
+    # candidate sees the same records, and the caller already holds them as
+    # candidates of their own. They must not enter this candidate's running
+    # maximum. Without separate shared references (v3) they used to fall back
+    # to the candidate's own, so a failed candidate inherited the certified
+    # winner's value and then tied with it.
+    unowned_maximum = Ref(-Inf)
+    unowned_centered_maximum = Ref(-Inf)
     record_history!(record, path; shared = false) = begin
-        full_ref = shared && shared_maximum_seen !== nothing ? shared_maximum_seen : maximum_seen
-        centered_ref = shared && shared_centered_maximum_seen !== nothing ?
-            shared_centered_maximum_seen : centered_maximum_seen
+        full_ref = !shared ? maximum_seen :
+            shared_maximum_seen !== nothing ? shared_maximum_seen : unowned_maximum
+        centered_ref = !shared ? centered_maximum_seen :
+            shared_centered_maximum_seen !== nothing ? shared_centered_maximum_seen :
+            unowned_centered_maximum
         history = _arc1_profile_v3_history!(full_ref,
             centered_ref, record, fixed_ve; sink_record, path)
         append!(history_provenance_failures, history.provenance_failures)
@@ -2045,8 +2057,19 @@ function _arc1_raw_competitor_is_competitive(candidate, best_loglik::Real;
         history.centering_tag_valid || return false
         evaluated = history.max_valid_centered_loglik
     end
-    return evaluated > best_loglik + 1e-8 ||
-           (!candidate.converged && candidate.hit_bound && evaluated >= best_loglik - 1e-8)
+    # Only evidence of a higher likelihood can veto a certified optimum: some
+    # valid evaluation above the certified best by more than the tolerance.
+    #
+    # The profile value is sup over the nuisance of the likelihood, and the
+    # certified best is attained. A failed start whose every evaluation lies at
+    # or below best + 1e-8 shows no point where the likelihood is higher, so
+    # the reported value best is within 1e-8 of everything that was evaluated.
+    # The earlier rule also refused when an unconverged bound-hit start came
+    # within 1e-8 *below* the best. That compared the running maximum, while
+    # the face certificate that had just failed compared the terminal value,
+    # so a start 1.4e-8 below at its end and 0.98e-8 below at its best was both
+    # "not the face" and "a tie", and one such start discarded the interval.
+    return evaluated > best_loglik + 1e-8
 end
 
 function _arc1_zero_bound_face_certificate(candidate, target_index::Int, s0::Float64,
