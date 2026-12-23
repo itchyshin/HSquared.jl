@@ -628,14 +628,110 @@ end
     @test all(l -> length(l) <= 78, plain)
 end
 
-@testset "gwas genome_wide: the residual variance moves the nominal columns, not genome_wide_p" begin
-    f = gw_fit(founders((string("a", i) for i in 1:12)...), [string("a", i) for i in 1:12])
+# ---- the nominal columns beside genome_wide_p are the plain single scan's ------------------------
+
+const NOMINAL = (:marker, :effect, :se, :z, :chisq, :p_value, :bonferroni_p, :bh_qvalue, :lod)
+# n unrelated animals with one record each
+function unrelated(y; sigma_e2 = 0.5)
+    ids = [string("a", i) for i in eachindex(y)]
+    return merge(gw_fit(founders(ids...), ids), (y = Float64.(y), estimates = [0.5, sigma_e2]))
+end
+gw_and_plain(f, M; n_permutations = 19, seed = 1) =
+    (gwas(f, M; rownames = f.ids, method = "single", genome_wide = true, n_permutations, seed),
+     gwas(f, M; rownames = f.ids, method = "single"))
+# the engine's own scan of the same data, on the scale of the fit's residual variance
+gw_engine(f, M; n_permutations = 19, seed = 1) = genome_wide_marker_scan(f.y, f.X, Matrix{Float64}(f.Z * M);
+    n_permutations, alpha = 0.05, sigma_e2 = f.estimates[2], rng = MersenneTwister(seed))
+
+@testset "gwas genome_wide: the nominal columns equal the plain single scan's" begin
+    y = Float64[(7i) % 11 for i in 1:12]
     M = Float64[(i^2 * (j + 3) + 5i * j) % 11 % 3 for i in 1:12, j in 1:3]
-    half, most = merge(f, (estimates = [0.5, 0.5],)), merge(f, (estimates = [0.1, 0.9],))
-    a, b = gw_scan(half; markers = M), gw_scan(most; markers = M)
-    @test a.columns.genome_wide_p == b.columns.genome_wide_p
-    @test a.columns.chisq .* 0.5 ≈ b.columns.chisq .* 0.9
-    plain(fit) = gwas(fit, M; rownames = f.ids, method = "single").columns
-    @test plain(half) == plain(most)      # plain single does not read it
+    half, most = unrelated(y; sigma_e2 = 0.5), unrelated(y; sigma_e2 = 0.9)
+    a, plain = gw_and_plain(half, M)
+    b, _ = gw_and_plain(most, M)
+    for k in NOMINAL
+        @test isequal(a.columns[k], plain.columns[k])
+    end
+    @test a.columns[NOMINAL] == b.columns[NOMINAL]      # neither scan reads the fit's residual variance
+    @test a.columns.genome_wide_p == b.columns.genome_wide_p == gw_engine(half, M).genome_wide_p_values
+    @test a.calibration.threshold ≈ b.calibration.threshold
     @test occursin("unrelated animals with one record each", a.calibration.validation_reference)
+end
+
+@testset "gwas genome_wide: the threshold is on the scale of the lod column" begin
+    rng = MersenneTwister(20261223)
+    above, nsplit = Int[], 0
+    for n in (3, 4, 5, 6, 8, 12, 40), rep in 1:40
+        # half of the phenotypes have few distinct values, so permutations tie with the observed scan
+        y = isodd(rep) ? randn(rng, n) : Float64.(rand(rng, 0:2, n))
+        M = Float64.(rand(rng, 0:2, n, 4))
+        (length(unique(y)) > 1 && all(c -> length(unique(c)) > 1, eachcol(M))) || continue
+        f = unrelated(y; sigma_e2 = rand(rng))
+        r = try gw_and_plain(f, M; seed = rep) catch e
+            # a marker that fits the phenotype exactly has no residual variance: plain single stops too
+            @test e isa HSquaredError && occursin("residual mean square must be positive", e.message)
+            @test_throws HSquaredError gwas(f, M; rownames = f.ids, method = "single")
+            continue
+        end
+        g, plain = r
+        old = gw_engine(f, M; seed = rep)
+        @test isequal(g.columns[NOMINAL], plain.columns[NOMINAL])
+        @test g.columns.genome_wide_p == old.genome_wide_p_values
+        reached, was = g.columns.lod .>= g.calibration.threshold, old.chisq .>= old.genome_wide_threshold
+        # markers with the same association can round to both sides of the engine's threshold; no
+        # single threshold can then repeat that split, and all of them reach the reported one
+        tied = abs.(old.chisq .- old.genome_wide_threshold) .<= 1e-12 * old.genome_wide_threshold
+        split = any(was .& tied) && any(.!was .& tied)
+        @test split ? reached == (was .| tied) : reached == was
+        nsplit += split
+        ssr, sst = old.genome_wide_threshold * f.estimates[2], sum(abs2, y .- sum(y) / n)
+        ssr < 0.999 * sst &&
+            @test g.calibration.threshold ≈ ssr * (n - 2) / (sst - ssr) / (2 * log(10)) rtol = 1e-8
+        push!(above, count(g.columns.lod .>= g.calibration.threshold))
+    end
+    @test length(above) > 150 && 0 in above && any(>(0), above)     # both answers were tested
+    @test nsplit <= 3
+end
+
+@testset "_gwas_lod_threshold follows the lod column to its new scale" begin
+    y = Float64[1, 4, 2, 8, 5, 7]
+    sst = sum(abs2, y .- sum(y) / 6)
+    new_lod(c) = c * 0.5 * 4 / (sst - c * 0.5) / (2 * log(10))
+    c = [1.0, 9.0, 20.0]
+    @test HSquared._gwas_lod_threshold(10.0, c, new_lod.(c), y, 0.5) ≈ new_lod(10.0) rtol = 1e-14
+    # a tie stays a tie, whichever way the two calculations round
+    for shift in (1 - 1e-15, 1.0, 1 + 1e-15)
+        lod = new_lod.(c) .* shift
+        @test (lod .>= HSquared._gwas_lod_threshold(9.0, c, lod, y, 0.5)) == [false, true, true]
+        @test (lod .>= HSquared._gwas_lod_threshold(nextfloat(9.0), c, lod, y, 0.5)) == [false, false, true]
+    end
+    # equally associated markers that rounding splits all reach it, also next to an exact fit, where their
+    # LOD scores are rounding noise. No marker reaches it when only rounding puts them just below.
+    noisy = [1e60, 3e60, 0.2, 5e60]
+    @test (noisy .>= HSquared._gwas_lod_threshold(9.0, [prevfloat(9.0), 9.0, 7.0, prevfloat(9.0)], noisy, y, 0.5)) ==
+          [true, true, false, true]
+    near = new_lod.([prevfloat(9.0), 7.0])
+    @test !any(near .>= HSquared._gwas_lod_threshold(9.0, [prevfloat(9.0), 7.0], near, y, 0.5))
+    # a threshold that only an exact fit reaches is finite and above every marker
+    @test all(new_lod.(c) .< HSquared._gwas_lod_threshold(sst / 0.5, c, new_lod.(c), y, 0.5) .<= floatmax())
+end
+
+@testset "gwas genome_wide: edge cases of the nominal columns and the threshold" begin
+    # half of the permutations fit a marker exactly, so no marker short of an exact fit reaches it
+    f = unrelated([1, 0, 0, 0, 0, 0])
+    M = Float64[i == j + 1 for i in 1:6, j in 1:3]
+    g, plain = gw_and_plain(f, M)
+    @test isfinite(g.calibration.threshold) && !any(g.columns.lod .>= g.calibration.threshold)
+    @test !any(gw_engine(f, M).chisq .>= gw_engine(f, M).genome_wide_threshold)
+    @test g.columns.genome_wide_p == gw_engine(f, M).genome_wide_p_values
+    @test g.columns.se == plain.columns.se
+    # refusals: the same text as before for a constant phenotype and for a constant marker
+    @test gw_refusal(unrelated(fill(4, 6)); markers = M) == "GWAS calibration `threshold` must be positive and finite."
+    @test_throws "marker marker_2 is collinear with X" gwas(f, hcat(M[:, 1], ones(6)); rownames = f.ids,
+        marker_ids = ["marker_1", "marker_2"], method = "single", genome_wide = true, n_permutations = 9)
+    # two records leave nothing to estimate a residual variance from, as in the plain scan
+    two = unrelated([1, 2])
+    @test gw_refusal(two; markers = [0.0 1.0; 1.0 0.0]) ==
+          "The single-marker OLS regression has no residual degrees of freedom."
+    @test length(gw_scan(unrelated([1, 2, 4]); markers = [0.0 1.0; 1.0 0.0; 1.0 2.0]).columns.lod) == 2
 end
