@@ -20,6 +20,18 @@
   - `arc1_bootstrap()` forms no interval when `B` is below 41. Its bounds use successful refits only,
     and its lower bound can never be 0.
 
+- Changed (behaviour): the nominal columns of `gwas(...; method = "single", genome_wide = true)`
+  (`se`, `z`, `chisq`, `lod`, `p_value`, `bonferroni_p`, `bh_qvalue`) are now those of the plain
+  `method = "single"` scan, as in R. They used the fit's residual variance alone and left out the
+  animal variance, so their p-values could be far too small. In 1,000 simulated datasets with no
+  effect (300 unrelated animals, 20 markers, a variance of 1 split in the fit as 0.5 animal and 0.5
+  residual), 0.492 had a `bonferroni_p` of 0.05 or less before and 0.057 after. The `threshold` in
+  `calibration` moves to the scale of the `lod` column, so the same markers are at or above it as
+  before. `genome_wide_p` and `genome_wide_marker_scan()` do not change. The nominal columns are
+  still not genome-wide calibrated. When plain `method = "single"` refuses the data because a marker
+  regression leaves no residual variance or no residual degrees of freedom, `genome_wide = true` now
+  refuses it too. No other scan changes, and `public_covered_count` stays 7.
+
 - Changed, and calls that used to run now stop: `gwas(...; method = "single", genome_wide = true)`
   refuses a fit in which an animal has more than one record, or two animals with records are related
   in the fit's pedigree (they share an ancestor, or one is an ancestor of the other), with the same
@@ -29,11 +41,9 @@
   not detected. The printed result says so. `genome_wide_marker_scan()` receives no pedigree and
   cannot check; its help now warns. With unrelated animals and one record each a default fit is
   usually refused because it did not converge, since REML cannot separate the two variances; the help
-  for `gwas` shows how to supply them. The help now also says to read significance from
-  `genome_wide_p` only in that scan: its nominal columns leave out the animal variance and can be
-  far too small. That is not new, and the numbers are not changed. The scans of `gwas()` without
-  `genome_wide` are unchanged; the text printed for `method = "single"` now names the limit. The
-  status row keeps its status with a narrower scope, and `public_covered_count` stays 7.
+  for `gwas` shows how to supply them. The scans of `gwas()` without `genome_wide` are
+  unchanged; the text printed for `method = "single"` now names the limit. The status row keeps its
+  status with a narrower scope, and `public_covered_count` stays 7.
 
 - New: the provenance of a genomic fit from markers has a `construction_fingerprint`, a digest of
   the individuals and their order, the marker values and names, the method, the allele-frequency
