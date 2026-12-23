@@ -1366,6 +1366,8 @@ function fit_multivariate_reml(
     max_dense_cells::Integer = DEFAULT_MAX_DENSE_CELLS,
 )
     if optimizer_policy === nothing
+        ledger_sink === nothing || throw(ArgumentError(
+            "ledger_sink is only filled when optimizer_policy is \"arc1_v1\" or \"arc1_v2\"; without a policy nothing would be written to it"))
         niter = iterations === nothing ? 2_000 : iterations
         return fit_multivariate_reml(Y, X, Z, pedigree_inverse(pedigree);
             initial, iterations = niter, ids = ids === nothing ? pedigree.ids : ids,
@@ -1380,6 +1382,9 @@ function fit_multivariate_reml(
         "$(policy) does not accept user-supplied initial values or truth starts"))
     niter = iterations === nothing ? 2_000 : iterations
     niter == 2_000 || throw(ArgumentError("$(policy) fixes iterations at 2,000 per start"))
+    # The ARC1 route rechecks every attempt on a dense 4N x 4N covariance, so
+    # the same memory cap as the default route applies.
+    _check_multivariate_dense_cells(Y, length(pedigree), size(Y, 2), max_dense_cells)
     result = _arc1_select_fa_rank(Y, X, Z, pedigree; ids, traits,
         iterations = 2_000, fixed_rank = 1, ledger_sink, optimizer_policy = policy)
     if result.selection_status != :fixed_rank_fit || result.selected_fit === nothing
