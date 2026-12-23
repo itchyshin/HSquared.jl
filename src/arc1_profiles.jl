@@ -2071,8 +2071,9 @@ function _arc1_raw_competitor_is_competitive(candidate, best_loglik::Real;
     # "not the face" and "a tie", and one such start discarded the interval.
     # What this rule cannot see is a winner that is not a maximum although
     # nothing higher was evaluated: starts that all stop on a zero face tie
-    # with that face. The gradient at the winner is the evidence there, and
-    # _arc1_winning_zero_face_rises checks it.
+    # with that face, or a start that stops just beside it. The evidence there
+    # is the gradient on the face (_arc1_winning_zero_face_rises) and direct
+    # evaluations off the winner (_arc1_winner_probe_finds_higher).
     return evaluated > best_loglik + 1e-8
 end
 
@@ -2111,6 +2112,62 @@ function _arc1_winning_zero_face_rises(best, exact_zero_faces, exact_zero_inters
     end
     return any(derivative -> !(derivative isa Real) || derivative isa Bool ||
         !isfinite(derivative) || s0 * derivative < -5e-6, derivatives)
+end
+
+# Probe off the winning optimum. The profile value is the supremum of the
+# likelihood over the nuisance components with the target fixed, so every
+# valid evaluation at a feasible point is a lower bound for it. If one such
+# evaluation exceeds the reported best by more than the 1e-8 comparison
+# tolerance, the reported value is not the profile likelihood and the point
+# is refused. This is the same quantity and the same tolerance as the
+# competitor rule above, so the probe can only add a refusal for which a
+# higher valid evaluation is in hand.
+#
+# Why it is needed. The optimizer works in z = log(theta), where
+# dq/dz_j = theta_j * dq/dtheta_j. Its stopping rule bounds |dq/dz_j|, which
+# says nothing about dq/dtheta_j once theta_j is small: a run begun at
+# theta_j = 1e-10 * s0 with s0 * dq/dtheta_j = -0.03 has |dq/dz_j| = 3e-12 and
+# is reported converged where it started, although the likelihood rises
+# steeply as theta_j grows. Such a record is not an exact zero face, so
+# _arc1_winning_zero_face_rises does not see it, and it ties the face from
+# above, so no failed start shows a higher value either. A threshold on
+# dq/dtheta_j cannot replace the probe: at a true optimum with a very small
+# theta_j the same division by theta_j turns rounding in dq/dz_j into a large
+# dq/dtheta_j.
+#
+# Each nuisance component in turn is raised to s0 * 10^k, k = -8, ..., 1,
+# (only values above the winner's own), the others held at the winner. The
+# probe is one-dimensional and on a fixed grid: finding nothing is not a
+# certificate that the winner is the global optimum.
+function _arc1_winner_probe_finds_higher(components, best_score, nuisance, s0::Real,
+                                         score_at)
+    components isa AbstractVector && length(components) == 3 &&
+        all(x -> x isa Real && !(x isa Bool) && isfinite(x) && x >= 0, components) &&
+        best_score isa Real && isfinite(best_score) || return true
+    for index in nuisance, exponent in -8:1
+        value = s0 * 10.0^exponent
+        value > components[index] || continue
+        trial = Float64.(components)
+        trial[index] = value
+        score = score_at(trial)
+        score isa Real && !(score isa Bool) && isfinite(score) &&
+            score > best_score + 1e-8 && return true
+    end
+    return false
+end
+
+# The comparison quantity of _arc1_raw_nuisance at one point: the centred
+# likelihood when the fixed-Ve centring is active, otherwise the full one.
+# NaN when the evaluation is not valid.
+function _arc1_winner_probe_score(context, components, centering_ve, loglik_runner)
+    if centering_ve === nothing
+        result = loglik_runner(context, components)
+        result isa Tuple && length(result) >= 2 && result[2] === :ok &&
+            result[1] isa Real && isfinite(result[1]) || return NaN
+        return Float64(result[1])
+    end
+    result = _arc1_profile_centered_loglik_at(context, components, centering_ve)
+    return result.status === :ok && isfinite(result.loglik) ? Float64(result.loglik) : NaN
 end
 
 function _arc1_zero_bound_face_certificate(candidate, target_index::Int, s0::Float64,
@@ -4230,7 +4287,11 @@ function _arc1_raw_nuisance(context, target::Symbol, fixed_value::Float64, s0::F
     end
     winner_zero_face_not_stationary = _arc1_winning_zero_face_rises(
         best, exact_zero_faces, exact_zero_intersection, nuisance, s0)
-    unresolved_competitor |= winner_zero_face_not_stationary
+    winner_probe_found_higher = _arc1_winner_probe_finds_higher(
+        best.components, best_comparison, nuisance, s0, components ->
+            _arc1_winner_probe_score(context, components,
+                centered_active ? fixed_value : nothing, loglik_runner))
+    unresolved_competitor |= winner_zero_face_not_stationary | winner_probe_found_higher
     v4_shared_history = Any[]
     v4_shared_history_summary = nothing
     v4_candidate_histories = Any[]
@@ -4474,6 +4535,7 @@ function _arc1_raw_nuisance(context, target::Symbol, fixed_value::Float64, s0::F
                 winner_gradient_norm = best.gradient_norm,
                 unresolved_competitor = unresolved_competitor,
                 winner_zero_face_not_stationary = winner_zero_face_not_stationary,
+                winner_probe_found_higher = winner_probe_found_higher,
                 v4_shared_history = v4_shared_history,
                 v4_shared_history_summary = v4_shared_history_summary,
                 v4_candidate_histories = v4_candidate_histories,

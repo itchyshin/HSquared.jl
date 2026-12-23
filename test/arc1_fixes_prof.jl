@@ -280,6 +280,70 @@ const AFP = Arc1FixesProf
         @test rises(at_corner, Any[], corner([NaN, 0.2, 0.0]), [1, 2], s0)
     end
 
+    @testset "C. a start that stops on the flat shoulder beside a zero face must not win" begin
+        # The optimizer works in log(theta), where the gradient is
+        # theta * dq/dtheta. Next to theta = 0 that is tiny however steeply the
+        # likelihood rises, so a real optimizer run begun at theta = t * s0
+        # reports "converged" where it started. Here one such start beats the
+        # wrong face by a hair and every other start is put on that face.
+        d = AFP.data(; m = 20, seed = 2)
+        c = AFP.context(d); s0 = AFP.s0_of(c); fixed = 0.05 * s0
+        clean = HSquared._arc1_raw_nuisance(c, :additive_variance, fixed, s0)
+        @test clean.status === :ok
+        @test !clean.nuisance_statuses[1].winner_probe_found_higher
+        for t in (1e-8, 1e-10)
+            calls = Ref(0); shoulder = Ref{Any}(nothing)
+            function runner(cc, base, free, start, s)
+                calls[] += 1
+                record = HSquared._arc1_bfgs_candidate(cc, base, [3], [start[2]], s)
+                w = copy(record.components)
+                if calls[] == 1
+                    shoulder[] = HSquared._arc1_bfgs_candidate(cc, base, free, [t * s, w[3]], s)
+                    return shoulder[]
+                end
+                w[2] = s0 * 2.0^-40
+                ll = HSquared._arc1_profile_reml(cc, w...).loglik
+                merge(record, (components = w, free_indices = [2, 3], loglik = ll,
+                    max_valid_loglik = ll, converged = false, hit_bound = true,
+                    finite_difference_errors = Dict(2 => 0.0, 3 => 0.0),
+                    hit_bound_components = [(component = 2, side = :lower, value = w[2],
+                        log_value = log(w[2]))]))
+            end
+            doctored = HSquared._arc1_raw_nuisance(c, :additive_variance, fixed, s0;
+                bfgs_runner = runner)
+            @test shoulder[].converged
+            @test 0 < shoulder[].components[2] < 1e-7 * s0
+            @test doctored.nuisance_statuses[1].best_certified.components[2] ==
+                  shoulder[].components[2]
+            @test doctored.loglik < clean.loglik - 1.0
+            @test doctored.status === :nuisance_unresolved
+            @test doctored.nuisance_statuses[1].winner_probe_found_higher
+        end
+    end
+
+    @testset "C. the probe off the winning optimum" begin
+        probe = HSquared._arc1_winner_probe_finds_higher
+        s0 = 2.0
+        # a concave score with its maximum at (0.5, 0.3) * s0 in the nuisance
+        score(w) = -((w[1] / s0 - 0.5)^2 + (w[2] / s0 - 0.3)^2)
+        at(a, b) = [a * s0, b * s0, 7.0]
+        @test !probe(at(0.5, 0.3), score(at(0.5, 0.3)), [1, 2], s0, score)
+        # a winner beside the face theta_2 = 0, and one on it, are both below
+        @test probe(at(0.5, 1e-10), score(at(0.5, 1e-10)), [1, 2], s0, score)
+        @test probe(at(0.5, 0.0), score(at(0.5, 0.0)), [1, 2], s0, score)
+        # only the nuisance components are moved, never the fixed target
+        @test !probe(at(0.5, 0.3), score(at(0.5, 0.3)), [1, 2], s0,
+            w -> w[3] == 7.0 ? score(w) : 1e9)
+        # a gain within the 1e-8 comparison tolerance is not evidence
+        shallow(w) = 1e-9 * score(w)
+        @test !probe(at(0.5, 0.0), shallow(at(0.5, 0.0)), [1, 2], s0, shallow)
+        # an evaluation that is not valid is ignored; a winner that cannot be
+        # read refuses
+        @test !probe(at(0.5, 0.0), score(at(0.5, 0.0)), [1, 2], s0, w -> NaN)
+        @test probe([0.5, NaN, 7.0], 0.0, [1, 2], s0, score)
+        @test probe(at(0.5, 0.3), NaN, [1, 2], s0, score)
+    end
+
     @testset "B. the units of y do not change whether a nuisance point resolves" begin
         d = AFP.data(; m = 16, va = 0.4, vpe = 0.0, seed = 13)
         for multiple in (0.0030121305183748847, 0.005154327776456619)
