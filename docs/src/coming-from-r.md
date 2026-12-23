@@ -131,7 +131,8 @@ heritability(hsquared(hs"weight ~ sex + age:sex + animal(1 | id, pedigree = ped)
 
 ## What differs from R
 
-- **Target.** Julia may pick it for you, as above. It is stored in `fit.spec.target`.
+- **Target.** Julia may pick it for you, as above. A message names
+  the one it used.
 - **`BIC()`.** Julia refuses it for the fits where R's own `AIC()` refuses. R
   still returns a `BIC()` for some of those.
 - **`logLik()`** returns a plain number. Use `dof(fit)` and `nobs(fit)` for the rest.

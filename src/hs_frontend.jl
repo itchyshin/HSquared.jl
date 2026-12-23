@@ -134,7 +134,8 @@ summary(fit)
 heritability(fit)
 ```
 
-The fitting method is stored in `fit.spec.target`. When it is not R's default
+`fit.spec.target` names the fitting method; as in R, it is absent for
+`target = "fit_animal_model"`. When it is not R's default
 route, a message names it. With `control = hs_control(engine = "validate")` the
 checked model specification is returned and nothing is fitted.
 """
@@ -209,7 +210,7 @@ function _hsquared(formula, data, family, REML, control)
     end
     warned = _julia_text.(vcat(warned, fitted.warnings))
     foreach(text -> @warn(text), warned)
-    return HSquaredFit(; formula, spec = merge(fitted.spec, (target = String(target),)), payload,
+    return HSquaredFit(; formula, spec = fitted.spec, payload,
         native = fitted.native, result = _wrap_result(fitted.result), warnings = warned,
         bridge_errors = get(fitted, :bridge_errors, Dict{String,String}()))
 end

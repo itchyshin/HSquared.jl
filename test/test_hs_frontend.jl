@@ -86,12 +86,10 @@ end
     @test length(text) == 8
 end
 
-@testset "messages a new user meets, and the stored target" begin
+@testset "messages a new user meets" begin
     f = @hs(y ~ sex + animal(1 | id, pedigree = ped))
     msg(g) = try g(); "" catch e; e isa HSquaredError ? e.message : string("not an HSquaredError: ", e) end
     @test occursin("second argument", msg(() -> hsquared(f, data = dat)))
     @test occursin("inside the formula", msg(() -> hsquared(f, dat; pedigree = ped)))
     @test occursin("backend must be", msg(() -> hs_control(backend = "gpu")))
-    fit = quietly(() -> hsquared(f, dat; control = hs_control(engine = "julia")))
-    @test fit.spec.target == "fit_animal_model"
 end
