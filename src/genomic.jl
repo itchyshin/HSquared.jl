@@ -288,11 +288,40 @@ function _genomic_matrix_fingerprint(kind::AbstractString, matrix::AbstractMatri
 end
 
 
+# Version of the recipe that turns markers into `K` and `Q`. Change it whenever that recipe changes
+# in a way that changes the matrices beyond rounding.
+const _GENOMIC_CONSTRUCTION_RECIPE = "HSquared-genomic-construction-v1"
+
+"""
+    _genomic_construction_fingerprint(id_order_fingerprint, marker_content_fingerprint,
+                                      relationship_method, allele_frequency_source, ridge)
+
+Internal digest of everything that determines a marker-built relationship: the recipe version, the
+ID-order and marker-content digests, the method, the allele-frequency source, and the ridge, written
+in that order under the kind tag `construction`. No computed matrix goes into it, so it is the same
+on every machine. Use it, not the `K` or `Q` digest, to compare fits from two computers.
+"""
+function _genomic_construction_fingerprint(id_order_fingerprint::AbstractString,
+                                           marker_content_fingerprint::AbstractString,
+                                           relationship_method::AbstractString,
+                                           allele_frequency_source::AbstractString, ridge::Real)
+    io = _provenance_buffer("construction")
+    for part in (_GENOMIC_CONSTRUCTION_RECIPE, id_order_fingerprint, marker_content_fingerprint,
+                 relationship_method, allele_frequency_source)
+        _provenance_write_string(io, part)
+    end
+    _provenance_write_float64(io, ridge)
+    return _provenance_digest(io)
+end
+
+
 """
     _genomic_precision_provenance(Q, ids)
 
 Internal provenance for a caller-supplied genomic precision. Construction method, allele-frequency
 source, ridge, scale denominator, and covariance-kernel fingerprint are deliberately unknown.
+`construction_fingerprint` is `nothing`: here `Q` is itself an input, so its exact digest is
+already the same on every machine.
 """
 function _genomic_precision_provenance(Q::AbstractMatrix, ids)
     n = size(Q, 1)
@@ -311,6 +340,7 @@ function _genomic_precision_provenance(Q::AbstractMatrix, ids)
         marker_content_fingerprint = nothing,
         kernel_fingerprint = nothing,
         precision_fingerprint = _genomic_matrix_fingerprint("Q_lambda", values, id_values),
+        construction_fingerprint = nothing,
     )
 end
 
@@ -321,6 +351,12 @@ end
 Internal, bridge-facing construction for the frozen v0.7 genomic activation route. It uses sample
 allele frequencies, unweighted VanRaden method 1, and the supplied ridge, returning every symbolic
 intermediate plus engine-owned semantic provenance. This is not a new public Julia API.
+
+`kernel_fingerprint` and `precision_fingerprint` hash every bit of the computed `K` and `Q`. They are
+records of one run: the last bits depend on the processor and the BLAS build, so they may differ
+between machines and must not be used to compare fits from two computers. Use
+`construction_fingerprint` for that (see `_genomic_construction_fingerprint`), and
+`_genomic_matches_markers` to compare the matrices themselves.
 """
 function _genomic_activation_construction(markers::AbstractMatrix, ids;
                                           marker_names = nothing, ridge::Real = 0.01)
@@ -334,6 +370,8 @@ function _genomic_activation_construction(markers::AbstractMatrix, ids;
     G = genomic_relationship_matrix(M; allele_frequencies = cm.p, method = :vanraden1)
     K = Matrix{Float64}(G) + ridge_value * I
     Q = Matrix{Float64}(genomic_relationship_inverse(G; ridge = ridge_value))
+    id_fingerprint = _genomic_id_order_fingerprint(id_values)
+    marker_fingerprint = _genomic_marker_fingerprint(M, id_values, marker_names)
     provenance = (
         relationship_source = "markers",
         relationship_method = "vanraden1",
@@ -341,13 +379,53 @@ function _genomic_activation_construction(markers::AbstractMatrix, ids;
         ridge = ridge_value,
         scale_denominator = cm.k,
         relationship_scale = "K_lambda",
-        id_order_fingerprint = _genomic_id_order_fingerprint(id_values),
-        marker_content_fingerprint = _genomic_marker_fingerprint(M, id_values, marker_names),
+        id_order_fingerprint = id_fingerprint,
+        marker_content_fingerprint = marker_fingerprint,
         kernel_fingerprint = _genomic_matrix_fingerprint("K_lambda", K, id_values),
         precision_fingerprint = _genomic_matrix_fingerprint("Q_lambda", Q, id_values),
+        construction_fingerprint = _genomic_construction_fingerprint(
+            id_fingerprint, marker_fingerprint, "vanraden1", "sample", ridge_value),
     )
     return (p = cm.p, W = cm.W, k = cm.k, G = G, K = K, Q = Q,
             provenance = provenance)
+end
+
+# Largest entrywise difference allowed between a stored matrix and the one rebuilt from its markers,
+# relative to the largest entry of the rebuilt matrix. Rounding in `Q` grows with the condition
+# number of `K`. At the 2000-animal dense limit with ridge 0.01 that is at most about 4e5, and
+# 4e5 * eps() is about 1e-10. Differences measured between two BLAS kernels were at most 1.5e-15 in
+# `K` and 4.1e-13 in `Q` (60 to 2000 animals, condition numbers up to 1.5e5).
+const _GENOMIC_REBUILD_RTOL = 1e-10
+
+"""
+    _genomic_matches_markers(provenance, K, Q, markers, ids, marker_names)
+
+Internal check that `K` and `Q` are the matrices these markers give, up to rounding. It rebuilds the
+relationship from `markers`, requires the same construction, ID-order and marker-content
+fingerprints as `provenance`, and compares `K` and `Q` with the rebuilt matrices within
+`_GENOMIC_REBUILD_RTOL`. It returns `false`, never an error, when anything is missing, unusable or
+different. The rebuild costs one dense inverse.
+"""
+function _genomic_matches_markers(provenance, K, Q, markers, ids, marker_names)
+    fields = (:construction_fingerprint, :id_order_fingerprint, :marker_content_fingerprint)
+    all(key -> hasproperty(provenance, key), (:relationship_source, :relationship_method,
+        :allele_frequency_source, :ridge, fields...)) || return false
+    # The recipe below builds only this method and allele-frequency source.
+    isequal(provenance.relationship_source, "markers") &&
+        isequal(provenance.relationship_method, "vanraden1") &&
+        isequal(provenance.allele_frequency_source, "sample") &&
+        provenance.ridge isa Real && markers isa AbstractMatrix || return false
+    rebuilt = try
+        _genomic_activation_construction(markers, ids; marker_names = marker_names,
+                                         ridge = provenance.ridge)
+    catch
+        return false
+    end
+    all(key -> isequal(getproperty(provenance, key), getproperty(rebuilt.provenance, key)), fields) ||
+        return false
+    near(A, B) = A isa AbstractMatrix{<:Real} && size(A) == size(B) &&
+        maximum(abs, A - B) <= _GENOMIC_REBUILD_RTOL * maximum(abs, B)
+    return near(K, rebuilt.K) && near(Q, rebuilt.Q)
 end
 
 """
