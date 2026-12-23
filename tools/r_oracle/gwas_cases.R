@@ -56,7 +56,7 @@ markers_all <- list(
 
 make_fit <- function(
   y, X, family = "gaussian", converged = TRUE, status = "converged", sigma_a2 = 0.6, sigma_e2 = 0.9,
-  components = c("animal", "residual"), payload_drop = NULL
+  components = c("animal", "residual"), payload_drop = NULL, Zm = Z, ped_sire = sire, ped_dam = dam
 ) {
   vc <- data.frame(
     component = components,
@@ -64,8 +64,8 @@ make_fit <- function(
     stringsAsFactors = FALSE
   )
   payload <- list(
-    y = y, X = X, Z = Z,
-    pedigree = list(id = ids, sire = sire, dam = dam)
+    y = y, X = X, Z = Zm,
+    pedigree = list(id = ids, sire = ped_sire, dam = ped_dam)
   )
   for (nm in payload_drop) payload[[nm]] <- NULL
   structure(
@@ -102,6 +102,36 @@ fits <- list(
   }),
   noZ = make_fit(y, X_int, payload_drop = "Z")
 )
+
+# ---- genome_wide = TRUE needs one record per animal and unrelated animals ----------------------
+# `fits$base` has relatives and repeated records, so the genome-wide cases that reach the scan use
+# unrelated animals. The other fits pin each refusal.
+founder <- rep(NA_character_, 12)
+records_of <- function(animals) {
+  sparseMatrix(i = seq_along(animals), j = animals, x = 1, dims = c(length(animals), 12))
+}
+gw_fit <- function(animals, related = FALSE, y_records = y[seq_along(animals)], ped_sire = NULL, ped_dam = NULL) {
+  make_fit(
+    y_records, matrix(1, length(animals), 1), Zm = records_of(animals),
+    ped_sire = if (!is.null(ped_sire)) ped_sire else if (related) sire else founder,
+    ped_dam = if (!is.null(ped_dam)) ped_dam else if (related) dam else founder
+  )
+}
+fits <- c(fits, list(
+  unrelated = gw_fit(1:12),
+  unrelated_perfect = gw_fit(1:12, y_records = rep(4, 12)),
+  # a9..a12 are offspring of a1..a8 and have no record
+  unrecorded_relatives = gw_fit(
+    1:8,
+    ped_sire = c(founder[1:8], "a1", "a3", "a5", "a7"), ped_dam = c(founder[1:8], "a2", "a4", "a6", "a8")
+  ),
+  repeated_records = gw_fit(rec_animal),
+  related_animals = gw_fit(1:12, related = TRUE),
+  # a2 and a7 are the first related pair by record order (a6 and a1 come first and last)
+  related_record_order = gw_fit(c(6, 2, 7, 1), related = TRUE),
+  # a5 and a6 share the sire a1, which has no record
+  related_unrecorded_ancestor = gw_fit(c(4, 5, 6), related = TRUE)
+))
 
 # ---- helpers to run R and record what happened -----------------------------------------------
 as_leaf <- function(x) {
@@ -164,10 +194,10 @@ add(record_gwas("mixed_no_colnames", "base", "m_nocol"))
 add(record_gwas("mixed_partial_match", "base", "m6", method = "mi"))
 add(record_gwas("single_default", "base", "m6", method = "single"))
 add(record_gwas("single_covariate", "cov", "m6_shuffled", method = "single"))
-add(record_gwas("single_genome_wide", "base", "m6", method = "single", genome_wide = TRUE, n_permutations = 60L, seed = 7L))
-add(record_gwas("single_genome_wide_default_seed", "base", "m6", method = "single", genome_wide = TRUE, n_permutations = 25L))
-add(record_gwas("single_genome_wide_float_nperm", "base", "m6", method = "single", genome_wide = TRUE, n_permutations = 20.9, seed = 2))
-add(record_gwas("single_genome_wide_string_nperm", "base", "m6", method = "single", genome_wide = TRUE, n_permutations = "15", seed = 2L))
+add(record_gwas("single_genome_wide", "unrelated", "m6", method = "single", genome_wide = TRUE, n_permutations = 60L, seed = 7L))
+add(record_gwas("single_genome_wide_default_seed", "unrelated", "m6", method = "single", genome_wide = TRUE, n_permutations = 25L))
+add(record_gwas("single_genome_wide_float_nperm", "unrelated", "m6", method = "single", genome_wide = TRUE, n_permutations = 20.9, seed = 2))
+add(record_gwas("single_genome_wide_string_nperm", "unrelated", "m6", method = "single", genome_wide = TRUE, n_permutations = "15", seed = 2L))
 add(record_gwas("genome_wide_not_true_is_false", "base", "m6", method = "single", genome_wide = 1))
 add(record_gwas("loco", "base", "m6", method = "loco", marker_groups = groups6))
 add(record_gwas("loco_covariate_shuffled", "cov", "m6_shuffled", method = "loco", marker_groups = groups6))
@@ -175,17 +205,17 @@ add(record_gwas("loco_numeric_groups", "base", "m6", method = "loco", marker_gro
 # edge data
 add(record_gwas("single_marker_mixed", "base", "m_one"))
 add(record_gwas("single_marker_single", "base", "m_one", method = "single"))
-add(record_gwas("single_marker_genome_wide", "base", "m_one", method = "single", genome_wide = TRUE, n_permutations = 30L, seed = 1L))
+add(record_gwas("single_marker_genome_wide", "unrelated", "m_one", method = "single", genome_wide = TRUE, n_permutations = 30L, seed = 1L))
 add(record_gwas("tied_p_mixed", "base", "m_tied"))
 add(record_gwas("tied_p_single", "base", "m_tied", method = "single"))
-add(record_gwas("tied_p_genome_wide", "base", "m_tied", method = "single", genome_wide = TRUE, n_permutations = 30L, seed = 4L))
+add(record_gwas("tied_p_genome_wide", "unrelated", "m_tied", method = "single", genome_wide = TRUE, n_permutations = 30L, seed = 4L))
 add(record_gwas("monomorphic_mixed", "base", "m_mono"))
 add(record_gwas("monomorphic_single", "base", "m_mono", method = "single"))
-add(record_gwas("monomorphic_single_genome_wide", "base", "m_mono", method = "single", genome_wide = TRUE, n_permutations = 10L))
+add(record_gwas("monomorphic_single_genome_wide", "unrelated", "m_mono", method = "single", genome_wide = TRUE, n_permutations = 10L))
 add(record_gwas("monomorphic_loco", "base", "m_mono", method = "loco", marker_groups = groups6))
 add(record_gwas("perfect_fit_single", "perfect", "m6", method = "single"))
 add(record_gwas("perfect_fit_mixed", "perfect", "m6"))
-add(record_gwas("perfect_fit_genome_wide", "perfect", "m6", method = "single", genome_wide = TRUE, n_permutations = 12L, seed = 1L))
+add(record_gwas("perfect_fit_genome_wide", "unrelated_perfect", "m6", method = "single", genome_wide = TRUE, n_permutations = 12L, seed = 1L))
 add(record_gwas("dosage_outside_0_2_mixed", "base", "m_out"))
 # faults that must be caught
 add(record_gwas("missing_genotype", "base", "m_na"))
@@ -236,6 +266,18 @@ add(record_gwas("no_pedigree", "nopedigree", "m6"))
 add(record_gwas("no_Z", "noZ", "m6"))
 # the order of the checks: the genome-wide checks come before the fit checks
 add(record_gwas("order_genome_wide_before_fit", "nongauss", "m6", genome_wide = TRUE))
+
+# genome_wide = TRUE: each refusal, the order of the checks, and the case that must still run
+record_gw <- function(name, fit, markers = "m6") {
+  add(record_gwas(name, fit, markers, method = "single", genome_wide = TRUE, n_permutations = 20L, seed = 1L))
+}
+record_gw("genome_wide_unrecorded_relatives", "unrecorded_relatives")
+record_gw("genome_wide_refuses_repeated_records", "repeated_records")
+record_gw("genome_wide_refuses_related_animals", "related_animals")
+record_gw("genome_wide_refuses_repeated_before_related", "base")
+record_gw("genome_wide_refuses_first_pair_by_record", "related_record_order")
+record_gw("genome_wide_refuses_unrecorded_ancestor", "related_unrecorded_ancestor")
+record_gw("genome_wide_refuses_related_before_markers", "related_animals", "m_na")
 
 # ---- calibration metadata checks (called directly) -------------------------------------------
 good_cal <- list(
@@ -429,7 +471,9 @@ inputs <- list(
     family = f$spec$family$family, converged = f$result$converged,
     optimizer_status = f$result$diagnostics$optimizer_status,
     components = f$result$variance_components$component, estimates = f$result$variance_components$estimate,
-    y = f$payload$y, X = as_leaf(f$payload$X), has_pedigree = !is.null(f$payload$pedigree), has_Z = !is.null(f$payload$Z)
+    y = f$payload$y, X = as_leaf(f$payload$X), has_pedigree = !is.null(f$payload$pedigree), has_Z = !is.null(f$payload$Z),
+    sire = as_leaf(f$payload$pedigree$sire), dam = as_leaf(f$payload$pedigree$dam),
+    rec_animal = if (!is.null(f$payload$Z)) as.integer(apply(as.matrix(f$payload$Z) != 0, 1, which)) else list()
   ))
 )
 payload <- list(
