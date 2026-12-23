@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Changed, and calls that used to run now stop: `gwas(...; method = "single", genome_wide = true)`
+  refuses a fit in which an animal has more than one record, or two animals with records are related
+  in the fit's pedigree (they share an ancestor, or one is an ancestor of the other), with the same
+  message as R. The permutation test treats records as interchangeable, so in those cases it reported
+  too many false positives (measured rates in the help for `gwas`). The calibration is for unrelated
+  animals with one record each, as far as the pedigree shows; relatives missing from the pedigree are
+  not detected. The printed result says so. `genome_wide_marker_scan()` receives no pedigree and
+  cannot check; its help now warns. `gwas()` without `genome_wide` is unchanged. The status row
+  keeps its status with a narrower scope, and `public_covered_count` stays 7.
+
 - New: the provenance of a genomic fit from markers has a `construction_fingerprint`, a digest of
   the individuals and their order, the marker values and names, the method, the allele-frequency
   source, the ridge, and a recipe version. No computed matrix goes into it, so it is the same on

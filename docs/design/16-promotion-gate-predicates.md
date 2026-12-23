@@ -80,7 +80,9 @@ those `missing` items verbatim per open row.
   `(1-α)` quantile rule FAILED anti-conservative (#202) and the fixed-null-reuse simulation
   shortcut is mildly anti-conservative (diagnosed as a sim artifact) — so the covered claim
   is fenced to the **exact per-dataset rule, type-I CONTROL only, fixed-effect/intercept-only**,
-  on the tested LD designs. Retained debts (a 2nd external comparator e.g. GCTA/statgenGWAS,
+  on the tested LD designs. **Scope narrowed (2026-12-23):** unrelated animals with one record
+  each only; with related animals or repeated records the rule gave too many false positives, and
+  `gwas()` now refuses them as far as the fit's pedigree shows. Retained debts (a 2nd external comparator e.g. GCTA/statgenGWAS,
   mixed-model genome-wide calibration, broader-LD/covariate-adjusted + coverage, the #45
   dependency) are **not retired**. The R public surface stays experimental
   (engine-covered ≠ R-public-covered).
