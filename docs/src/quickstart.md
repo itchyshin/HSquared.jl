@@ -1,8 +1,9 @@
 # Get Started
 
-!!! warning "Experimental · engine utilities, not a formula API"
+!!! warning "Experimental · engine utilities"
     `HSquared.jl` is the computational twin of [hsquared](https://itchyshin.github.io/hsquared/).
-    Applied users type the R formula. These pages document the engine.
+    Applied users type the R formula. This page documents the engine. To write the
+    R formula in Julia, see [Coming from R](coming-from-r.md).
     Not in Julia General — install with
     `Pkg.add(url = "https://github.com/itchyshin/HSquared.jl")`;
     do **not** `Pkg.add("HSquared")`
@@ -19,7 +20,7 @@
 `HSquared.jl` is the Julia engine twin of
 [hsquared](https://github.com/itchyshin/hsquared). R users who want a
 formula should start there. This page walks engine utilities and
-experimental low-level fitting — not a public formula API.
+experimental low-level fitting. For formulas, see [Coming from R](coming-from-r.md).
 
 ## Route this first
 
@@ -347,7 +348,7 @@ hsquared(
 
 This R call is executable when the R and Julia packages are installed and the
 local Julia project is configured. The Julia package supplies the engine pieces;
-the R package owns formula parsing and the public user interface.
+R defines the formula grammar, and Julia mirrors it ([Coming from R](coming-from-r.md)).
 
 ## Non-Gaussian marginal caveat
 

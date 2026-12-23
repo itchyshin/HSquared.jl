@@ -1,0 +1,2 @@
+# Saved R answers are checked by hash, so git must not change their line endings (Windows).
+test/fixtures/r_oracle/** -text

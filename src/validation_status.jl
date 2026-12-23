@@ -9,6 +9,15 @@ const _VALIDATION_STATUS_DATA_RAW = (
         "Package loads; this is not modelling evidence.",
     ),
     (
+        "V0-FORMULA-API",
+        "R-like formula interface: hsquared(), result functions and gwas()",
+        "Phase 1",
+        "partial",
+        "`hsquared(@hs(...), data)` and `hs\"...\"` read R's formula grammar, build the model specification, choose the engine target and return R's result list. Saved R answers at hsquared commit 0df2ffd1 are compared in the tests: 293 specification cases (112 accepted, 181 refused by R), 30 fits and one refusal from formula to results, the other nine targets from formula to result, and engine-call cases for each of R's 21 targets and its default route; a missing answer file fails. Deliberate faults (for example Z scaled by 1 + 1e-5) are caught.",
+        "a converged factor-analytic comparison (every compared fit stopped unconverged), use on real data sets by people other than the authors, and formula functions beyond the supported set",
+        "Experimental user interface. R runs most of its models through this same engine, so agreement checks the interface and is not independent evidence for any estimator. Each model keeps the status of its own engine row; nothing is promoted and `public_covered_count` stays 7.",
+    ),
+    (
         "V1-PED",
         "pedigree normalization",
         "Phase 1",

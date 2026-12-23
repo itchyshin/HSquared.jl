@@ -13,6 +13,9 @@ const PLANNED_QUANTGEN_TERMS = (
     :epistasis,
     :relmat,
     :precision,
+    :group,
+    :unknown_parent_group,
+    :inbreeding,
 )
 
 const PLANNED_MODEL_TERMS = (PLANNED_GENOMIC_QTL_TERMS..., PLANNED_QUANTGEN_TERMS...)
@@ -21,7 +24,7 @@ const FORMULA_STATUS_TERMS = (
     "animal(1 | id, pedigree = ped)",
     "permanent(1 | id)",
     "common_env(1 | group)",
-    "maternal_genetic(1 | dam, pedigree = ped)",
+    "maternal_genetic(1 | dam)",
     "maternal_env(1 | dam)",
     "paternal_genetic(1 | sire, pedigree = ped)",
     "paternal_env(1 | sire)",
@@ -56,26 +59,27 @@ const FORMULA_STATUS_PHASES = (
     fill("Phase 3-4", 2)...,
 )
 
-const FORMULA_STATUS_SYNTAX = (
-    "engine bridge",
-    fill("reserved", 17)...,
-    fill("planned", 2)...,
-)
+# Terms a formula can fit: see `_EFFECT_TARGETS` in hs_route.jl, which the tests compare.
+const FITTED_FORMULA_TERMS =
+    (:animal, :permanent, :common_env, :maternal_genetic, :relmat, :precision, :genomic, :single_step)
 
-const FORMULA_STATUS_FITTING = (
-    "experimental Julia engine route only",
-    fill("not available", 19)...,
-)
+_status_term_fits(term) = Symbol(first(split(term, '('))) in FITTED_FORMULA_TERMS && !startswith(term, "animal(trait")
 
-const FORMULA_STATUS_BEHAVIOR = (
-    "R owns and parses this formula syntax. This row describes only the experimental Julia engine route; it does not summarize R's default fitting status.",
-    fill(
-        "Julia does not parse formula terms; this exported marker throws on this route. Separate Julia engine APIs and R formula routes have their own status.",
-        17,
-    )...,
-    "Roadmap syntax for the Julia formula-term route; this diagnostic does not enable trait or covariance syntax.",
-    "R cov = fa() formula syntax remains reserved. The bounded Gaussian T4/K1 fit is a separate expert-control route; see validation_status() and the FA capability record.",
-)
+const FORMULA_STATUS_SYNTAX = map(FORMULA_STATUS_TERMS) do term
+    _status_term_fits(term) ? "parsed" : startswith(term, "animal(trait") ? "planned" : "reserved"
+end
+
+const FORMULA_STATUS_FITTING = map(term -> _status_term_fits(term) ? "experimental" : "not available", FORMULA_STATUS_TERMS)
+
+const FORMULA_STATUS_BEHAVIOR = map(FORMULA_STATUS_TERMS) do term
+    _status_term_fits(term) ?
+    "Use inside `hsquared(@hs(...), data)`, with R's spelling. The interface is experimental; the model keeps the status of its own row in validation_status()." :
+    term == "animal(trait | id, pedigree = ped, cov = us())" ?
+    "Roadmap syntax, refused in a formula. Fit several traits with `cbind(t1, t2) ~ ... + animal(1 | id, pedigree = ped)`." :
+    startswith(term, "animal(trait") ?
+    "R cov = fa() formula syntax remains reserved. The bounded Gaussian T4/K1 fit is a separate expert-control route; see validation_status() and the FA capability record." :
+    "Reserved name, refused in a formula. Separate Julia engine functions have their own status."
+end
 
 """
     FormulaStatusRow
@@ -112,18 +116,14 @@ Base.iterate(status::FormulaStatus, state...) = iterate(status.rows, state...)
 """
     formula_status()
 
-Return a Julia-local diagnostic table for the engine-facing model-term
-vocabulary. The R package owns public formula parsing and its `formula_status()`
-table has a broader inventory; this table is not a mirror of R grammar status.
+List the model terms known to `HSquared.jl` and whether a formula can use them.
 
-Julia does not parse formulas. `syntax_status` and `fitting_status` describe
-only the selected Julia marker or engine route represented by each row, not
-the R formula parser or its full status inventory. `engine bridge` marks the
-experimental low-level animal payload route; `reserved` and `planned` mark
-Julia placeholder or roadmap rows. Bounded FA and genetic GLLVM expert-control
-fits are separate routes and are not activated by `cov = fa()` or by a formula
-term. Consult `validation_status()` and the capability records for those fit
-boundaries.
+`parsed` terms work inside [`hsquared`](@ref) with R's spelling; that interface is
+experimental. `reserved` and `planned` terms are refused. R defines the grammar and
+its own `formula_status()` lists more rows, such as `rr()` and `metafounder()`, which
+also work here. Bounded FA and genetic GLLVM expert-control fits are separate routes
+and are not activated by `cov = fa()`. A parsed term says nothing about how well its
+model has been validated; see [`validation_status`](@ref) for that.
 """
 function formula_status()
     rows = [
@@ -175,9 +175,25 @@ function _planned_model_term_error(name::Symbol)
         " For direct marker-effect fitting, see `fit_snp_blup()` or `fit_snp_blup_reml()`."
     elseif name === :marker_scan
         " For a direct marker scan, see `single_marker_scan()` or `mixed_model_marker_scan()`."
+    elseif name === :group || name === :unknown_parent_group
+        " The grouping term that works is a bare `(1 | group)` with `target = \"multi_effect\"`."
+    elseif name === :inbreeding
+        " Pedigree inbreeding is already used when the relationship inverse is built."
     else
         ""
     end
+    # `rr()` and `metafounder()` work in a formula but are not rows of formula_status().
+    name === :rr && throw(ArgumentError(
+        "`rr()` is a formula term, not a function to call on its own. Use it inside an animal term, for example " *
+        "`hsquared(@hs(y ~ animal(rr(age, order = 2) | id, pedigree = ped)), data; control = hs_control(" *
+        "engine_control = (target = \"random_regression\",)))`; see `formula_status()`."))
+    name === :metafounder && throw(ArgumentError(
+        "`metafounder()` is a formula term, not a function to call on its own. Use it inside a formula, for example " *
+        "`hsquared(@hs(y ~ metafounder(1 | id, pedigree = ped, group = mf_group, Gamma = Gamma)), data; " *
+        "control = hs_control(engine_control = (target = \"metafounder\",)))`; see `formula_status()`."))
+    name in FITTED_FORMULA_TERMS && throw(ArgumentError(
+        "`$(name)()` is a formula term, not a function to call on its own. Use it inside a formula, for example " *
+        "`hsquared(@hs(y ~ animal(1 | id, pedigree = ped) + ...), data)`; see `formula_status()`." * direct))
     throw(
         ArgumentError(
             "`$(name)()` is a reserved formula term; this formula-term route is not implemented." * direct,
@@ -188,20 +204,20 @@ end
 """
     genomic(args...; kwargs...)
 
-Planned genomic relationship model term.
+Genomic relationship model term.
 
-Mirrors the R `genomic()` formula marker. This function is intentionally
-not implemented yet.
+Use it inside a formula given to [`hsquared`](@ref), with R's spelling. Calling it on
+its own is an error.
 """
 genomic(args...; kwargs...) = _planned_model_term_error(:genomic)
 
 """
     single_step(args...; kwargs...)
 
-Planned single-step pedigree/genomic relationship model term.
+Single-step pedigree/genomic relationship model term.
 
-Mirrors the R `single_step()` formula marker. This function is intentionally
-not implemented yet.
+Use it inside a formula given to [`hsquared`](@ref), with R's spelling. Calling it on
+its own is an error.
 """
 single_step(args...; kwargs...) = _planned_model_term_error(:single_step)
 
@@ -238,33 +254,32 @@ qtl_scan(args...; kwargs...) = _planned_model_term_error(:qtl_scan)
 """
     permanent(args...; kwargs...)
 
-Planned permanent-environment model term.
+Permanent-environment model term.
 
-Mirrors the R `permanent()` formula marker. This function is intentionally
-not implemented yet.
+Use it inside a formula given to [`hsquared`](@ref), with R's spelling. Calling it on
+its own is an error.
 """
 permanent(args...; kwargs...) = _planned_model_term_error(:permanent)
 
 """
     common_env(args...; kwargs...)
 
-Planned common-environment model term.
+Common-environment model term.
 
-Mirrors the R `common_env()` formula marker. This function is intentionally
-not implemented yet.
+Use it inside a formula given to [`hsquared`](@ref), with R's spelling. Calling it on
+its own is an error.
 """
 common_env(args...; kwargs...) = _planned_model_term_error(:common_env)
 
 """
     maternal_genetic(args...; kwargs...)
 
-Planned maternal-genetic model term (engine-internal formula marker).
+Maternal-genetic model term.
 
-Mirrors the R `maternal_genetic()` formula marker. This stub is intentionally
-not implemented as a standalone engine path. Note: the correlated 2×2 direct–
+Use it inside a formula given to [`hsquared`](@ref), with R's spelling. Calling it on
+its own is an error. Note: the correlated 2×2 direct–
 maternal capability IS covered at validation scale (opt-in) via
-`fit_direct_maternal_reml` / R `target="direct_maternal"` — this stub is only
-the engine-internal formula-reservation marker, not the fitting entry point.
+`fit_direct_maternal_reml` / R `target="direct_maternal"`.
 """
 maternal_genetic(args...; kwargs...) = _planned_model_term_error(:maternal_genetic)
 
@@ -341,19 +356,80 @@ epistasis(args...; kwargs...) = _planned_model_term_error(:epistasis)
 """
     relmat(args...; kwargs...)
 
-Planned custom relationship-matrix model term.
+Custom relationship-matrix model term.
 
-Mirrors the R `relmat()` formula marker. This function is intentionally
-not implemented yet.
+Use it inside a formula given to [`hsquared`](@ref), with R's spelling. Calling it on
+its own is an error.
 """
 relmat(args...; kwargs...) = _planned_model_term_error(:relmat)
 
 """
     precision(args...; kwargs...)
 
-Planned custom precision-matrix model term.
+Custom precision-matrix model term.
 
-Mirrors the R `precision()` formula marker. This function is intentionally
-not implemented yet.
+Use it inside a formula given to [`hsquared`](@ref), with R's spelling. Calling it on
+its own is an error.
 """
 precision(args...; kwargs...) = _planned_model_term_error(:precision)
+
+"""
+    animal(args...; kwargs...)
+
+Additive-genetic (animal) model term.
+
+Use it inside a formula given to [`hsquared`](@ref), with R's spelling, for example
+`animal(1 | id, pedigree = ped)`. Calling it on its own is an error.
+"""
+animal(args...; kwargs...) = _planned_model_term_error(:animal)
+
+"""
+    group(args...; kwargs...)
+
+Reserved genetic-group model term.
+
+Mirrors the R `group()` formula marker. A formula that uses it is refused. For a
+grouping term that works, see bare `(1 | group)` with `target = "multi_effect"`.
+"""
+group(args...; kwargs...) = _planned_model_term_error(:group)
+
+"""
+    unknown_parent_group(args...; kwargs...)
+
+Reserved unknown-parent-group model term.
+
+Mirrors the R `unknown_parent_group()` formula marker. A formula that uses it is
+refused.
+"""
+unknown_parent_group(args...; kwargs...) = _planned_model_term_error(:unknown_parent_group)
+
+"""
+    inbreeding(args...; kwargs...)
+
+Reserved inbreeding-effect model term.
+
+Mirrors the R `inbreeding()` formula marker. A formula that uses it is refused.
+Pedigree inbreeding is already used when the relationship inverse is built.
+"""
+inbreeding(args...; kwargs...) = _planned_model_term_error(:inbreeding)
+
+"""
+    metafounder(args...; kwargs...)
+
+Metafounder model term.
+
+Use it inside a formula given to [`hsquared`](@ref), with R's spelling, for example
+`metafounder(1 | id, pedigree = ped, group = mf_group, Gamma = Gamma)`. It fits
+with `target = "metafounder"`. Calling it on its own is an error.
+"""
+metafounder(args...; kwargs...) = _planned_model_term_error(:metafounder)
+
+"""
+    rr(args...; kwargs...)
+
+Random-regression marker for an animal term.
+
+Use it inside an animal term given to [`hsquared`](@ref), with R's spelling:
+`animal(rr(age, order = 2) | id, pedigree = ped)`. Calling it on its own is an error.
+"""
+rr(args...; kwargs...) = _planned_model_term_error(:rr)

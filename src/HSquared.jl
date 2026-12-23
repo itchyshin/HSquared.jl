@@ -5,6 +5,7 @@ using Optim
 using Random
 using SHA
 using SparseArrays
+using Tables
 
 export AMDGPUBackend,
     AutoBackend,
@@ -23,8 +24,16 @@ export AMDGPUBackend,
     GaussianLikelihoodResult,
     HendersonMMEResult,
     HSControl,
+    HSFormula,
     HSAnnotationSpec,
     HSData,
+    HSFactor,
+    HSMatrix,
+    HSModelSpec,
+    HSPayload,
+    HSPedigreeSpec,
+    HSSpecList,
+    HSquaredError,
     HSDataExpressionStatusRow,
     HSDataGenotypeStatusRow,
     HSDataIDMap,
@@ -35,6 +44,7 @@ export AMDGPUBackend,
     HSDataMarkerStatusRow,
     HSDataPedigreeStatusRow,
     HSDataStatus,
+    HSDataSummary,
     MetalBackend,
     OneAPIBackend,
     Pedigree,
@@ -42,8 +52,14 @@ export AMDGPUBackend,
     ThreadsBackend,
     ValidationStatus,
     ValidationStatusRow,
+    @hs,
+    @hs_str,
     accuracy,
     animal_model_spec,
+    build_model_spec,
+    model_spec,
+    build_payload,
+    hs_data,
     backend_info,
     bootstrap_variance_component_interval,
     breeding_values,
@@ -133,6 +149,12 @@ export AMDGPUBackend,
     genome_wide_threshold_from_null,
     genome_wide_marker_scan,
     genomic,
+    animal,
+    group,
+    rr,
+    metafounder,
+    unknown_parent_group,
+    inbreeding,
     genomic_relationship_inverse,
     apy_genomic_relationship_inverse,
     genomic_relationship_matrix,
@@ -215,6 +237,8 @@ export AMDGPUBackend,
     repeatability_mme,
     result_payload,
     parse_payload_v2,
+    fit_payload,
+    resolve_target,
     fit_payload_v2,
     result_payload_v2,
     single_marker_scan,
@@ -235,13 +259,19 @@ export AMDGPUBackend,
     multi_effect_sum_ratio_interval,
     variance_components
 
+export HSGwas, gwas, lod_scores, gwas_plot_data
+export autoplot, autoplot_data, plot_data
+
 include("backends.jl")
 include("control.jl")
 include("errors.jl")
 include("pedigree.jl")
 include("data.jl")
 include("sparse_bridge.jl")
+include("hs_fit.jl")
+include("spec_frame.jl")
 include("model_spec.jl")
+include("hs_data_print.jl")
 include("genomic.jl")
 include("takahashi_selinv.jl")
 include("likelihood.jl")
@@ -256,7 +286,29 @@ include("planned_terms.jl")
 include("validation_status.jl")
 include("bridge_payload_v2.jl")
 include("placeholders.jl")
+include("formula.jl")
 include("plotting_ext.jl")
 include("gpu_ext.jl")
+include("hs_extractors.jl")
+include("hs_gwas.jl")
+include("hs_route.jl")
+include("hs_frontend.jl")
+include("hs_plots.jl")
+include("hs_model_summary.jl")
+include("hs_not_a_fit.jl")
+include("hs_docs.jl")
+
+export HSTable, HSNamed, HSMatrix, HSList, HSquaredError, HSquaredFit, HSquaredFitSummary,
+    r_format, print_table,
+    AIC, BIC, logLik, loglikelihood, aic, bic, dof, nobs, coef, fitted, residuals, predict, confint, vcov,
+    fixef, ranef, profile, anova,
+    G_matrix, R_matrix, genetic_covariance, residual_covariance, residual_correlation,
+    gamma_matrix, metafounder_groups, metafounder_effects, specific_variance, latent_breeding_values,
+    eigen_G, repeatability, permanent_effects, common_env_effects, maternal_effects,
+    common_env_proportion, maternal_proportion, common_env_proportion_interval,
+    maternal_proportion_interval, covariance_standard_errors, lod_scores, rr_covariance,
+    random_coefficients, direct_heritability, direct_variance, partner_variance,
+    direct_maternal_covariance, total_heritability, rr_correlation,
+    hs_control, HSFitControl
 
 end

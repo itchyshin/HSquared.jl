@@ -44,6 +44,7 @@ The table below is **generated** from `validation_status()` by
 | id | capability | phase | status | claim boundary |
 | :--- | :--- | :--- | :--- | :--- |
 | `V0-LOAD` | package loading | Phase 0 | covered | Package loads; this is not modelling evidence. |
+| `V0-FORMULA-API` | R-like formula interface: hsquared(), result functions and gwas() | Phase 1 | partial | Experimental user interface. R runs most of its models through this same engine, so agreement checks the interface and is not independent evidence for any estimator. Each model keeps the status of its own engine row; nothing is promoted and `public_covered_count` stays 7. |
 | `V1-PED` | pedigree normalization | Phase 1 | covered | Pedigree validation utility only; no fitting claim. |
 | `V1-AINV-TINY` | sparse Ainv tiny checks | Phase 1 | covered | Direct sparse Ainv utility; not a fitted animal model. |
 | `V1-AINV-MRODE9` | Mrode9 pedigree inverse comparator | Phase 1 | covered_external | Pedigree inverse agreement only; not fitted Mrode output validation. |

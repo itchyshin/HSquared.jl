@@ -47,9 +47,16 @@ at that clone (hsquared#261).
 This engine already has experimental validation-scale fitting: pedigree
 checks, sparse `Ainv`, low-level REML and Henderson MME solves, and
 extractors for heritability, EBVs, and PEV. Those are engine utilities,
-not a public formula API and not a production sparse pipeline.
+not a production sparse pipeline.
 
-`hsquared()` here still throws. Lower-level `fit_animal_model` and
+`hsquared()` accepts R's formula spelling, as an experimental interface:
+
+```julia
+fit = hsquared(@hs(y ~ sex + animal(1 | id, pedigree = ped)), dat)
+heritability(fit)
+```
+
+See [Coming from R](docs/src/coming-from-r.md). Lower-level `fit_animal_model` and
 `fit_ai_reml` exist as experimental engine paths, not the applied
 default. Read `validation_status()` before treating any path as production.
 
@@ -89,10 +96,11 @@ Implemented now:
   `qtl_scan()`, `permanent()`, `common_env()`, `maternal_genetic()`,
   `maternal_env()`, `paternal_genetic()`, `paternal_env()`, `cytoplasmic()`,
   `imprinting()`, `dominance()`, `epistasis()`, `relmat()`, and
-  `HSquared.precision()`; these names error honestly and do not construct
-  model specs yet;
-- `formula_status()` Julia-local engine-term diagnostics. The R package owns
-  public formula parsing and has a broader status table; bounded FA and
+  `HSquared.precision()`. Called on their own they give an error. Inside a
+  formula, `genomic()`, `single_step()`, `permanent()`, `common_env()`,
+  `maternal_genetic()`, `relmat()` and `precision()` work; the rest are refused;
+- `formula_status()`, which lists the terms a formula can use. R defines the
+  grammar and has a broader status table; bounded FA and
   genetic GLLVM expert-control fits are documented as separate routes;
 - `validation_status()` diagnostics for the validation evidence ladder,
   including covered, external, partial, and planned rows;
@@ -244,9 +252,9 @@ Ainv = pedigree_inverse(ped)
 It is no longer unconnected: this `Ainv` is what an `animal_model_spec` is
 built from, and so what the covered AI-REML fitter (`fit_ai_reml`) and the
 sparse MME path consume. What it is not is a *public* fitting entry point —
-the generic Julia `hsquared()` entry point remains a placeholder that throws,
-while supported user-facing fits run through the R package and its Julia bridge
-(see below).
+the formula interface is `hsquared(@hs(...), data)`, which is experimental
+([Coming from R](docs/src/coming-from-r.md)). Supported user-facing fits run
+through the R package and its Julia bridge (see below).
 
 The first Julia data container mirrors the R `hs_data()` input contract:
 
@@ -317,8 +325,7 @@ payload shape. R also allows `animal(1 | id)` to use the bundled pedigree when
 `animal(1 | id, pedigree = ped)` spelling remains the shared portable
 contract. Julia `HSData` object marshalling remains planned.
 
-The planned genomic/QTL and standard quantitative-genetic vocabulary is
-reserved but not implemented:
+These functions list the model terms and what each can do:
 
 ```julia
 planned_model_terms()
@@ -327,12 +334,11 @@ planned_quantgen_terms()
 formula_status()
 ```
 
-Calls such as `genomic()`, `single_step()`, `markers()`, `marker_scan()`, and
-`qtl_scan()` currently throw planned-not-implemented errors. So do planned
-standard quantitative-genetic terms such as `permanent()`, `common_env()`,
-`maternal_genetic()`, `dominance()`, `relmat()`, and
-`HSquared.precision()`. They do not build model specs, fit genomic models, run
-marker/QTL scans, or fit Phase 2+ quantitative-genetic effects.
+Model terms belong inside a formula. Called on their own, they all give an
+error. Inside `@hs(...)`, `genomic()`, `single_step()`, `permanent()`,
+`common_env()`, `maternal_genetic()`, `relmat()` and `precision()` can be fitted
+(experimental). `markers()`, `marker_scan()`, `qtl_scan()`, `dominance()` and the
+other reserved terms are refused.
 
 The first bridge-ready model specification validator is also available:
 
@@ -420,14 +426,12 @@ info.rows
 All rows currently report `execution_available == false` and
 `status == :planned`. This is a status surface, not runtime GPU probing.
 
-The high-level modelling surface is still planned:
+The high-level interface takes a formula and a table (experimental):
 
 ```julia
 using HSquared
 
-fit = hsquared(
-    # planned formula interface
-)
+fit = hsquared(@hs(y ~ sex + animal(1 | id, pedigree = ped)), dat)
 ```
 
 For lower-level bridge-shaped engine work, the direct payload target is
@@ -447,7 +451,7 @@ mme = fit_animal_model(
 )
 ```
 
-`hsquared()` currently throws a Phase 0 not-implemented error. `fit_animal_model`
+`hsquared()` takes a formula and a table; it is experimental. `fit_animal_model`
 works for a validated `AnimalModelSpec` or the direct `y, X, Z, Ainv` payload;
 other calls remain placeholders.
 

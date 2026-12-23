@@ -36,6 +36,17 @@ include("test_issue_407_docs_note.jl")
 include("test_issue_412_monotone_ai_reml.jl")
 include("test_issue_275_mixedmodels_surface.jl")
 
+# The R-like API, each file in its own module so its helpers stay out of the tests below.
+for file in ("test_r_oracle_files", "test_parity_spec", "test_hs_formula", "test_hs_gwas",
+             "test_hs_results", "test_hs_route", "test_hs_frontend",
+             "test_hs_end_to_end", "test_hs_formula_targets", "test_hs_names",
+             "test_hs_ledger_rows", "test_hs_not_a_fit", "test_hs_data_print", "test_hs_names_r")
+    sandbox = Module(Symbol(file))
+    Core.eval(sandbox, :(include(path) = Base.include($sandbox, path)))
+    Core.eval(sandbox, :(using HSquared, Test, LinearAlgebra, SparseArrays, Random, Statistics))
+    Base.include(sandbox, joinpath(@__DIR__, file * ".jl"))
+end
+
 # dense NRM helper lives in src now: HSquared._numerator_relationship (src/pedigree.jl)
 
 function _csv_strings_for_test(path)
@@ -170,6 +181,9 @@ include("test_aqua.jl")
         :epistasis,
         :relmat,
         :precision,
+        :group,
+        :unknown_parent_group,
+        :inbreeding,
     )
     @test planned_model_terms() == (
         :genomic,
@@ -189,6 +203,9 @@ include("test_aqua.jl")
         :epistasis,
         :relmat,
         :precision,
+        :group,
+        :unknown_parent_group,
+        :inbreeding,
     )
 
     grammar = formula_status()
@@ -198,22 +215,26 @@ include("test_aqua.jl")
     @test length(grammar) == 20
     @test [row.term for row in grammar][1] == "animal(1 | id, pedigree = ped)"
     @test grammar[end].term == "animal(trait | id, pedigree = ped, cov = fa(K = 2))"
-    @test [row.syntax_status for row in grammar][1] == "engine bridge"
-    @test [row.fitting_status for row in grammar][1] == "experimental Julia engine route only"
+    @test grammar[1].syntax_status == "parsed"
+    @test grammar[1].fitting_status == "experimental"
+    # The table says a term fits exactly when hsquared() has a route for it.
+    routed = setdiff(union([:animal], keys(HSquared._EFFECT_TARGETS)), [:iid_effects, :metafounder])
+    @test Set(HSquared.FITTED_FORMULA_TERMS) == Set(routed)
+    @test count(row -> row.syntax_status == "parsed", grammar) == length(routed)
     @test all(row.fitting_status == "not available" for row in grammar if row.syntax_status in ("reserved", "planned"))
     @test "permanent(1 | id)" in [row.term for row in grammar]
     @test "precision(1 | id, Q = Q)" in [row.term for row in grammar]
     @test "genomic(1 | id, Ginv = Ginv)" in [row.term for row in grammar]
     @test any(row.syntax_status == "planned" for row in grammar)
-    @test Set(row.syntax_status for row in grammar) == Set(["engine bridge", "reserved", "planned"])
-    @test occursin("R owns and parses", grammar[1].current_behavior)
+    @test Set(row.syntax_status for row in grammar) == Set(["parsed", "reserved", "planned"])
+    @test occursin("experimental", grammar[1].current_behavior)
     @test occursin("R cov = fa() formula syntax remains reserved", grammar[end].current_behavior)
     @test occursin("expert-control route", grammar[end].current_behavior)
     @test !any(occursin("GLLVM", row.term) for row in grammar)
 
     validation = validation_status()
     @test validation isa ValidationStatus
-    @test length(validation) == 56
+    @test length(validation) == 57
     # A18: Documenter status table must stay generated from validation_status().
     status_page = read(joinpath(@__DIR__, "..", "docs", "src", "validation-status.md"), String)
     @test occursin("BEGIN GENERATED validation-status-table", status_page)
@@ -653,12 +674,16 @@ include("test_aqua.jl")
         end
 
         @test err isa ArgumentError
-        @test occursin("`$(name)()` is a reserved formula term", sprint(showerror, err))
-        @test occursin("formula-term route is not implemented", sprint(showerror, err))
+        if name in HSquared.FITTED_FORMULA_TERMS
+            @test occursin("Use it inside a formula", sprint(showerror, err))
+        else
+            @test occursin("`$(name)()` is a reserved formula term", sprint(showerror, err))
+            @test occursin("formula-term route is not implemented", sprint(showerror, err))
+        end
         @test !occursin("no genomic prediction", sprint(showerror, err))
     end
 
-    @test_throws Phase0NotImplementedError hsquared(nothing)
+    @test_throws HSquaredError hsquared(nothing)
     @test_throws Phase0NotImplementedError fit_animal_model(nothing)
 end
 

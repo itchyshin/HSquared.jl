@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- New, experimental: `hsquared()` fits models from R's formula spelling,
+  `hsquared(@hs(y ~ sex + animal(1 | id, pedigree = ped)), dat)`, with R's result
+  functions, `hs_control()` and `gwas()`. It covers the model types the R package
+  can fit. The answers were compared with saved answers from R, which runs most of
+  its models through this same engine, so this checks the interface and not the
+  statistics. See [Coming from R](coming-from-r.md) for the differences. No model
+  changes status and `public_covered_count` stays 7. `hsquared()` used to throw
+  `Phase0NotImplementedError`. `StatsAPI` and `Tables` are new dependencies.
+
+- Changed: `formula_status()` marks the terms a formula can fit as `parsed`, and
+  spells the maternal term `maternal_genetic(1 | dam)`, the form that is accepted.
+
 - Fixed: `nongaussian_heritability()` returned `NaN` for observation-scale h2 of
   Poisson and Gamma log-link models at extreme `mu` (for example `mu = 400`),
   because intermediate `lambda^2` overflowed to `Inf` (`Inf / Inf`) or underflowed
