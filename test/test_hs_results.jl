@@ -622,3 +622,23 @@ end # module
     @test split(shown[1]) == ["t2", "t1"] && first.(split.(shown[2:3])) == ["t2", "t1"]
     @test HSquared._r_signif(-1, 4) == "-1" && HSquared._r_signif(-0.98764, 4) == "-0.9876"
 end
+
+import Logging
+@testset "a multivariate fit that stopped at its iteration limit says so and how to raise it" begin
+    fit = HSquaredFit(; spec = (; method = "REML", family = (; family = "gaussian", link = "identity"), target = "multivariate"),
+        result = HSList(:heritability => HSTable(:term => ["t1"], :estimate => [0.4]), :converged => false,
+            :diagnostics => HSList(:optimizer_status => "not_converged", :iterations => 2000)))
+    warnings(f) = (logger = Test.TestLogger(min_level = Logging.Warn); Logging.with_logger(f, logger);
+        [l.message for l in logger.logs if l.level >= Logging.Warn])
+    got = (; warnings = warnings(() -> heritability(fit)))
+    @test length(got.warnings) == 1
+    @test occursin("The optimizer used 2000 iterations. If that is its iteration limit (the default is 2000), " *
+        "it stopped at the limit before the fit finished. Raise the limit and refit by setting " *
+        "`iterations` in your existing `engine_control` to a larger value than your current limit (for example " *
+        "`iterations = 10000`) and keeping its other entries (such as `target`, `genetic_structure`, `rank` and " *
+        "`julia_project`), because dropping them changes the model; a larger limit can take several times as long.", only(got.warnings))
+    # a fit with another target gets no iteration advice
+    other = HSquaredFit(; result = HSList(:heritability => HSTable(:term => ["animal"], :estimate => [0.4]), :converged => false,
+        :diagnostics => HSList(:optimizer_status => "not_converged", :iterations => 2000)))
+    @test !occursin("iteration limit", only(warnings(() -> heritability(other))))
+end

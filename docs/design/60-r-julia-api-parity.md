@@ -35,7 +35,7 @@ Julia engine, not whether that number is right.
 - `julia_exists`: `TRUE` if the name is in `names(HSquared)` (exported).
 - `julia_status`: `works` (exported and has at least one method that is not the fail-closed `(args...; kwargs...)` stub), `throws` (exported, only the stub), `missing` (not exported). `works` means "has real methods". It does not mean it accepts an hsquared-style fit. Method rows repeat the generic's status.
 - `stage`: the build stage from the plan (3, 4a to 4e, 5).
-- `disposition` and `test_id`: filled from the dispositions file. `matches`: Julia gives R's result and `test_id` is text in a `test/*.jl` file that compares it with R's saved answer. `refuses_both`: both refuse (or both only mark a term inside a formula) and a test checks it. `exception`: needs the owner's acceptance and has no test.
+- `disposition` and `test_id`: filled from the dispositions file. `matches`: Julia gives R's result and `test_id` is text in a `test/*.jl` file that compares it with R's saved answer. `refuses_both`: both refuse (or both only mark a term inside a formula) and a test checks it. `exception`: a deliberate difference with no test. The ten present on 2026-12-23 were accepted by the owner that day; a new one needs the owner's acceptance.
 
 ## Targets columns
 
@@ -64,7 +64,7 @@ Rscript tools/r_oracle/manifest.R             # lists the files that must exist
 Rscript tools/r_oracle/ledger.R               # needs Julia only to read names(HSquared)
 ```
 
-`HSQUARED_R_REPO` sets the R checkout (required). The `fit/` and `design/` files must come from one R commit; `manifest.R` stops if they do not. Some other files (`route/`, `case_*`, `gwas_cases.json`) record `c6a31bbb`; its files are identical to those at `0df2ffd1`.
+`HSQUARED_R_REPO` sets the R checkout (required). The `fit/` and `design/` files must come from one R commit; `manifest.R` stops if they do not. Some other files (`route/`, `case_*`, `gwas_cases.json`) record `cb3168f0`, or `c6a31bbb`, whose files are identical to those at `0df2ffd1`. Against `0df2ffd1`, `cb3168f0` changes only the `gwas()` refusal, the iteration-limit message and their help text.
 
 ## Things to know before using the answers
 
