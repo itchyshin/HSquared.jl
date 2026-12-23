@@ -1,6 +1,6 @@
 # Experimental automatic genetic FA rank selection
 
-Status: experimental Julia route. The tests in this tree exercise its mechanics. No selection-reliability or coverage study exists, and no test in this tree shows an ordinary optimizer-driven K1 selection. This note covers the Julia engine only; no R syntax for this route is on the R package main branch, so none is shown. Public covered count remains seven.
+Status: experimental Julia route. The tests in this tree exercise its mechanics. No selection-reliability or coverage study exists. One test shows an ordinary optimizer-driven K1 selection, on one stored dataset of 40 animals, under the two opt-in Arc1 policies. The route without `optimizer_policy` has no such test. This note covers the Julia engine only; no R syntax for this route is on the R package main branch, so none is shown. Public covered count remains seven.
 
 This comparison asks whether four traits are better described by separate genetic variances or by those variances plus one shared genetic factor. It compares K0 and K1 on the same observations. K0 still estimates a genetic variance for each trait. K counts shared factors; positive uniqueness variances keep the full genetic covariance matrix of full rank.
 
@@ -35,7 +35,7 @@ Both candidate-summary rows remain visible, including refused or unattempted can
 
 The uniqueness floor is 1e-4 in each trait's squared units, so changes in trait units can affect the admissible candidates. Near-floor and start-sensitivity flags are visible. The score is an experimental comparison rule for this singular covariance family. It does not give a probability that a biological rank is true. Fit uncertainty is conditional on the selected rank; selection reliability and selection-adjusted interval coverage require separate evidence.
 
-The retained ordinary optimizer fixtures select K0. Selected-K1 fit construction has controlled witnesses built around eligible K1 fits; an ordinary optimizer-driven K1 selection is not demonstrated by a test in this tree. This execution gap is distinct from rank-recovery or reliability studies, which remain separate work.
+For the route without `optimizer_policy`, the retained ordinary optimizer fixtures select K0. Its selected-K1 results are tested only with controlled witnesses built around eligible K1 fits. For `arc1_v1` and `arc1_v2`, `test/arc1_fixes_fa.jl` runs the full selector with its normal starts on one stored dataset and requires K1. It repeats this with the data multiplied by 30 (`arc1_v2`) and in another trait order (`arc1_v1`). One dataset says nothing about how often the right rank is chosen. Rank-recovery and reliability studies remain separate work.
 
 ## Separate Arc1 optimizer policy
 
@@ -47,4 +47,4 @@ selection = select_fa_rank(Y, X, Z, pedigree;
     optimizer_policy="arc1_v1")
 ```
 
-This policy fixes the per-start iteration budget at 2,000; do not also supply an `iterations` override. Omitting the policy preserves the earlier route. The [Arc1 Gaussian usage note](arc1-experimental-usage.md) documents the profile and bootstrap functions. No Arc1 study or campaign is evidenced here, and selection reliability and interval calibration remain unestablished.
+This policy fixes the per-start iteration budget at 2,000; do not also supply an `iterations` override. Omitting the policy preserves the earlier route, which does not have the refusal for small trait variances or the boundary checks that the Arc1 policies have. The [Arc1 Gaussian usage note](arc1-experimental-usage.md) documents the profile and bootstrap functions. No Arc1 study or campaign is evidenced here, and selection reliability and interval calibration remain unestablished.

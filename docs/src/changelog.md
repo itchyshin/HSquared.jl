@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- New, experimental and opt-in: the Arc 1 functions. `select_fa_rank()` compares no shared genetic
+  factor with one shared genetic factor for four traits. `arc1_profile_repeatability()` and
+  `arc1_confint()` give profile intervals for a repeatability model. `arc1_bootstrap()` gives
+  bootstrap intervals that repeat the whole selection. No default fit changes. How often the selector
+  is right and whether the intervals cover are unknown.
+  - The `arc1_v1` and `arc1_v2` policies refuse a constant trait and any trait whose variance is below
+    0.1 in its recorded units. They reject a start that stops on a boundary while the likelihood still
+    rises, and they give no selection when an attempt that was not accepted has a higher likelihood
+    than the chosen fit.
+  - Profile results give no estimates when the point fit fails or when the design cannot separate the
+    additive and permanent-environment variances. A profile point is refused when a higher likelihood
+    was found at the same value, and one refused point can withhold the whole interval.
+  - `arc1_bootstrap()` forms no interval when `B` is below 41. Its bounds use successful refits only,
+    and its lower bound can never be 0.
+
 - New: the provenance of a genomic fit from markers has a `construction_fingerprint`, a digest of
   the individuals and their order, the marker values and names, the method, the allele-frequency
   source, the ridge, and a recipe version. No computed matrix goes into it, so it is the same on

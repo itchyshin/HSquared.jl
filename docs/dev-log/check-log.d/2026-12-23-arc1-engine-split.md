@@ -6,7 +6,7 @@ Bring the engine and tests of HSquared.jl#498 to current main as experimental co
 
 ## Commands and results
 
-Code tested: `c89d16b7c` (this branch with main `164b92a25`). Later commits add only these records.
+Code tested: `c89d16b7c` (this branch with main `164b92a25`). The later commits of the split added only these records. The source then changed after a numerical review on the same day, so the two suite results below do not cover the current code. See `docs/dev-log/check-log.d/2026-12-23-arc1-review-and-fixes.md`.
 
 | Check | Command | Result |
 | :--- | :--- | :--- |

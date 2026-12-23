@@ -1,6 +1,6 @@
 # Bounded automatic genetic FA-rank contract
 
-Status: design proposal, 2026-10-01. This document does not validate any selector. An experimental implementation exists in this tree (see the [usage note](auto-fa-rank-experimental-usage.md)); it has unit tests only. The current fixed-rank Gaussian FA route remains experimental, and public covered count stays seven.
+Status: design proposal, 2026-10-01. This document does not validate any selector. An experimental implementation exists in this tree (see the [usage note](auto-fa-rank-experimental-usage.md)); it has unit tests and small-data numerical checks by separate AI agents only. The current fixed-rank Gaussian FA route remains experimental, and public covered count stays seven.
 
 ## Model and candidates
 
@@ -65,7 +65,7 @@ With a matched floor, the FA family contains the diagonal covariance at L=0. If 
 
 All tau/2 comparisons above use loglik units because tau is defined in criterion units. Both candidate ranks must be eligible to select a rank. If either fails after its budget, return `selection_status=unavailable`, no selected rank/fit, a reason and all attempts. A sole successful candidate does not win by default. The user may request an explicit fixed rank independently; no silent fallback fit is made.
 
-Near-floor candidates can remain eligible under the experimental score, with `boundary_sensitive=true`. The floor flag is defined for both candidates because both now share c. It is not a claim of uniqueness identification. At or numerically below the bound is an admissibility failure. The fixed absolute floor is unit-dependent; no silent standardization, rescaling or new preprocessing is introduced. Unit-change validation must identify where selection changes because constraints change.
+Near-floor candidates can remain eligible under the experimental score, with `boundary_sensitive=true`. The floor flag is defined for both candidates because both now share c. It is not a claim of uniqueness identification. At or numerically below the bound is an admissibility failure. The fixed absolute floor is unit-dependent; no silent standardization, rescaling or new preprocessing is introduced. The `arc1_v1` and `arc1_v2` policies scale the optimizer's own coordinates by each trait's standard deviation; the data, the model and the floor are not rescaled. Unit-change validation must identify where selection changes because constraints change.
 
 ## Returned object and future bridge
 
@@ -95,4 +95,4 @@ Suggested summary: “This rule preferred zero shared genetic factors (diagonal 
 
 The candidate set, model shape, experimental score/parameter convention, signed difference, tie rule, strict two-candidate eligibility, retry ceiling and returned semantics are frozen for this bounded implementation proposal. The numerical acceptance tolerances above are predeclared engineering checks, not measured successes.
 
-The internal diagonal floor, actual retry initializer, numerical kernel-identification screen and interruption transport are specified acceptance obligations with clear failure outcomes. The experimental implementation has unit tests only; independent checking remains owed. Broader statistical selection performance, defaults and public promotion require the separate validation plan. This contract itself promotes nothing. The experimental source, tests, capability row and validation-debt row that accompany it in this tree make no release change and leave the public covered count at seven.
+The internal diagonal floor, actual retry initializer, numerical kernel-identification screen and interruption transport are specified acceptance obligations with clear failure outcomes. The experimental implementation has unit tests, and separate AI agents checked its numerics on small data on 2026-12-23 (see the [report](../dev-log/after-task/2026-12-23-arc1-review-and-fixes.md)). The independent scientific review and the selection study remain owed. Broader statistical selection performance, defaults and public promotion require the separate validation plan. This contract itself promotes nothing. The experimental source, tests, capability row and validation-debt row that accompany it in this tree make no release change and leave the public covered count at seven.

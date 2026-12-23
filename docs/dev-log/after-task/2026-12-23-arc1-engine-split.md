@@ -16,7 +16,7 @@ Study runners, gate records, result bundles and session files.
 See `docs/dev-log/check-log.d/2026-12-23-arc1-engine-split.md`.
 
 ## Review
-Reviews by separate AI agents removed gate-passed claims and R syntax that does not exist on the R main branch. A claims review on 2026-12-23 found that known failures from #498 had been left out; they are now stated. No reviewer has checked the numerics of all of the roughly 8,700 new source lines.
+Reviews by separate AI agents removed gate-passed claims and R syntax that does not exist on the R main branch. A claims review on 2026-12-23 found that known failures from #498 had been left out; they are now stated. The numerics had not been reviewed when this report was first written. Separate AI agents reviewed them later the same day and found real defects, which were then fixed. See `docs/dev-log/after-task/2026-12-23-arc1-review-and-fixes.md`. This report describes the code before those fixes.
 
 ## Public claims
 Experimental only. No capability moved and the covered count stays 7.
@@ -27,4 +27,4 @@ Experimental only. No capability moved and the covered count stays 7.
 - Selection reliability and interval coverage are unknown.
 
 ## Next actions
-The owner decides whether to merge. A numerical review of the new source is owed before that. A reliability study needs its own plan and approval.
+The owner decides whether to merge. The numerical review owed here has been done; what it left open is in the later report. A reliability study needs its own plan and approval.
