@@ -4736,15 +4736,29 @@ function _arc1_ratio_nuisance(context, target::Symbol, ratio::Float64, s0::Float
                                 nuisance_statuses = [(failures = failure_counts,
                                     examples = failure_examples, allocations = length(cache))])
     best = winners[argmax(getproperty.(winners, :loglik))]
-    competitive_unresolved = allocation_budget_exhausted ||
+    # Every cached value is the likelihood at a feasible allocation with the
+    # ratio fixed, so it is a lower bound for the profile value. Interior grid
+    # values cannot win, and each certified search is trusted to have found the
+    # maximum of its bracket. The certificate (bracket at most 1e-7 wide,
+    # likelihood spread at most 1e-8) holds on any short stretch where the
+    # likelihood is nearly flat, so it does not show that. If a search stops
+    # away from the maximum of its bracket, the winner can lie below a value
+    # that was evaluated. The point is then refused. The comparison uses the
+    # same quantity and the same 1e-8 as the rule for unresolved searches, so
+    # it can only add a refusal for which a higher valid evaluation is in hand.
+    # It does not see a maximum that no evaluation came near.
+    max_valid_loglik = maximum(values(cache); init = best.loglik)
+    higher_evaluation_found = max_valid_loglik > best.loglik + 1e-8
+    competitive_unresolved = allocation_budget_exhausted || higher_evaluation_found ||
         any(ll -> ll >= best.loglik - 1e-8, unresolved_candidates)
     return (loglik = best.loglik,
-            max_valid_loglik = maximum(values(cache); init = best.loglik),
+            max_valid_loglik = max_valid_loglik,
             status = competitive_unresolved ? :nuisance_unresolved : :ok,
             nuisance_statuses = [(kind = :allocation_search, failures = failure_counts,
                 examples = failure_examples, omitted_failures = sum(values(failure_counts); init = 0) -
                     sum(length, values(failure_examples); init = 0), points = length(cache),
                 best_allocation = best.allocation, winner_status = best.status,
+                higher_evaluation_found = higher_evaluation_found,
                 certified_brent_candidates = count(c -> c.status == :brent, candidates),
                 gradient_extrema = nothing)])
 end
