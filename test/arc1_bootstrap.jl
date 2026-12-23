@@ -207,20 +207,29 @@ end
     @test all(attempt.guard_results.schedule_complete for attempt in result.attempts)
     @test all(attempt.guard_results.nesting_witness.status == :passed for attempt in result.attempts)
     @test result.required_usable_count == 3
-    @test result.formed
+    # Changed 2026-12-23: this test used to require that three draws form an
+    # interval (0.105, 0.295). B < 41 is now refused; the type-7 arithmetic on
+    # the same three draws is checked directly below.
+    @test !result.formed
+    @test result.status == :insufficient_bootstrap_count
     @test result.calibration_status == :unverified
     @test result.rank_frequencies == Dict(0 => 2, 1 => 1)
     @test all(a -> a.starts_planned == 24 && a.starts_attempted == 24, result.attempts)
     @test [a.seed for a in result.attempts] == seeds
-    @test result.intervals[1].lower ≈ 0.105 # type-7 over 0.1, 0.2, 0.3
-    @test result.intervals[1].upper ≈ 0.295
+    @test ismissing(result.intervals[1].lower) && ismissing(result.intervals[1].upper)
+    draws = [a.h2[1] for a in result.attempts]
+    @test HSquared._arc1_bootstrap_type7(draws, 0.025) ≈ 0.105 # type-7 over 0.1, 0.2, 0.3
+    @test HSquared._arc1_bootstrap_type7(draws, 0.975) ≈ 0.295
 
     prefix = HSquared._arc1_bootstrap_prefix(result, 2)
     @test prefix.requested_bootstrap_count == 2
     @test prefix.usable_bootstrap_count == 2
-    @test prefix.formed
-    @test prefix.intervals[1].lower ≈ 0.1025
-    @test prefix.intervals[1].upper ≈ 0.1975
+    # Changed 2026-12-23: a two-draw prefix used to form (0.1025, 0.1975).
+    @test !prefix.formed
+    @test prefix.status == :insufficient_bootstrap_count
+    @test ismissing(prefix.intervals[1].lower) && ismissing(prefix.intervals[1].upper)
+    @test HSquared._arc1_bootstrap_type7(draws[1:2], 0.025) ≈ 0.1025
+    @test HSquared._arc1_bootstrap_type7(draws[1:2], 0.975) ≈ 0.1975
     @test result.requested_bootstrap_count == 3 # prefix summarization is pure
     @test result.attempts === prefix.attempts
 
@@ -233,7 +242,10 @@ end
     @test occursin("controlled fit failure", failed.attempts[2].failure_reason)
     @test failed.requested_bootstrap_count == 3
     @test failed.usable_bootstrap_count == 2
-    @test !failed.formed # fixed denominator: ceil(0.99 * 3) == 3
+    @test failed.required_usable_count == 3 # fixed denominator: ceil(0.99 * 3) == 3
+    # B = 3 is refused for its size alone; the 99% rule is tested at B = 41, 199,
+    # 499 and 999, here and in arc1_fixes_boot.jl.
+    @test !failed.formed
     @test all(ismissing, [x.lower for x in failed.intervals])
 
     interrupted_counter = Ref(0)
@@ -386,7 +398,9 @@ end
         a.requested_optimizer_policy == "arc1_v2" &&
         a.covariance_representation == "retained_factors_v1", result.attempts)
     @test all(a -> a.starts_planned == 19 && a.starts_attempted == 19, result.attempts)
-    @test result.usable_bootstrap_count == 3 && result.formed
+    # Changed 2026-12-23: three usable draws used to form an interval.
+    @test result.usable_bootstrap_count == 3 && !result.formed
+    @test result.status == :insufficient_bootstrap_count
 
     state = selection.selected_fit.factor_state
     genetic_factor = HSquared._arc1_bootstrap_v2_genetic_factor(state)

@@ -245,7 +245,11 @@ Run `B` full-reselection bootstrap attempts with exactly `B` distinct explicit
 `UInt64` seeds and an explicit selector policy matching the outer selection
 (`:arc1_v1` or `:arc1_v2`). Each attempt
 reruns the selector. No seed schedule or bootstrap count is chosen implicitly;
-failed attempts remain visible in the result. Interval formation is not evidence of coverage or calibration.
+failed attempts remain visible in the result, but the bounds come from successful refits only.
+Fewer than 41 attempts return `:insufficient_bootstrap_count` with missing bounds.
+A lower bound is always above 0 because of the uniqueness floor, so it is not a test of h2 = 0;
+see `lower_at_uniqueness_floor` on each interval row.
+Interval formation is not evidence of coverage or calibration.
 """
 function arc1_bootstrap(selection, Y, X, Z, pedigree::Pedigree;
                         selector = :arc1_v1, B::Integer, seeds::AbstractVector{UInt64},
