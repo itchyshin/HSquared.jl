@@ -217,9 +217,10 @@ planned. `genome_wide_marker_scan`, `genome_wide_pvalue`, and
 `genome_wide_threshold_from_null` are exported, and `V5-MARKER-THRESHOLD` is
 `covered` in `validation_status()` — but in a narrow, scoped, opt-in sense that
 the bare word "covered" does not carry. What is covered is genome-wide
-significance for a **fixed-effect single-marker scan** under the exact
-per-dataset add-one permutation rule, with the null rebuilt from the analysed
-phenotype on every call, and **type-I control only**, on the validated designs
+significance for a **fixed-effect single-marker scan** on **unrelated animals
+with one record each** under the exact per-dataset add-one permutation rule,
+with the null rebuilt from the analysed phenotype on every call, and **type-I
+control only**, on the validated designs
 (n ∈ 300–2000, m ∈ 100–10000, the tested LD architecture): measured mean type-I
 error 0.0542 / 0.0504 at α = 0.05, with an executed PLINK 1.9 max(T) comparator
 leg. What is *not* covered — and is what the planned list above should have said
@@ -227,6 +228,10 @@ leg. What is *not* covered — and is what the planned list above should have sa
 coverage, broader-LD or covariate-adjusted (Freedman–Lane) calibration, the
 fixed-null-reuse shortcut (which failed its own gate and is banked as a negative
 result), and the map-annotated formula-level `marker_scan()` / `qtl_scan()` API.
+Related animals and repeated records are not covered either: the permutation
+test reports too many false positives there, so `gwas(genome_wide = true)`
+stops as far as the fit's pedigree shows (measured rates in the `gwas` help).
+`genome_wide_marker_scan` receives no pedigree and cannot check.
 None of this is the public default: the public covered count is **7**
 (R-public; G10 multivariate; a claims-register ledger total, not a callable
 function), and this genome-wide marker surface does not move that count. Read
