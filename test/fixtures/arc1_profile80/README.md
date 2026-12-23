@@ -1,7 +1,7 @@
 # N80 profile engineering input
 
 These TSV files are the inputs for one 80-animal, two-record univariate
-repeatability test case used by `test/arc1_profiles_v4.jl`. The response values
+repeatability test case. No test in this tree reads them now. The response values
 were written with Julia's round-trip `repr(Float64)` format. The origin of the
 data (an earlier engineering run) is not in this tree, and no seed is
 regenerated here. The fixture is a numerical test input only. It supports no

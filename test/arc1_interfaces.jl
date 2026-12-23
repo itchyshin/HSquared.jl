@@ -29,35 +29,23 @@ using HSquared
     method_ped = normalize_pedigree(["a"], ["0"], ["0"])
     @test_throws ArgumentError arc1_profile_repeatability(
         [1.0, 2.0], ones(2, 1), ones(2, 1), method_ped;
-        method = :arc1_profile_v2)
+        method = :arc1_profile_v1)
 
     @test HSquared._arc1_profile_method_version("arc1_profile_v1") === :arc1_profile_v1
-    @test HSquared._arc1_profile_method_version("arc1_profile_v2") === :arc1_profile_v2
-    @test HSquared._arc1_profile_method_version("arc1_profile_v3") === :arc1_profile_v3
-    @test HSquared._arc1_profile_method_version("arc1_profile_v4") === :arc1_profile_v4
     @test HSquared._ARC1_PROFILE_METHOD_VERSION === :arc1_profile_v1
-    @test_throws ArgumentError HSquared._arc1_profile_method_version(:arc1_profile_v2)
-    @test_throws ArgumentError HSquared._arc1_profile_method_version("arc1_profile_v5")
-    @test_throws ArgumentError arc1_profile_repeatability(
-        [1.0, 2.0], ones(2, 1), ones(2, 1), method_ped;
-        method="arc1_profile_v1", v3_evidence_sink=Dict{Symbol,Any}())
-    @test_throws ArgumentError arc1_profile_repeatability(
-        [1.0, 2.0], ones(2, 1), ones(2, 1), method_ped;
-        method="arc1_profile_v3", v3_evidence_sink=Dict{Symbol,Int}())
-    v4_preflight_sink = Dict{Symbol,Any}()
-    @test_throws ArgumentError arc1_profile_repeatability(
-        [1.0, 2.0], ones(2, 1), ones(2, 1), method_ped;
-        ids=["wrong"], method="arc1_profile_v4", v3_evidence_sink=v4_preflight_sink)
-    @test v4_preflight_sink[:requested_method_version] == "arc1_profile_v4"
-    @test v4_preflight_sink[:arc1_profile_v3_evaluations] ===
-          v4_preflight_sink[:arc1_profile_v4_evaluations]
-    @test !haskey(v4_preflight_sink, :actual_method_version)
-    preflight_sink = Dict{Symbol,Any}()
-    @test_throws ArgumentError arc1_profile_repeatability(
-        [1.0, 2.0], ones(2, 1), ones(2, 1), method_ped;
-        ids=["wrong"], method="arc1_profile_v3", v3_evidence_sink=preflight_sink)
-    @test preflight_sink[:requested_method_version] == "arc1_profile_v3"
-    @test !haskey(preflight_sink, :actual_method_version)
+    @test_throws ArgumentError HSquared._arc1_profile_method_version(:arc1_profile_v1)
+    # Any other method, a retired version included, stops and names the one there is.
+    for method in ("arc1_profile_v2", "arc1_profile_v3", "arc1_profile_v4", "arc1_profile_v5")
+        refusal = try
+            arc1_profile_repeatability([1.0, 2.0], ones(2, 1), ones(2, 1), method_ped; method)
+            nothing
+        catch err
+            err
+        end
+        @test refusal isa ArgumentError
+        @test occursin(method, sprint(showerror, refusal))
+        @test occursin("the only method is \"arc1_profile_v1\"", sprint(showerror, refusal))
+    end
 
     fake = (method = "arc1_profile_v1", method_version = :arc1_profile_v1,
         source_identity = "same",
@@ -75,28 +63,18 @@ using HSquared
         targets = Dict(:heritability => (confidence_set = [(0.1, 0.8)],
             status = :finite_grid_resolved, formed = true)))
     rows = arc1_confint(fake)
-    fake_v3 = merge(fake, (method = "arc1_profile_v3",
-                           method_version = :arc1_profile_v3))
-    @test length(arc1_confint(fake_v3)) == 1
-    @test_throws ArgumentError arc1_confint(merge(fake_v3,
+    @test length(rows) == 1
+    @test rows[1].estimand == "heritability"
+    @test_throws ArgumentError arc1_confint(merge(fake,
         (method_version = :arc1_profile_v2,)))
-    missing_v3_identity = Base.structdiff(fake_v3, NamedTuple{(:method_version,)}((:arc1_profile_v3,)))
-    @test_throws ArgumentError arc1_confint(missing_v3_identity)
-    fake_v2 = merge(fake, (method = "arc1_profile_v2",
-                           method_version = :arc1_profile_v2))
-    @test length(arc1_confint(fake_v2)) == 1
-    @test_throws ArgumentError arc1_confint(merge(fake_v2,
-        (method_version = :arc1_profile_v1,)))
-    @test_throws ArgumentError arc1_confint(merge(fake_v2,
-        (method = "arc1_profile_v3",)))
-    fake_v4 = merge(fake, (method = "arc1_profile_v4",
-                           method_version = :arc1_profile_v4))
-    @test length(arc1_confint(fake_v4)) == 1
-    @test arc1_confint(fake_v4)[1].estimand == "heritability"
-    @test_throws ArgumentError arc1_confint(merge(fake_v4,
-        (method_version = :arc1_profile_v3,)))
-    @test_throws ArgumentError arc1_confint(merge(fake_v4,
-        (method = "arc1_profile_v5",)))
+    missing_identity = Base.structdiff(fake, NamedTuple{(:method_version,)}((:arc1_profile_v1,)))
+    @test_throws ArgumentError arc1_confint(missing_identity)
+    for method in ("arc1_profile_v2", "arc1_profile_v3", "arc1_profile_v4", "arc1_profile_v5")
+        # Refused whether or not the two identity fields agree with each other.
+        @test_throws ArgumentError arc1_confint(merge(fake, (; method)))
+        @test_throws ArgumentError arc1_confint(merge(fake,
+            (; method, method_version = Symbol(method))))
+    end
     @test HSquared._arc1_interface_variance_components(fake.point_fit) ==
           (sigma_a2 = 0.2, sigma_pe2 = 0.2, sigma_e2 = 0.6)
     tiny_ped = normalize_pedigree(["a", "b", "c", "d"], fill("0", 4), fill("0", 4))

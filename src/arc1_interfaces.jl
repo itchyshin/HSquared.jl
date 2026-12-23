@@ -5,10 +5,9 @@
     arc1_profile_repeatability(y, X, Z, pedigree; ids=pedigree.ids,
                                method="arc1_profile_v1")
 
-Fit the bounded `arc1_profile_v1` or explicitly selected `arc1_profile_v2`,
-`arc1_profile_v3`, or `arc1_profile_v4`
-uncertainty path for a univariate Gaussian
-animal-plus-permanent-environment repeatability design. Each observed animal
+Fit the bounded `arc1_profile_v1` uncertainty path for a univariate Gaussian
+animal-plus-permanent-environment repeatability design. `arc1_profile_v1` is the
+only profile method; any other `method` is an error. Each observed animal
 must have exactly two records. `X` must be finite and full column rank, with
 fewer columns than response rows; the interface does not require an
 intercept-only design. The result profiles additive variance, permanent-
@@ -32,67 +31,14 @@ quantities listed as identified in `identifiability.identified` are reported.
 function arc1_profile_repeatability(y::AbstractVector, X::AbstractMatrix,
                                     Z::AbstractMatrix, pedigree::Pedigree;
                                     ids = pedigree.ids,
-                                    method = "arc1_profile_v1",
-                                    v3_evidence_sink = nothing)
+                                    method = "arc1_profile_v1")
     method_version = _arc1_profile_method_version(method)
-    if v3_evidence_sink !== nothing
-        method_version in (:arc1_profile_v3, :arc1_profile_v4) || throw(ArgumentError(
-            "v3_evidence_sink is only valid with method=\"arc1_profile_v3\" or \"arc1_profile_v4\""))
-        v3_evidence_sink isa Dict{Symbol,Any} || throw(ArgumentError(
-            "v3_evidence_sink must be a mutable Dict{Symbol,Any}"))
-        key, value = :requested_method_version, String(method_version)
-        if haskey(v3_evidence_sink, key) && v3_evidence_sink[key] != value
-            throw(ArgumentError("v3_evidence_sink contains a conflicting method identity"))
-        end
-        v3_evidence_sink[key] = value
-        # The profile implementation records the shared-history stream under
-        # its historical v3 key. Expose the same mutable vector under a v4 key
-        # as well so the R transport can name the requested method while still
-        # retaining every event if the computation is interrupted.
-        if method_version === :arc1_profile_v4
-            v3_key = :arc1_profile_v3_evaluations
-            v4_key = :arc1_profile_v4_evaluations
-            has_v3 = haskey(v3_evidence_sink, v3_key)
-            has_v4 = haskey(v3_evidence_sink, v4_key)
-            v3_values = has_v3 ? v3_evidence_sink[v3_key] : nothing
-            v4_values = has_v4 ? v3_evidence_sink[v4_key] : nothing
-            has_v3 && !(v3_values isa AbstractVector) && throw(ArgumentError(
-                "v3_evidence_sink[:arc1_profile_v3_evaluations] must be a vector"))
-            has_v4 && !(v4_values isa AbstractVector) && throw(ArgumentError(
-                "v3_evidence_sink[:arc1_profile_v4_evaluations] must be a vector"))
-            if has_v3 && has_v4 && v3_values !== v4_values
-                if isempty(v3_values)
-                    v3_values = v4_values
-                elseif isempty(v4_values)
-                    v4_values = v3_values
-                elseif !isequal(v3_values, v4_values)
-                    throw(ArgumentError(
-                        "v3_evidence_sink contains conflicting v3 and v4 evaluation histories"))
-                end
-            end
-            evaluations = has_v3 ? v3_values : has_v4 ? v4_values : Any[]
-            v3_evidence_sink[v3_key] = evaluations
-            v3_evidence_sink[v4_key] = evaluations
-            certificates = get!(v3_evidence_sink, :v4_tail_certificates, Any[])
-            certificates isa AbstractVector || throw(ArgumentError(
-                "v3_evidence_sink[:v4_tail_certificates] must be a vector"))
-        end
-    end
     collect(ids) == pedigree.ids ||
         throw(ArgumentError("ids must match pedigree order exactly"))
     size(Z, 2) == length(pedigree.ids) ||
         throw(ArgumentError("Z columns must match pedigree order"))
     Ainv = pedigree_inverse(pedigree)
-    if v3_evidence_sink !== nothing
-        for (key, value) in ((:actual_method_version, String(method_version)),
-                             (:source_identity, _ARC1_SOURCE_IDENTITY))
-            haskey(v3_evidence_sink, key) && v3_evidence_sink[key] != value &&
-                throw(ArgumentError("v3_evidence_sink contains a conflicting method identity"))
-            v3_evidence_sink[key] = value
-        end
-    end
-    result = _arc1_repeatability_profile_intervals(y, X, Z, Ainv;
-        method_version, v3_evidence_sink)
+    result = _arc1_repeatability_profile_intervals(y, X, Z, Ainv)
     hasproperty(result, :method_version) && result.method_version === method_version ||
         throw(ArgumentError("Arc1 profile result method version does not match the requested method"))
     # `result.point_fit` is a certified maximiser with all three components
@@ -176,9 +122,9 @@ end
 
 function _arc1_profile_method_version(method)
     method isa AbstractString || throw(ArgumentError(
-        "method must be the string \"arc1_profile_v1\", \"arc1_profile_v2\", \"arc1_profile_v3\", or \"arc1_profile_v4\""))
-    method in ("arc1_profile_v1", "arc1_profile_v2", "arc1_profile_v3", "arc1_profile_v4") || throw(ArgumentError(
-        "unsupported Arc1 profile method $(repr(method)); choose \"arc1_profile_v1\", \"arc1_profile_v2\", \"arc1_profile_v3\", or \"arc1_profile_v4\""))
+        "method must be the string \"arc1_profile_v1\""))
+    method == "arc1_profile_v1" || throw(ArgumentError(
+        "unsupported Arc1 profile method $(repr(method)); the only method is \"arc1_profile_v1\""))
     return Symbol(method)
 end
 
@@ -228,9 +174,7 @@ end
 """
     arc1_confint(profile_result)
 
-Return the long interval table for an `arc1_profile_v1`, `arc1_profile_v2`,
-`arc1_profile_v3`, or `arc1_profile_v4`
-result. The five
+Return the long interval table for an `arc1_profile_v1` result. The five
 profiled estimands are additive variance, permanent-environment variance,
 residual variance, heritability, and repeatability. Disconnected formed
 confidence-set segments produce separate rows; refused estimands remain as
@@ -245,7 +189,7 @@ function arc1_confint(profile_result)
         _arc1_profile_method_version(profile_result.method)
     catch error
         error isa ArgumentError || rethrow()
-        throw(ArgumentError("arc1_confint requires an arc1_profile_v1, arc1_profile_v2, arc1_profile_v3, or arc1_profile_v4 result"))
+        throw(ArgumentError("arc1_confint requires an arc1_profile_v1 result"))
     end
     hasproperty(profile_result, :method_version) &&
         profile_result.method_version === method_version ||

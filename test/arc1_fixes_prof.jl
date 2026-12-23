@@ -40,17 +40,6 @@ function dense_reml(y, X, Z, A, components)
     return Float64(-(2sum(log, diag(C.L)) + 2sum(log, diag(M.L)) + dot(r, r)) / 2)
 end
 
-function search(c0, version, target)
-    c = merge(c0, (; method_version = version)); s0 = s0_of(c)
-    point = P._arc1_point_fit(c, s0)
-    point.status === :ok || return (; status = point.status, set = nothing, s0, point)
-    state = P._Arc1ProfileState(c, s0, point.fit.loglik, Dict{Symbol,Dict{Float64,Any}}(),
-        Dict{Symbol,Int}(), point.fit.loglik, Any[], version)
-    found = P._arc1_target_search(state, target,
-        P._arc1_target_estimate(point.fit.components, target))
-    return (; status = found.status, set = found.confidence_set, s0, point)
-end
-
 # The reported profile value must be the likelihood at the reported optimum and
 # must not lie below the likelihood anywhere on a coarse nuisance grid.
 function oracle_gap(d, s0, fixed_ve, result)
@@ -363,45 +352,20 @@ const AFP = Arc1FixesProf
         end
     end
 
-    @testset "D. v2 and v3 resolve residual-variance points that v1 resolves" begin
+    @testset "D. residual-variance points above the estimate, with a dense reference" begin
         d = AFP.data(; m = 20, seed = 1)
         c = AFP.context(d); s0 = AFP.s0_of(c)
         @test HSquared._arc1_profile_fixed_ve_centering_eligible(c, 3, s0)
-        cases = ((:arc1_profile_v2, 3.0), (:arc1_profile_v2, 30.0),
-            (:arc1_profile_v3, 1.4142135623730951))
-        for (version, multiple) in cases
-            @testset "$version at Ve = $multiple s0" begin
+        for multiple in (3.0, 30.0, 1.4142135623730951)
+            @testset "Ve = $multiple s0" begin
                 fixed = multiple * s0
-                reference = HSquared._arc1_raw_nuisance(c, :residual_variance, fixed, s0;
-                    method_version = :arc1_profile_v1)
-                result = HSquared._arc1_raw_nuisance(c, :residual_variance, fixed, s0;
-                    method_version = version)
-                @test reference.status === :ok
+                result = HSquared._arc1_raw_nuisance(c, :residual_variance, fixed, s0)
                 @test result.status === :ok
-                @test result.loglik ≈ reference.loglik atol = 1e-8
                 gap = AFP.oracle_gap(d, s0, fixed, result)
                 @test abs(gap.at_best) <= 1e-8
                 @test gap.above <= 1e-8
             end
         end
-    end
-
-    @testset "D. the v3 corner certificate keeps shared faces out of the candidate maximum" begin
-        full, centred = Ref(-5.0), Ref(-6.0)
-        shared_face = (zero_index = 1, status = :ok, components = [0.0, 0.2, 1.0],
-            loglik = -1.0, centered_loglik = -2.0, max_valid_loglik = -1.0,
-            max_valid_centered_loglik = -2.0, centering_ve = 1.0)
-        refused = HSquared._arc1_profile_v3_double_zero_corner_certificate(
-            (loglik = -5.0,), (loglik = -5.0,), 3, 1.0, 10, [shared_face],
-            (status = :ok, components = [0.0, 0.0, 1.0], loglik = -1.5,
-                centered_loglik = -2.5, centering_ve = 1.0),
-            (status = :face_likelihood_mismatch,), identity, identity, identity, 1.0;
-            maximum_seen = full, centered_maximum_seen = centred)
-        @test refused.status !== :resolved_double_zero_corner
-        @test full[] == -5.0
-        @test centred[] == -6.0
-        @test refused.max_valid_loglik == -5.0
-        @test refused.max_valid_centered_loglik == -6.0
     end
 
     @testset "E. points that failed starts used to refuse, with a dense reference" begin
@@ -427,25 +391,17 @@ const AFP = Arc1FixesProf
             derivative = s0 * HSquared._arc1_profile_objective_gradient(c,
                 [0.0, 0.0, fixed]).component_gradient[1]
             @test abs(derivative) < 5e-6
-            for version in (:arc1_profile_v1, :arc1_profile_v2)
-                near = HSquared._arc1_raw_nuisance(c, :residual_variance, fixed, s0;
-                    method_version = version)
-                @test near.status === :ok
-                gap = AFP.oracle_gap(d, s0, fixed, near)
-                @test abs(gap.at_best) <= 1e-8
-                @test gap.above <= 1e-8
-            end
+            near = HSquared._arc1_raw_nuisance(c, :residual_variance, fixed, s0)
+            @test near.status === :ok
+            gap = AFP.oracle_gap(d, s0, fixed, near)
+            @test abs(gap.at_best) <= 1e-8
+            @test gap.above <= 1e-8
         end
     end
 
-    @testset "E. the stored design determinant is still checked in full" begin
+    @testset "E. the design determinant agrees with a floating-point one" begin
         d = AFP.data(; m = 10, seed = 4, X = :between)
         c = AFP.context(d)
-        @test HSquared._arc1_profile_v4_design_data_matches(c.transformed_design,
-            c.profile_v4_design_data)
-        forged = merge(c.profile_v4_design_data, (; determinant = big(1) // big(1)))
-        @test !HSquared._arc1_profile_v4_design_data_matches(c.transformed_design, forged)
-        # the likelihood constant and the tail bound share the exact determinant
         @test c.design_logabsdet ≈ logdet(c.transformed_design' * c.transformed_design) / 2 atol = 1e-10
     end
 end

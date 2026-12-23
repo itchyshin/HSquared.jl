@@ -3,12 +3,9 @@
 # the coordinator after the profile contract is reviewed.
 
 const _ARC1_PROFILE_METHOD_VERSION = :arc1_profile_v1
-const _ARC1_PROFILE_METHOD_VERSIONS = (:arc1_profile_v1, :arc1_profile_v2,
-    :arc1_profile_v3, :arc1_profile_v4)
 const _ARC1_PROFILE_CUTOFF_95 = 3.841458820694124
-const _ARC1_PROFILE_V4_SEPARATION_TOLERANCE = 1e-8
 
-function _arc1_profile_v4_exact_det(A::AbstractMatrix{<:Real})
+function _arc1_profile_exact_det(A::AbstractMatrix{<:Real})
     n, m = size(A)
     n == m || return nothing
     R = Matrix{Rational{BigInt}}(undef, n, n)
@@ -41,298 +38,20 @@ function _arc1_profile_v4_exact_det(A::AbstractMatrix{<:Real})
     return sign * det
 end
 
-function _arc1_profile_v4_rational_lower(x::Rational{BigInt})
-    numerator_lower = setrounding(BigFloat, RoundDown) do
-        BigFloat(numerator(x))
-    end
-    denominator_upper = setrounding(BigFloat, RoundUp) do
-        BigFloat(denominator(x))
-    end
-    return setrounding(BigFloat, RoundDown) do
-        numerator_lower / denominator_upper
-    end
-end
-
-function _arc1_profile_v4_design_certificate_data(H::AbstractMatrix{Float64})
-    identity = bytes2hex(sha256(reinterpret(UInt8, vec(Matrix{Float64}(H)))))
+# Exact det(H'H) from the stored Float64 entries, or `nothing` when H is outside
+# the supported size, is not finite, or is rank deficient.
+function _arc1_profile_design_determinant(H::AbstractMatrix{Float64})
     n, p = size(H)
-    1 <= p <= 8 && p < n <= 4096 && all(isfinite, H) ||
-        return (status = :design_unsupported, determinant = nothing,
-            design_identity = identity, reason = :design_unsupported, n, p)
+    1 <= p <= 8 && p < n <= 4096 && all(isfinite, H) || return nothing
     exact_H = Matrix{Rational{BigInt}}(undef, n, p)
     for j in 1:p, i in 1:n
         exact_H[i, j] = Rational{BigInt}(H[i, j])
     end
-    determinant = _arc1_profile_v4_exact_det(exact_H' * exact_H)
-    determinant isa Rational && determinant > 0 ||
-        return (status = :gram_rank_failure, determinant = determinant,
-            design_identity = identity, reason = :gram_rank_failure, n, p)
-    return (status = :ok, determinant, design_identity = identity,
-        reason = nothing, n, p)
+    determinant = _arc1_profile_exact_det(exact_H' * exact_H)
+    return determinant isa Rational && determinant > 0 ? determinant : nothing
 end
 
-function _arc1_profile_v4_design_data_matches(H, design_data)
-    design_data isa NamedTuple &&
-        all(field -> hasproperty(design_data, field),
-            (:status, :reason, :determinant, :design_identity, :n, :p)) || return false
-    design_data.status isa Symbol &&
-        design_data.design_identity isa String &&
-        design_data.n isa Integer && !(design_data.n isa Bool) &&
-        design_data.p isa Integer && !(design_data.p isa Bool) || return false
-    if design_data.status === :ok
-        design_data.reason === nothing &&
-            design_data.determinant isa Rational{BigInt} &&
-            design_data.determinant > 0 || return false
-    elseif design_data.status === :gram_rank_failure
-        design_data.reason === :gram_rank_failure &&
-            design_data.determinant isa Rational{BigInt} &&
-            iszero(design_data.determinant) || return false
-    elseif design_data.status === :design_unsupported
-        design_data.reason === :design_unsupported &&
-            design_data.determinant === nothing || return false
-    else
-        return false
-    end
-    size(H) == (design_data.n, design_data.p) || return false
-    exact = _arc1_profile_v4_design_certificate_data(Matrix{Float64}(H))
-    return isequal(design_data, exact)
-end
-
-"""Conservative v4 certificate that every nuisance point with Ve ≥ E is outside."""
-function _arc1_profile_v4_tail_certificate(H::AbstractMatrix, E::Real,
-        point_loglik::Real; cutoff::Real = _ARC1_PROFILE_CUTOFF_95,
-        variance_coefficients = (1.0, 1.0), eigenvalue_contributions = Float64[],
-        precision::Int = 256, normalization_convention,
-        design_data = nothing)
-    unavailable(reason) = (status = :certificate_unavailable, reason,
-        certified = false, E = E, upper_bound = NaN, threshold_lower = NaN,
-        gap_lower = NaN, precision, rounding = :directed_mpfr,
-        determinant = nothing, residual_df = 0, design_identity = nothing,
-        convention = normalization_convention)
-    normalization_convention === :omit_2pi ||
-        return unavailable(:likelihood_convention_mismatch)
-    H isa AbstractMatrix{Float64} || return unavailable(:design_must_be_float64)
-    n, p = size(H)
-    1 <= p <= 8 && p < n <= 4096 || return unavailable(:design_size_unsupported)
-    all(isfinite, H) || return unavailable(:nonfinite_design)
-    all(x -> x isa Real && !(x isa Bool) && isfinite(x) && x >= 0,
-        variance_coefficients) || return unavailable(:invalid_variance_coefficients)
-    all(x -> x isa Real && !(x isa Bool) && isfinite(x) && x >= 0,
-        eigenvalue_contributions) || return unavailable(:invalid_eigenvalue_contributions)
-    E isa Float64 && isfinite(E) && E > 0 ||
-        return unavailable(:nonpositive_tail_boundary)
-    cutoff isa Float64 && isfinite(cutoff) && cutoff > 0 ||
-        return unavailable(:invalid_cutoff)
-    point_loglik isa Float64 && isfinite(point_loglik) ||
-        return unavailable(:invalid_reference_likelihood)
-    precision >= 256 || return unavailable(:precision_below_minimum)
-    ν = n - p
-    ν > 0 || return unavailable(:nonpositive_residual_df)
-    # The context carries the exact determinant, but it is not trusted as a
-    # cache: the check below recomputes it from H and compares every field, so
-    # a record with the right fingerprint and a wrong determinant is refused.
-    data = design_data === nothing ? _arc1_profile_v4_design_certificate_data(H) : design_data
-    _arc1_profile_v4_design_data_matches(H, data) ||
-        return unavailable(:design_context_mismatch)
-    data.status === :ok || return unavailable(data.status)
-    gram_det = data.determinant
-    design_identity = data.design_identity
-    upper, threshold, gap = setprecision(BigFloat, precision) do
-        determinant_lower = setrounding(BigFloat, RoundDown) do
-            log(_arc1_profile_v4_rational_lower(gram_det))
-        end
-        loge_lower = setrounding(BigFloat, RoundDown) do
-            log(BigFloat(E))
-        end
-        inside_lower = setrounding(BigFloat, RoundDown) do
-            BigFloat(ν) * loge_lower + determinant_lower
-        end
-        upper_bound = setrounding(BigFloat, RoundUp) do
-            -BigFloat(0.5) * inside_lower
-        end
-        threshold_lower = setrounding(BigFloat, RoundDown) do
-            BigFloat(point_loglik) - BigFloat(cutoff) / BigFloat(2)
-        end
-        gap_lower = setrounding(BigFloat, RoundDown) do
-            threshold_lower - upper_bound
-        end
-        (upper_bound, threshold_lower, gap_lower)
-    end
-    tolerance = _ARC1_PROFILE_V4_SEPARATION_TOLERANCE
-    certified = gap > BigFloat(tolerance)
-    return (status = certified ? :excluded_tail : :bound_not_separating,
-        reason = certified ? nothing : :conservative_gap_too_small,
-        certified, E = Float64(E), upper_bound = upper,
-        threshold_lower = threshold, gap_lower = gap, precision,
-        rounding = :directed_mpfr, determinant = gram_det, residual_df = ν,
-        design_identity, convention = normalization_convention,
-        point_loglik = Float64(point_loglik), cutoff = Float64(cutoff),
-        separation_tolerance = tolerance,
-        rounding_contract = (rational_numerator = :down,
-            rational_denominator = :up, rational_division = :down,
-            determinant_log = :down,
-            boundary_variance_log = :down, residual_df_product_and_sum = :down,
-            upper_bound_negation_and_product = :up,
-            threshold_subtraction = :down, gap_subtraction = :down),
-        boundary_rounding_contract = (reference_threshold = :down,
-            log_determinant_lower = :down, log_boundary_numerator = :up,
-            residual_df_division = :up, exponential = :up,
-            float_conversion = :nearest_then_nextfloat),
-        determinant_identity = :detD_detHinvDH_equals_detHtH_detCtDC)
-end
-
-function _arc1_profile_v4_tail_boundary(H::AbstractMatrix{Float64}, point_loglik::Real;
-                                         cutoff::Real = _ARC1_PROFILE_CUTOFF_95,
-                                         normalization_convention,
-                                         design_data = nothing)
-    normalization_convention === :omit_2pi || return nothing
-    point_loglik isa Float64 && isfinite(point_loglik) || return nothing
-    cutoff isa Float64 && isfinite(cutoff) && cutoff > 0 || return nothing
-    n, p = size(H)
-    1 <= p <= 8 && p < n <= 4096 || return nothing
-    all(isfinite, H) || return nothing
-    data = design_data === nothing ? _arc1_profile_v4_design_certificate_data(H) : design_data
-    _arc1_profile_v4_design_data_matches(H, data) && data.status === :ok || return nothing
-    determinant = data.determinant
-    ν = n - p
-    T = setprecision(BigFloat, 256) do
-        setrounding(BigFloat, RoundDown) do
-            BigFloat(point_loglik) - BigFloat(cutoff) / 2
-        end
-    end
-    logdet_lower = setprecision(BigFloat, 256) do
-        setrounding(BigFloat, RoundDown) do
-            log(_arc1_profile_v4_rational_lower(determinant))
-        end
-    end
-    # Place the initial boundary beyond equality by four times the declared
-    # likelihood comparison tolerance. The certificate rechecks the result.
-    loge = setprecision(BigFloat, 256) do
-        setrounding(BigFloat, RoundUp) do
-            margin = BigFloat(4) * BigFloat(_ARC1_PROFILE_V4_SEPARATION_TOLERANCE)
-            (-2T - logdet_lower + margin) / BigFloat(ν)
-        end
-    end
-    boundary = setprecision(BigFloat, 256) do
-        setrounding(BigFloat, RoundUp) do
-            exp(loge)
-        end
-    end
-    e = Float64(boundary)
-    return isfinite(e) && e > 0 ? nextfloat(e) : nothing
-end
-
-_arc1_profile_v4_tail_membership(certificate, value) =
-    certificate !== nothing && certificate.certified && value isa Float64 &&
-        isfinite(value) && value >= certificate.E ?
-        :outside_by_bound : :evaluate_profile
-
-function _arc1_profile_v4_candidate_history(records, candidate_id,
-        best_comparison::Real, fixed_ve::Real; certified_shared_solutions = Any[])
-    maximum_seen = -Inf
-    unresolved = false
-    failures = Any[]
-    accepted_statuses = (:ok, :returned, :resolved_lower_bound_by_zero_face,
-        :resolved_projected_face_polish, :resolved_positive_bound_refine,
-        :resolved_double_zero_corner, :boundary)
-    accepted_certificate_statuses = (:ok, :resolved_lower_bound_by_zero_face,
-        :resolved_projected_face_polish, :resolved_positive_bound_refine,
-        :resolved_double_zero_corner, :boundary)
-    for record in records
-        valid = _arc1_profile_v3_has(record, :evaluation_valid) &&
-            _arc1_profile_v3_get(record, :evaluation_valid) === true &&
-            _arc1_profile_v3_has(record, :value) &&
-            _arc1_profile_v3_finite_real(_arc1_profile_v3_get(record, :value))
-        owner = _arc1_profile_v3_has(record, :owner) ?
-            _arc1_profile_v3_get(record, :owner) : nothing
-        source_id = _arc1_profile_v3_has(record, :source_id) ?
-            _arc1_profile_v3_get(record, :source_id) : nothing
-        tag = _arc1_profile_v3_has(record, :centering_ve) ?
-            _arc1_profile_v3_get(record, :centering_ve) : nothing
-        status = _arc1_profile_v3_has(record, :status) ?
-            _arc1_profile_v3_get(record, :status) : nothing
-        tag_valid = tag isa Real && !(tag isa Bool) && isfinite(tag) &&
-            fixed_ve isa Float64 && isfinite(fixed_ve) && fixed_ve > 0 &&
-            tag == fixed_ve
-        if !valid || !tag_valid || !(owner isa Symbol && owner in (:candidate, :shared)) ||
-           !(status isa Symbol && status in accepted_statuses)
-            unresolved = true
-            push!(failures, (reason = :invalid_or_unknown_ownership, record))
-            continue
-        end
-        if owner === :candidate
-            has_candidate_id = _arc1_profile_v3_has(record, :candidate_id)
-            record_candidate_id = has_candidate_id ?
-                _arc1_profile_v3_get(record, :candidate_id) : nothing
-            has_candidate_id && record_candidate_id isa Integer &&
-                !(record_candidate_id isa Bool) && candidate_id isa Integer &&
-                !(candidate_id isa Bool) && record_candidate_id == candidate_id || begin
-                    unresolved = true
-                    push!(failures, (reason = :candidate_owner_mismatch, record))
-                    continue
-                end
-            maximum_seen = max(maximum_seen, Float64(_arc1_profile_v3_get(record, :value)))
-        elseif source_id === nothing || source_id === missing
-            unresolved = true
-            push!(failures, (reason = :shared_source_id_missing, record))
-            continue
-        elseif (certified_index = findfirst(solution ->
-                hasproperty(solution, :source_id) &&
-                isequal(source_id, solution.source_id), certified_shared_solutions)) !== nothing
-            solution = certified_shared_solutions[certified_index]
-            expected_value_valid = hasproperty(solution, :value) &&
-                solution.value isa Float64 && isfinite(solution.value)
-            expected_status = hasproperty(solution, :status) ? solution.status : nothing
-            solution_converged = hasproperty(solution, :converged) &&
-                solution.converged === true
-            recorded_value = Float64(_arc1_profile_v3_get(record, :value))
-            status_matches = _arc1_profile_v3_get(record, :status) === expected_status
-            value_matches = expected_value_valid &&
-                isapprox(recorded_value, solution.value; atol = 1e-8, rtol = 0)
-            winner_status_certified = expected_status in accepted_certificate_statuses
-            winner_value_matches_candidate = expected_value_valid &&
-                isapprox(solution.value, best_comparison; atol = 1e-8, rtol = 0)
-            if solution_converged && winner_status_certified && status_matches && value_matches &&
-               winner_value_matches_candidate
-                continue
-            end
-            unresolved = true
-            push!(failures, (reason = :certified_shared_solution_mismatch, record,
-                expected_status, expected_value = hasproperty(solution, :value) ?
-                    solution.value : nothing, solution_converged, winner_status_certified,
-                winner_value_matches_candidate))
-            continue
-        else
-            if _arc1_profile_v3_has(record, :status) &&
-               !(_arc1_profile_v3_get(record, :status) in
-                 (:ok, :returned, :resolved_lower_bound_by_zero_face,
-                  :resolved_projected_face_polish, :resolved_positive_bound_refine,
-                  :resolved_double_zero_corner, :boundary))
-                unresolved = true
-                push!(failures, (reason = :unresolved_shared_face, record))
-                continue
-            end
-            value = Float64(_arc1_profile_v3_get(record, :value))
-            value >= best_comparison - 1e-8 && begin
-                unresolved = true
-                push!(failures, (reason = :unresolved_shared_competitor, record))
-            end
-        end
-    end
-    own_competitor = maximum_seen > best_comparison + 1e-8 ||
-        maximum_seen >= best_comparison - 1e-8
-    return (max_valid_centered_loglik = maximum_seen,
-        unresolved = unresolved || own_competitor, failures,
-        own_competitor, candidate_id, fixed_ve)
-end
-
-_arc1_profile_v3_finite_real(x) = x isa Real && !(x isa Bool) && isfinite(x)
-
-function _arc1_validate_profile_method_version(method_version::Symbol)
-    method_version in _ARC1_PROFILE_METHOD_VERSIONS ||
-        throw(ArgumentError("unsupported Arc1 profile method version: $method_version"))
-    return method_version
-end
+_arc1_profile_finite_real(x) = x isa Real && !(x isa Bool) && isfinite(x)
 
 # Orthonormal basis of the transformed design, built once per context.
 #
@@ -350,9 +69,8 @@ end
 # lower block of Q stays exactly zero as fixed-Ve centring requires.
 #
 # The constant is 0.5 log det(H'H). When the exact rational determinant is
-# available it is used, so that the reported likelihood and the v4 tail bound,
-# which uses the same exact determinant, share one constant.
-function _arc1_profile_orthonormal_design(H::Matrix{Float64}, m::Int, design_data)
+# available it is used; otherwise the QR factor supplies it.
+function _arc1_profile_orthonormal_design(H::Matrix{Float64}, m::Int, determinant)
     p = size(H, 2)
     none = (design = nothing, triangular = nothing, logabsdet = 0.0)
     all(isfinite, H) || return none
@@ -365,9 +83,9 @@ function _arc1_profile_orthonormal_design(H::Matrix{Float64}, m::Int, design_dat
     Q = Matrix{Float64}(factor.Q)[:, 1:p]
     all(isfinite, Q) || return none
     design = lower_zero ? vcat(Q, zeros(size(H, 1) - m, p)) : Q
-    logabsdet = if design_data.status === :ok
+    logabsdet = if determinant !== nothing
         setprecision(BigFloat, 256) do
-            Float64(log(BigFloat(design_data.determinant)) / 2)
+            Float64(log(BigFloat(determinant)) / 2)
         end
     else
         sum(x -> log(abs(x)), diag(R))
@@ -454,8 +172,7 @@ function _arc1_profile_context(y::AbstractVector, X::AbstractMatrix,
     H = vcat(eig.vectors' * X_sum, X_difference)
     z = vcat(eig.vectors' * (y_sum - X_sum * baseline_beta),
              y_difference - X_difference * baseline_beta)
-    profile_v4_design_data = _arc1_profile_v4_design_certificate_data(H)
-    orthonormal = _arc1_profile_orthonormal_design(H, m, profile_v4_design_data)
+    orthonormal = _arc1_profile_orthonormal_design(H, m, _arc1_profile_design_determinant(H))
     convention = loglik_convention_fields(LOGLIK_CONVENTION_OMIT_2PI, n, p)
     return merge((
         y = Vector{Float64}(yv),
@@ -471,7 +188,6 @@ function _arc1_profile_context(y::AbstractVector, X::AbstractMatrix,
         orthonormal_source = H,
         design_triangular = orthonormal.triangular,
         design_logabsdet = orthonormal.logabsdet,
-        profile_v4_design_data,
         baseline_beta = Vector{Float64}(baseline_beta),
         nobs = n,
         nfixed = p,
@@ -787,1037 +503,6 @@ function _arc1_profile_resolved_polish_certificate_valid(record, centered_active
         record.polished_boundary_certificate, centered_active)
 end
 
-function _arc1_profile_v3_corner_certificate_valid(record, fixed_ve::Real)
-    required = (:status, :components, :loglik, :centered_loglik,
-        :centering_ve, :max_valid_loglik, :max_valid_centered_loglik,
-        :original_native, :returned_native, :initial_certificate,
-        :intersection, :point_scores, :centered_score_spread,
-        :physical_gradient, :forward_differences, :observations, :iterations)
-    all(field -> hasproperty(record, field), required) || return false
-    record.status === :resolved_double_zero_corner || return false
-    record.centering_ve isa Real && !(record.centering_ve isa Bool) &&
-        isfinite(record.centering_ve) && record.centering_ve == fixed_ve || return false
-    record.components isa AbstractVector && length(record.components) == 3 &&
-        record.components == [0.0, 0.0, Float64(fixed_ve)] || return false
-    intersection = record.intersection
-    intersection isa NamedTuple && hasproperty(intersection, :status) &&
-        intersection.status === :ok && hasproperty(intersection, :components) &&
-        intersection.components == record.components &&
-        hasproperty(intersection, :loglik) &&
-        _arc1_profile_v3_finite_real(intersection.loglik) &&
-        hasproperty(intersection, :centered_loglik) &&
-        _arc1_profile_v3_finite_real(intersection.centered_loglik) &&
-        _arc1_profile_centering_tag_matches(intersection, fixed_ve) || return false
-    hasproperty(record, :point_scores) &&
-        haskey(record.point_scores, :saved_intersection) || return false
-    saved = record.point_scores[:saved_intersection]
-    hasproperty(saved, :full) && saved.full == intersection.loglik &&
-        hasproperty(saved, :centered) && saved.centered == intersection.centered_loglik ||
-        return false
-    for field in (:loglik, :centered_loglik, :max_valid_loglik,
-                  :max_valid_centered_loglik, :centered_score_spread)
-        _arc1_profile_v3_finite_real(getproperty(record, field)) || return false
-    end
-    record.centered_score_spread <= 1e-8 || return false
-    record.forward_differences isa AbstractVector &&
-        length(record.forward_differences) == 6 || return false
-    record.observations isa AbstractVector || return false
-    record.iterations isa NamedTuple &&
-        all(key -> hasproperty(record.iterations, key),
-            (:original, :continuation, :combined, :allowance)) || return false
-    return true
-end
-
-const _ARC1_PROFILE_V3_FULL_HISTORY_FIELDS = (
-    :loglik, :full, :max_valid_loglik, :original_loglik, :original_max_valid_loglik,
-    :candidate_loglik, :certificate_loglik, :continuation_loglik,
-    :projected_loglik, :face_loglik, :candidate_max_valid_loglik,
-    :certificate_max_valid_loglik, :original_native_loglik,
-    :original_native_max_valid_loglik, :returned_native_loglik,
-    :returned_continuation_loglik,
-    :endpoint_loglik, :lower_endpoint_loglik, :lower_loglik, :probe_loglik,
-    :forward_logliks,
-)
-const _ARC1_PROFILE_V3_CENTERED_HISTORY_FIELDS = (
-    :centered, :centered_loglik, :max_valid_centered_loglik,
-    :candidate_centered_loglik, :projected_centered_loglik,
-    :face_centered_loglik, :candidate_max_valid_centered_loglik,
-    :original_native_centered_loglik, :original_native_max_valid_centered_loglik,
-    :returned_native_centered_loglik, :returned_native_max_valid_centered_loglik,
-    :continuation_centered_loglik, :certificate_centered_loglik,
-    :endpoint_centered_loglik, :probe_centered_loglik,
-)
-const _ARC1_PROFILE_V3_NESTED_HISTORY_FIELDS = (
-    :original_native, :returned_native, :returned_continuation, :continuation,
-    :initial_certificate, :boundary_certificate, :physical_zero_endpoint_certificate,
-    :intersection, :exact_zero_intersection, :exact_zero_faces, :faces,
-    :candidates, :point_scores, :forward_differences, :points, :probes, :observations,
-)
-
-_arc1_profile_v3_has(record, field::Symbol) = record isa AbstractDict ?
-    (haskey(record, field) || haskey(record, String(field))) : hasproperty(record, field)
-_arc1_profile_v3_get(record, field::Symbol) = record isa AbstractDict ?
-    (haskey(record, field) ? record[field] : record[String(field)]) : getproperty(record, field)
-
-function _arc1_profile_v3_direct_score_status_valid(record)
-    _arc1_profile_v3_has(record, :evaluation_valid) &&
-        return _arc1_profile_v3_get(record, :evaluation_valid) === true
-    _arc1_profile_v3_has(record, :status) || return true
-    status = _arc1_profile_v3_get(record, :status)
-    return status in (:ok, :resolved_lower_bound_by_zero_face,
-        :resolved_projected_face_polish, :resolved_positive_bound_refine,
-        :resolved_double_zero_corner, :resolved_physical_zero_endpoint, :boundary, :brent,
-        :face_likelihood_mismatch, :projected_gradient_unresolved)
-end
-
-function _arc1_profile_v3_sink_record!(sink, target::Symbol, fixed_ve::Real)
-    sink === nothing && return nothing
-    sink isa Dict{Symbol,Any} || throw(ArgumentError(
-        "v3_evidence_sink must be Dict{Symbol,Any}"))
-    evaluations = get!(sink, :arc1_profile_v3_evaluations, Any[])
-    evaluations isa AbstractVector || throw(ArgumentError(
-        "v3_evidence_sink[:arc1_profile_v3_evaluations] must be a vector"))
-    record = Dict{Symbol,Any}(:target => target, :fixed_value => Float64(fixed_ve),
-        :status => :started, :events => Any[], :producer_history => Any[],
-        :max_valid_loglik => -Inf, :max_valid_centered_loglik => -Inf,
-        :provenance_failures => Any[])
-    push!(evaluations, record)
-    return record
-end
-
-function _arc1_profile_v3_history!(full_maximum::Base.RefValue{Float64},
-        centered_maximum::Base.RefValue{Float64}, record, fixed_ve::Real;
-        sink_record = nothing, path::AbstractString = "root", owner = :shared,
-        candidate_id = nothing)
-    provenance_failures = Any[]
-    visited = 0
-    active = IdDict{Any,Nothing}()
-    record_failure(item_path, field, reason; value = nothing, tag = nothing) = begin
-        failure = (; path = item_path, field, reason, value, tag,
-            expected_ve = Float64(fixed_ve))
-        push!(provenance_failures, failure)
-        sink_record === nothing || push!(sink_record[:provenance_failures], failure)
-        failure
-    end
-    add_full(value, item_path, field) = begin
-        if value isa Real && !(value isa Bool) && isfinite(value)
-            full_maximum[] = max(full_maximum[], Float64(value))
-            sink_record === nothing || (sink_record[:max_valid_loglik] = max(
-                get(sink_record, :max_valid_loglik, -Inf), Float64(value)))
-        end
-        nothing
-    end
-    add_centered(value, tag, item_path, field) = begin
-        if value isa Real && !(value isa Bool) && isfinite(value) &&
-           tag isa Real && !(tag isa Bool) && isfinite(tag) && tag == fixed_ve
-            centered_maximum[] = max(centered_maximum[], Float64(value))
-            sink_record === nothing || (sink_record[:max_valid_centered_loglik] = max(
-                get(sink_record, :max_valid_centered_loglik, -Inf), Float64(value)))
-        elseif value isa Real && !(value isa Bool) && isfinite(value)
-            record_failure(item_path, field, :centered_provenance_mismatch; value, tag)
-        end
-        nothing
-    end
-    function visit(item, item_path, depth, inherited_owner = owner,
-            inherited_candidate_id = candidate_id)
-        item === nothing && return
-        if depth > 12
-            record_failure(item_path, :history, :supported_depth_exceeded)
-            return
-        end
-        tracked_container = item isa NamedTuple || item isa AbstractDict ||
-            item isa AbstractVector
-        if tracked_container
-            if haskey(active, item)
-                record_failure(item_path, :history, :cycle_detected)
-                return
-            end
-            active[item] = nothing
-        end
-        if item isa NamedTuple || item isa AbstractDict
-            item_owner = inherited_owner
-            item_candidate_id = inherited_candidate_id
-            if _arc1_profile_v3_has(item, :owner)
-                explicit_owner = _arc1_profile_v3_get(item, :owner)
-                if explicit_owner === :candidate || explicit_owner === :shared
-                    item_owner = explicit_owner
-                    item_candidate_id = explicit_owner === :candidate &&
-                        _arc1_profile_v3_has(item, :candidate_id) ?
-                        _arc1_profile_v3_get(item, :candidate_id) : nothing
-                else
-                    record_failure(item_path, :owner, :invalid_explicit_owner)
-                    item_owner = nothing
-                    item_candidate_id = nothing
-                end
-            elseif _arc1_profile_v3_has(item, :producer_source_id)
-                producer_source_id = _arc1_profile_v3_get(item, :producer_source_id)
-                if producer_source_id isa Tuple && !isempty(producer_source_id) &&
-                   first(producer_source_id) in (:exact_zero_face, :exact_zero_intersection)
-                    item_owner = :shared
-                    item_candidate_id = nothing
-                end
-            end
-            if item_owner === :candidate &&
-               !(item_candidate_id isa Integer && !(item_candidate_id isa Bool))
-                record_failure(item_path, :candidate_id, :invalid_candidate_id)
-                item_owner = nothing
-                item_candidate_id = nothing
-            end
-            visited += 1
-            sink_record === nothing || push!(sink_record[:producer_history],
-                (; path = item_path, owner = item_owner,
-                    candidate_id = item_candidate_id,
-                    source_id = (:producer_record, item_owner, item_candidate_id,
-                        item_path, visited), record = item))
-            if _arc1_profile_v3_has(item, :kind) && _arc1_profile_v3_has(item, :value) &&
-               _arc1_profile_v3_has(item, :status)
-                kind = _arc1_profile_v3_get(item, :kind)
-                value = _arc1_profile_v3_get(item, :value)
-                status = _arc1_profile_v3_get(item, :status)
-                explicit_valid = _arc1_profile_v3_has(item, :evaluation_valid) &&
-                    _arc1_profile_v3_get(item, :evaluation_valid) === true
-                if item_owner !== nothing && status === :returned && explicit_valid && value isa Real &&
-                   !(value isa Bool) && isfinite(value)
-                    if kind === :full
-                        add_full(value, item_path, :value)
-                    elseif kind === :centered
-                        tag = _arc1_profile_v3_has(item, :centering_ve) ?
-                            _arc1_profile_v3_get(item, :centering_ve) : nothing
-                        add_centered(value, tag, item_path, :value)
-                    end
-                elseif status === :returned && !explicit_valid
-                    # A returned callback record is only history after its producer
-                    # validated the callback's likelihood. Returned optimizer state
-                    # and finite penalty values are not likelihood evidence.
-                    record_failure(item_path, :value, :evaluation_validity_missing)
-                end
-            end
-            for field in _ARC1_PROFILE_V3_FULL_HISTORY_FIELDS
-                _arc1_profile_v3_has(item, field) || continue
-                value = _arc1_profile_v3_get(item, field)
-                declared_maximum = field in (:max_valid_loglik,
-                    :original_max_valid_loglik, :candidate_max_valid_loglik,
-                    :certificate_max_valid_loglik, :original_native_max_valid_loglik,
-                    :returned_native_max_valid_loglik)
-                producer_validity = if field === :endpoint_loglik ||
-                                       (field === :loglik &&
-                                        _arc1_profile_v3_has(item,
-                                            :endpoint_loglik_valid))
-                    _arc1_profile_v3_has(item, :endpoint_loglik_valid) &&
-                        _arc1_profile_v3_get(item, :endpoint_loglik_valid) === true
-                elseif field === :lower_loglik
-                    _arc1_profile_v3_has(item, :lower_loglik_valid) &&
-                        _arc1_profile_v3_get(item, :lower_loglik_valid) === true
-                elseif field in (:forward_logliks,)
-                    _arc1_profile_v3_has(item, :forward_logliks_valid) &&
-                        _arc1_profile_v3_get(item, :forward_logliks_valid) === true
-                else
-                    _arc1_profile_v3_direct_score_status_valid(item)
-                end
-                (declared_maximum || producer_validity) || continue
-                if field === :forward_logliks && value isa AbstractVector
-                    for (index, likelihood) in pairs(value)
-                        add_full(likelihood, "$item_path.$field[$index]", field)
-                    end
-                else
-                    add_full(value, item_path, field)
-                end
-            end
-            for field in _ARC1_PROFILE_V3_CENTERED_HISTORY_FIELDS
-                _arc1_profile_v3_has(item, field) || continue
-                value = _arc1_profile_v3_get(item, field)
-                declared_maximum = field in (:max_valid_centered_loglik,
-                    :candidate_max_valid_centered_loglik,
-                    :original_native_max_valid_centered_loglik,
-                    :returned_native_max_valid_centered_loglik)
-                centered_validity = if field in (:centered_loglik,
-                        :endpoint_centered_loglik) &&
-                    _arc1_profile_v3_has(item, :endpoint_centered_loglik_valid)
-                    _arc1_profile_v3_get(item, :endpoint_centered_loglik_valid) === true
-                elseif _arc1_profile_v3_has(item,
-                        :centered_evaluation_valid)
-                    _arc1_profile_v3_get(item, :centered_evaluation_valid) === true
-                else
-                    _arc1_profile_v3_direct_score_status_valid(item)
-                end
-                centered_validity || declared_maximum || continue
-                original_field = startswith(String(field), "original_native_")
-                field_tag = if original_field
-                    _arc1_profile_v3_has(item, :original_native_centering_ve) ?
-                        _arc1_profile_v3_get(item, :original_native_centering_ve) : nothing
-                else
-                    _arc1_profile_v3_has(item, :centering_ve) ?
-                        _arc1_profile_v3_get(item, :centering_ve) : nothing
-                end
-                add_centered(value, field_tag, item_path, field)
-            end
-            for field in _ARC1_PROFILE_V3_NESTED_HISTORY_FIELDS
-                _arc1_profile_v3_has(item, field) || continue
-                child = _arc1_profile_v3_get(item, field)
-                if field === :point_scores && child isa AbstractDict
-                    for (label, value) in pairs(child)
-                        visit(value, "$item_path.$field[$(repr(label))]", depth + 1,
-                            item_owner, item_candidate_id)
-                    end
-                    continue
-                end
-                if child isa AbstractVector
-                    for (index, value) in pairs(child)
-                        visit(value, "$item_path.$field[$index]", depth + 1,
-                            item_owner, item_candidate_id)
-                    end
-                else
-                    visit(child, "$item_path.$field", depth + 1,
-                        item_owner, item_candidate_id)
-                end
-            end
-        elseif item isa AbstractVector
-            visited += 1
-            for (index, value) in pairs(item)
-                visit(value, "$item_path[$index]", depth + 1,
-                    inherited_owner, inherited_candidate_id)
-            end
-        end
-        tracked_container && delete!(active, item)
-    end
-    visit(record, String(path), 0)
-    if sink_record !== nothing
-        sink_record[:max_valid_loglik] = max(
-            get(sink_record, :max_valid_loglik, -Inf), full_maximum[])
-        sink_record[:max_valid_centered_loglik] = max(
-            get(sink_record, :max_valid_centered_loglik, -Inf), centered_maximum[])
-    end
-    return (; max_valid_loglik = full_maximum[],
-        max_valid_centered_loglik = centered_maximum[],
-        provenance_failures, records_visited = visited)
-end
-
-function _arc1_profile_v2_refinement_eligible(candidate, initial_certificate,
-        target_index::Int, faces)
-    hasproperty(initial_certificate, :status) &&
-        initial_certificate.status == :face_likelihood_mismatch || return false
-    required = (:components, :converged, :optimizer_converged, :optimizer_status,
-        :termination_code, :analytic_gradient_valid, :line_search_failed,
-        :iterations, :free_indices, :finite_difference_errors, :hit_bound,
-        :hit_bound_components)
-    all(field -> hasproperty(candidate, field), required) || return false
-    candidate.converged isa Bool && !candidate.converged || return false
-    candidate.optimizer_converged === true || return false
-    candidate.optimizer_status == "converged" || return false
-    candidate.termination_code == Optim.TerminationCode.NoObjectiveChange || return false
-    candidate.analytic_gradient_valid === true || return false
-    candidate.line_search_failed === false || return false
-    candidate.iterations isa Integer && 0 <= candidate.iterations < 2000 || return false
-    candidate.hit_bound === true || return false
-    contacts = candidate.hit_bound_components
-    _arc1_profile_bound_contacts_valid(contacts) && length(contacts) == 1 || return false
-    contact = only(contacts)
-    contact.component in (1, 2) && contact.component != target_index &&
-        contact.side === :lower || return false
-    candidate.components isa AbstractVector && length(candidate.components) == 3 &&
-        all(x -> x isa Real && !(x isa Bool) && isfinite(x) && x >= 0,
-            candidate.components) || return false
-    candidate.components[contact.component] > 0 || return false
-    free = candidate.free_indices
-    free isa AbstractVector && length(free) == 2 &&
-        sort(Int.(free)) == sort(filter(!=(target_index), 1:3)) || return false
-    remaining = filter(i -> i != contact.component && i != target_index, Int.(free))
-    length(remaining) == 1 || return false
-    errors = candidate.finite_difference_errors
-    errors isa AbstractDict || return false
-    contact_error = get(errors, contact.component, NaN)
-    contact_error isa Real && !(contact_error isa Bool) &&
-        ((isfinite(contact_error) && contact_error <= 5e-6) || contact_error == Inf) ||
-        return false
-    remaining_error = get(errors, only(remaining), NaN)
-    remaining_error isa Real && !(remaining_error isa Bool) &&
-        isfinite(remaining_error) && remaining_error <= 5e-6 || return false
-
-    zero_indices = initial_certificate.zero_indices
-    zero_indices isa AbstractVector && length(zero_indices) == 1 &&
-        only(zero_indices) == contact.component || return false
-    spread = get(initial_certificate, :centered_active, false) ?
-        get(initial_certificate, :likelihood_spread_centered, NaN) :
-        get(initial_certificate, :likelihood_spread, NaN)
-    spread isa Real && !(spread isa Bool) && isfinite(spread) && spread > 1e-8 ||
-        return false
-    matching_faces = filter(face -> hasproperty(face, :zero_index) &&
-        face.zero_index == contact.component && hasproperty(face, :status) &&
-        face.status == :ok, faces)
-    length(matching_faces) == 1 || return false
-    face = only(matching_faces)
-    hasproperty(face, :components) && face.components isa AbstractVector &&
-        length(face.components) == 3 && all(x -> x isa Real && !(x isa Bool) &&
-        isfinite(x) && x >= 0, face.components) || return false
-    hasproperty(face, :loglik) && face.loglik isa Real &&
-        !(face.loglik isa Bool) && isfinite(face.loglik) || return false
-    face.components[contact.component] == 0.0 &&
-        face.components[target_index] == candidate.components[target_index] || return false
-    return true
-end
-
-function _arc1_profile_v3_native_lower_contact_valid(contact, components,
-        component::Int, s0::Float64)
-    hasproperty(contact, :component) && contact.component === component || return false
-    hasproperty(contact, :side) && contact.side === :lower || return false
-    hasproperty(contact, :value) && contact.value isa Real &&
-        !(contact.value isa Bool) && isfinite(contact.value) && contact.value > 0 || return false
-    hasproperty(contact, :log_value) && contact.log_value isa Real &&
-        !(contact.log_value isa Bool) && isfinite(contact.log_value) || return false
-    contact.value === components[component] || return false
-    lower = log(s0 * 2.0^-40)
-    abs(Float64(contact.log_value) - lower) <= 1e-5 || return false
-    abs(log(Float64(contact.value)) - Float64(contact.log_value)) <= 1e-12 || return false
-    return true
-end
-
-function _arc1_profile_v3_original_status(candidate, initial_certificate,
-        target_index::Int, s0::Float64, faces, fixed_ve::Real)
-    target_index == 3 && fixed_ve isa Real && !(fixed_ve isa Bool) &&
-        isfinite(fixed_ve) && fixed_ve > 0 || return :ineligible_context
-    _arc1_profile_v2_refinement_eligible(candidate, initial_certificate,
-        target_index, faces) || return :original_native_record_invalid
-    candidate.iterations isa Integer && !(candidate.iterations isa Bool) &&
-        0 <= candidate.iterations < 2000 || return :original_iteration_count_invalid
-    candidate.optimizer_status isa AbstractString &&
-        candidate.optimizer_status == "converged" || return :original_native_record_invalid
-    candidate.termination_code === Optim.TerminationCode.NoObjectiveChange ||
-        return :original_native_record_invalid
-    candidate.components isa Vector{Float64} && length(candidate.components) == 3 ||
-        return :original_native_record_invalid
-    candidate.free_indices isa Vector{Int} && candidate.free_indices == [1, 2] ||
-        return :original_free_indices_invalid
-    candidate.components[3] == fixed_ve || return :original_target_changed
-    candidate.hit_bound_components isa Vector &&
-        length(candidate.hit_bound_components) == 1 || return :original_contact_invalid
-    contact = only(candidate.hit_bound_components)
-    contact.component isa Int && contact.component in (1, 2) &&
-        _arc1_profile_v3_native_lower_contact_valid(contact, candidate.components,
-            contact.component, s0) || return :original_contact_geometry_invalid
-    candidate.finite_difference_errors isa AbstractDict ||
-        return :original_native_record_invalid
-    hasproperty(candidate, :gradient_norm) &&
-        _arc1_profile_v3_finite_real(candidate.gradient_norm) &&
-        candidate.gradient_norm >= 0 || return :original_gradient_norm_invalid
-    contact_error = get(candidate.finite_difference_errors, contact.component, NaN)
-    contact_error isa Real && !(contact_error isa Bool) &&
-        (contact_error == Inf || (isfinite(contact_error) &&
-            0 <= contact_error <= 5e-6)) ||
-        return :original_contact_fd_invalid
-    remaining = only(filter(!=(contact.component), candidate.free_indices))
-    remaining_error = get(candidate.finite_difference_errors, remaining, NaN)
-    remaining_error isa Real && !(remaining_error isa Bool) &&
-        isfinite(remaining_error) && 0 <= remaining_error <= 5e-6 ||
-        return :original_remaining_fd_invalid
-    hasproperty(candidate, :centering_ve) &&
-        _arc1_profile_centering_tag_matches(candidate, fixed_ve) ||
-        return :original_centering_tag_mismatch
-    for field in (:centered_loglik, :max_valid_centered_loglik)
-        hasproperty(candidate, field) &&
-            _arc1_profile_v3_finite_real(getproperty(candidate, field)) ||
-            return :original_centering_evidence_missing
-    end
-    hasproperty(initial_certificate, :centered_active) &&
-        initial_certificate.status === :face_likelihood_mismatch &&
-        initial_certificate.centered_active === true ||
-        return :initial_certificate_invalid
-    initial_certificate.zero_indices == [contact.component] ||
-        return :initial_certificate_contact_mismatch
-    (!hasproperty(initial_certificate, :centering_ve) ||
-        _arc1_profile_centering_tag_matches(initial_certificate, fixed_ve)) ||
-        return :initial_certificate_centering_tag_mismatch
-    hasproperty(initial_certificate, :likelihood_spread_centered) &&
-        _arc1_profile_v3_finite_real(initial_certificate.likelihood_spread_centered) &&
-        initial_certificate.likelihood_spread_centered > 1e-8 ||
-        return :initial_certificate_not_mismatched
-    matching_faces = filter(face -> hasproperty(face, :zero_index) &&
-        face.zero_index == contact.component && hasproperty(face, :status) &&
-        face.status === :ok, faces)
-    length(matching_faces) == 1 || return :matching_face_invalid
-    face = only(matching_faces)
-    hasproperty(face, :components) && face.components isa AbstractVector &&
-        length(face.components) == 3 && face.components[contact.component] === 0.0 &&
-        face.components[3] === Float64(fixed_ve) || return :matching_face_geometry_invalid
-    _arc1_profile_centering_tag_matches(face, fixed_ve) ||
-        return :matching_face_centering_tag_mismatch
-    hasproperty(face, :centered_loglik) &&
-        _arc1_profile_v3_finite_real(face.centered_loglik) ||
-        return :matching_face_score_invalid
-    return :eligible
-end
-
-function _arc1_profile_v3_native_pair_status(original, continuation,
-        target_index::Int, s0::Float64, residual_df::Real,
-        initial_certificate, faces, fixed_ve::Real)
-    target_index == 3 && isfinite(fixed_ve) && fixed_ve > 0 &&
-        isfinite(s0) && s0 > 0 && isfinite(residual_df) && residual_df > 0 ||
-        return :ineligible_context
-    original_status = _arc1_profile_v3_original_status(original,
-        initial_certificate, target_index, s0, faces, fixed_ve)
-    original_status === :eligible || return original_status
-    required_original = (:centering_ve, :centered_loglik,
-        :max_valid_centered_loglik)
-    all(k -> hasproperty(original, k), required_original) ||
-        return :original_centering_evidence_missing
-    _arc1_profile_centering_tag_matches(original, fixed_ve) ||
-        return :original_centering_tag_mismatch
-    original.iterations isa Integer && !(original.iterations isa Bool) &&
-        0 <= original.iterations < 2000 || return :original_iteration_count_invalid
-    original.free_indices isa AbstractVector &&
-        all(i -> i isa Integer && !(i isa Bool), original.free_indices) &&
-        sort(Int.(original.free_indices)) == [1, 2] ||
-        return :original_free_indices_invalid
-    original.components[3] == fixed_ve || return :original_target_changed
-    original.hit_bound_components isa AbstractVector &&
-        length(original.hit_bound_components) == 1 ||
-        return :original_contact_invalid
-    first_contact = only(original.hit_bound_components)
-    first_contact.component in (1, 2) || return :original_contact_invalid
-    _arc1_profile_v3_native_lower_contact_valid(first_contact,
-        original.components, first_contact.component, s0) ||
-        return :original_contact_geometry_invalid
-    initial_certificate.status === :face_likelihood_mismatch ||
-        return :initial_certificate_invalid
-    initial_certificate.centered_active === true ||
-        return :initial_certificate_centering_inactive
-    initial_certificate.zero_indices == [first_contact.component] ||
-        return :initial_certificate_contact_mismatch
-    (!hasproperty(initial_certificate, :centering_ve) ||
-        _arc1_profile_centering_tag_matches(initial_certificate, fixed_ve)) ||
-        return :initial_certificate_centering_tag_mismatch
-    centered_spread = get(initial_certificate, :likelihood_spread_centered, NaN)
-    centered_spread isa Real && !(centered_spread isa Bool) &&
-        isfinite(centered_spread) && centered_spread > 1e-8 ||
-        return :initial_certificate_not_mismatched
-    matching_faces = filter(face -> hasproperty(face, :zero_index) &&
-        face.zero_index == first_contact.component && hasproperty(face, :status) &&
-        face.status === :ok, faces)
-    length(matching_faces) == 1 || return :matching_face_invalid
-    face = only(matching_faces)
-    hasproperty(face, :components) && face.components isa AbstractVector &&
-        length(face.components) == 3 || return :matching_face_invalid
-    face.components[first_contact.component] === 0.0 &&
-        face.components[3] === fixed_ve || return :matching_face_geometry_invalid
-    _arc1_profile_centering_tag_matches(face, fixed_ve) ||
-        return :matching_face_centering_tag_mismatch
-    hasproperty(face, :centered_loglik) && _arc1_profile_v3_finite_real(face.centered_loglik) ||
-        return :matching_face_score_invalid
-
-    required = (:loglik, :max_valid_loglik, :centered_loglik,
-        :max_valid_centered_loglik, :centering_ve, :components, :converged,
-        :optimizer_converged, :optimizer_status, :termination_code,
-        :analytic_gradient_valid, :line_search_failed, :iterations,
-        :free_indices, :finite_difference_errors, :gradient_norm, :hit_bound,
-        :hit_bound_components)
-    all(k -> hasproperty(continuation, k), required) ||
-        return :continuation_native_record_invalid
-    continuation.loglik isa Real && !(continuation.loglik isa Bool) &&
-        isfinite(continuation.loglik) && continuation.max_valid_loglik isa Real &&
-        !(continuation.max_valid_loglik isa Bool) && isfinite(continuation.max_valid_loglik) ||
-        return :continuation_native_record_invalid
-    _arc1_profile_v3_finite_real(continuation.centered_loglik) &&
-        _arc1_profile_v3_finite_real(continuation.max_valid_centered_loglik) ||
-        return :continuation_native_record_invalid
-    _arc1_profile_centering_tag_matches(continuation, fixed_ve) ||
-        return :continuation_centering_tag_mismatch
-    continuation.components isa AbstractVector && length(continuation.components) == 3 &&
-        all(x -> _arc1_profile_v3_finite_real(x) && x >= 0, continuation.components) ||
-        return :continuation_native_record_invalid
-    continuation.converged === false && continuation.optimizer_converged === true &&
-        continuation.optimizer_status isa AbstractString &&
-        continuation.optimizer_status == "converged" &&
-        continuation.termination_code === Optim.TerminationCode.GradientNorm &&
-        continuation.analytic_gradient_valid === true &&
-        continuation.line_search_failed === false && continuation.hit_bound === true ||
-        return :continuation_native_record_invalid
-    continuation.gradient_norm isa Real && !(continuation.gradient_norm isa Bool) &&
-        isfinite(continuation.gradient_norm) && 0 <= continuation.gradient_norm <= 1e-6 ||
-        return :continuation_native_record_invalid
-    continuation.iterations isa Int &&
-        0 <= continuation.iterations || return :continuation_iteration_count_invalid
-    allowance = 2000 - Int(original.iterations)
-    continuation.iterations <= allowance || return :combined_budget_exceeded
-    original.iterations + continuation.iterations <= 2000 ||
-        return :combined_budget_exceeded
-    continuation.free_indices isa Vector{Int} &&
-        length(continuation.free_indices) == 1 &&
-        only(continuation.free_indices) isa Int ||
-        return :continuation_native_record_invalid
-    second_contact = only(filter(i -> i != first_contact.component, (1, 2)))
-    only(continuation.free_indices) == second_contact ||
-        return :continuation_free_index_invalid
-    continuation.components[3] === fixed_ve || return :continuation_target_changed
-    continuation.components[first_contact.component] ===
-        original.components[first_contact.component] || return :held_component_changed
-    continuation.components[second_contact] > 0 || return :continuation_contact_invalid
-    _arc1_profile_bound_contacts_valid(continuation.hit_bound_components) &&
-        length(continuation.hit_bound_components) == 1 ||
-        return :continuation_native_record_invalid
-    _arc1_profile_v3_native_lower_contact_valid(
-        only(continuation.hit_bound_components), continuation.components,
-        second_contact, s0) || return :continuation_contact_geometry_invalid
-    continuation.finite_difference_errors isa AbstractDict &&
-        haskey(continuation.finite_difference_errors, second_contact) &&
-        continuation.finite_difference_errors[second_contact] isa Real &&
-        !(continuation.finite_difference_errors[second_contact] isa Bool) &&
-        continuation.finite_difference_errors[second_contact] == Inf ||
-        return :continuation_contact_fd_mismatch
-    original_contact_error = get(original.finite_difference_errors,
-        first_contact.component, NaN)
-    original_contact_error isa Real && !(original_contact_error isa Bool) &&
-        ((isfinite(original_contact_error) && original_contact_error <= 5e-6) ||
-         isinf(original_contact_error)) || return :original_contact_fd_invalid
-    remaining_error = get(original.finite_difference_errors, second_contact, NaN)
-    remaining_error isa Real && !(remaining_error isa Bool) &&
-        isfinite(remaining_error) && remaining_error <= 5e-6 ||
-        return :original_remaining_fd_invalid
-    return :eligible
-end
-
-function _arc1_profile_v3_double_zero_corner_certificate(original, continuation,
-        target_index::Int, s0::Float64, residual_df::Real, faces, intersection,
-        initial_certificate, loglik_at, gradient_at, centered_loglik_at,
-        fixed_ve::Real; maximum_seen::Base.RefValue{Float64},
-        centered_maximum_seen::Base.RefValue{Float64}, sink_record = nothing,
-        observation_owner = nothing,
-        observation_candidate_id = nothing,
-        shared_maximum_seen::Union{Nothing,Base.RefValue{Float64}} = nothing,
-        shared_centered_maximum_seen::Union{Nothing,Base.RefValue{Float64}} = nothing)
-    observations = sink_record === nothing ? Any[] : sink_record[:events]
-    history_provenance_failures = Any[]
-    # The exact zero faces and their intersection are shared evidence: every
-    # candidate sees the same records, and the caller already holds them as
-    # candidates of their own. They must not enter this candidate's running
-    # maximum. Without separate shared references (v3) they used to fall back
-    # to the candidate's own, so a failed candidate inherited the certified
-    # winner's value and then tied with it.
-    unowned_maximum = Ref(-Inf)
-    unowned_centered_maximum = Ref(-Inf)
-    record_history!(record, path; shared = false) = begin
-        full_ref = !shared ? maximum_seen :
-            shared_maximum_seen !== nothing ? shared_maximum_seen : unowned_maximum
-        centered_ref = !shared ? centered_maximum_seen :
-            shared_centered_maximum_seen !== nothing ? shared_centered_maximum_seen :
-            unowned_centered_maximum
-        history = _arc1_profile_v3_history!(full_ref,
-            centered_ref, record, fixed_ve; sink_record, path)
-        append!(history_provenance_failures, history.provenance_failures)
-        history
-    end
-    record_history!(original, "original_native")
-    record_history!(initial_certificate, "initial_certificate")
-    record_history!(continuation, "returned_native")
-    record_history!(faces, "exact_zero_faces"; shared = true)
-    record_history!(intersection, "exact_zero_intersection"; shared = true)
-    refuse(status; kwargs...) = begin
-        if sink_record !== nothing
-            get(sink_record, :status, nothing) === :interrupted ||
-                (sink_record[:status] = status)
-            sink_record[:max_valid_loglik] = max(
-                get(sink_record, :max_valid_loglik, -Inf), maximum_seen[])
-            sink_record[:max_valid_centered_loglik] = max(
-                get(sink_record, :max_valid_centered_loglik, -Inf), centered_maximum_seen[])
-        end
-        merge((status=status,
-            components=missing, max_valid_loglik=maximum_seen[],
-            max_valid_centered_loglik=centered_maximum_seen[], centering_ve=Float64(fixed_ve),
-            original_native=original, returned_native=continuation,
-            observations=copy(observations)), (;kwargs...))
-    end
-    publish(status) = begin
-        if sink_record !== nothing
-            sink_record[:status] = status
-            sink_record[:max_valid_loglik] = maximum_seen[]
-            sink_record[:max_valid_centered_loglik] = centered_maximum_seen[]
-            sink_record[:original_native] = original
-            sink_record[:returned_native] = continuation
-            sink_record[:initial_certificate] = initial_certificate
-            sink_record[:intersection] = intersection
-        end
-    end
-    native_status = _arc1_profile_v3_native_pair_status(original, continuation,
-        target_index, s0, residual_df, initial_certificate, faces, fixed_ve)
-    native_status === :eligible || begin
-        publish(native_status)
-        return refuse(native_status)
-    end
-    corner = [0.0, 0.0, Float64(fixed_ve)]
-    intersection_geometry_valid = hasproperty(intersection, :status) && intersection.status === :ok &&
-        hasproperty(intersection, :components) && intersection.components == corner
-    intersection_geometry_valid || begin
-        publish(:intersection_geometry_invalid)
-        return refuse(:intersection_geometry_invalid, corner=corner,
-            intersection=intersection)
-    end
-    intersection_scores_valid = hasproperty(intersection, :centered_loglik) &&
-        hasproperty(intersection, :loglik) &&
-        _arc1_profile_v3_finite_real(intersection.loglik) &&
-        _arc1_profile_v3_finite_real(intersection.centered_loglik) &&
-        _arc1_profile_centering_tag_matches(intersection, fixed_ve)
-    intersection_scores_valid || begin
-        publish(:intersection_evidence_invalid)
-        return refuse(:intersection_evidence_invalid, corner=corner,
-            intersection=intersection)
-    end
-    isempty(history_provenance_failures) || begin
-        publish(:centered_history_provenance_unresolved)
-        return refuse(:centered_history_provenance_unresolved,
-            provenance_failures=copy(history_provenance_failures))
-    end
-
-    capture(label, components, kind, callback) = begin
-        event = Dict{Symbol,Any}(:label=>label,:components=>copy(components),
-            :centering_ve=>Float64(fixed_ve),:kind=>kind,:status=>:started,
-            :value=>missing,:evaluation_valid=>false,:error=>missing)
-        ownership = observation_owner isa Function ? observation_owner(label) :
-            observation_owner === nothing ? nothing :
-                (owner = observation_owner, candidate_id = observation_candidate_id)
-        ownership === nothing || begin
-            event[:owner] = ownership.owner
-            event[:candidate_id] = ownership.candidate_id
-        end
-        if ownership !== nothing
-            event[:source_id] = ownership.owner === :candidate ?
-                (:corner_callback, ownership.candidate_id, Float64(fixed_ve), label) :
-                (:corner_callback, :shared, Float64(fixed_ve), label)
-        end
-        push!(observations,event)
-        result = try
-            callback()
-        catch err
-            event[:status]=err isa InterruptException ? :interrupted : :error
-            event[:error]=sprint(showerror,err)
-            sink_record === nothing || begin
-                sink_record[:max_valid_loglik] = maximum_seen[]
-                sink_record[:max_valid_centered_loglik] = centered_maximum_seen[]
-                err isa InterruptException && (sink_record[:status] = :interrupted)
-            end
-            err isa InterruptException && rethrow()
-            return (;event,result=missing)
-        finally
-            observation_owner isa Function && observation_owner(nothing)
-        end
-        event[:result]=result
-        event[:status]=:returned
-        return (;event,result)
-    end
-    full_value(label, components) = begin
-        call=capture(label,components,:full,()->loglik_at(copy(components)))
-        raw=call.result
-        valid=raw isa Tuple && length(raw)>=2 && raw[2]===:ok &&
-            raw[1] isa Real && !(raw[1] isa Bool) && isfinite(raw[1])
-        if valid
-            value=Float64(raw[1]); call.event[:value]=value
-            call.event[:evaluation_valid]=true
-            maximum_seen[]=max(maximum_seen[],value)
-            sink_record === nothing || (sink_record[:max_valid_loglik] = maximum_seen[])
-            return (;status=:ok,value,event=call.event)
-        end
-        call.event[:status]===:returned && (call.event[:status]=:invalid_return)
-        (;status=:invalid,value=missing,event=call.event)
-    end
-    centered_value(label, components) = begin
-        call=capture(label,components,:centered,()->centered_loglik_at(copy(components)))
-        raw=call.result
-        valid=raw !== missing && hasproperty(raw,:status) && raw.status===:ok &&
-            hasproperty(raw,:loglik) && _arc1_profile_v3_finite_real(raw.loglik)
-        if valid
-            value=Float64(raw.loglik); call.event[:value]=value
-            call.event[:evaluation_valid]=true
-            centered_maximum_seen[]=max(centered_maximum_seen[],value)
-            sink_record === nothing ||
-                (sink_record[:max_valid_centered_loglik] = centered_maximum_seen[])
-            return (;status=:ok,value,event=call.event)
-        end
-        call.event[:status]===:returned && (call.event[:status]=:invalid_return)
-        (;status=:invalid,value=missing,event=call.event)
-    end
-    points=((:returned_terminal,Float64.(continuation.components)),
-            (:exact_intersection,Float64.(intersection.components)),
-            (:exact_corner,corner))
-    scores=Dict{Symbol,Any}()
-    for (label,components) in points
-        full=full_value(Symbol(label,:_full),components)
-        full.status===:ok || return refuse(:physical_likelihood_invalid,
-            failed_point=label,point_scores=copy(scores))
-        centered=centered_value(Symbol(label,:_centered),components)
-        centered.status===:ok || return refuse(:physical_centered_likelihood_invalid,
-            failed_point=label,point_scores=copy(scores))
-        scores[label]=(;components=copy(components),full=full.value,
-            centered=centered.value, centering_ve=Float64(fixed_ve),
-            evaluation_valid=true, centered_evaluation_valid=true)
-    end
-    scores[:saved_intersection] = (;components=copy(corner),
-        full=Float64(intersection.loglik), centered=Float64(intersection.centered_loglik),
-        centering_ve=Float64(fixed_ve), evaluation_valid=true,
-        centered_evaluation_valid=true)
-    centered_values=getproperty.(collect(values(scores)),:centered)
-    full_values=getproperty.(collect(values(scores)),:full)
-    centered_spread=maximum(centered_values)-minimum(centered_values)
-    full_spread=maximum(full_values)-minimum(full_values)
-    centered_spread<=1e-8 || begin
-        publish(:corner_score_spread_unresolved)
-        return refuse(:corner_score_spread_unresolved,
-        point_scores=scores,centered_score_spread=centered_spread,
-        full_score_spread=full_spread)
-    end
-
-    corner_gradient_call=capture(:exact_corner_gradient,corner,:gradient,
-        ()->gradient_at(copy(corner);free_indices=[1,2]))
-    gradient=corner_gradient_call.result
-    if hasproperty(gradient, :loglik) &&
-       _arc1_profile_v3_finite_real(gradient.loglik)
-        value = Float64(gradient.loglik)
-        maximum_seen[] = max(maximum_seen[], value)
-        # The gradient callback has returned an independently validated full
-        # likelihood even if its derivative fields fail the certificate below.
-        # Publish that likelihood evidence before any later refusal/interrupt.
-        corner_gradient_call.event[:source_kind] = :gradient
-        corner_gradient_call.event[:kind] = :full
-        corner_gradient_call.event[:value] = value
-        corner_gradient_call.event[:evaluation_valid] = true
-        sink_record === nothing || (sink_record[:max_valid_loglik] = max(
-            get(sink_record, :max_valid_loglik, -Inf), value))
-    end
-    if gradient === missing || !hasproperty(gradient,:component_gradient) ||
-       !(gradient.component_gradient isa AbstractVector) || length(gradient.component_gradient)<2 ||
-       !all(_arc1_profile_v3_finite_real,gradient.component_gradient[1:2])
-        corner_gradient_call.event[:status]===:returned &&
-            (corner_gradient_call.event[:status]=:invalid_return)
-        begin
-            publish(:corner_gradient_invalid)
-            return refuse(:corner_gradient_invalid,point_scores=scores,
-            centered_score_spread=centered_spread,full_score_spread=full_spread)
-        end
-    end
-    analytic=Float64(s0).*Float64.(gradient.component_gradient[1:2])
-    all(x->isfinite(x)&&x>5e-6,analytic) || begin
-        publish(:active_derivative_not_positive)
-        return refuse(
-        :active_derivative_not_positive,point_scores=scores,
-        centered_score_spread=centered_spread,full_score_spread=full_spread,
-        physical_gradient=analytic)
-    end
-    corner_centered=scores[:exact_corner].centered
-    directions=((1.0,0.0),(0.0,1.0),(0.5,0.5))
-    probes=Any[]
-    q0centered=-corner_centered/Float64(residual_df)
-    q0full=-scores[:exact_corner].full/Float64(residual_df)
-    for (direction_index,direction) in enumerate(directions), h in (1e-4,1e-5)
-        pair=Any[]
-        for multiplier in (1.0,2.0)
-            components=[Float64(s0)*multiplier*h*direction[1],
-                Float64(s0)*multiplier*h*direction[2],Float64(fixed_ve)]
-            full=full_value(Symbol("fd$(direction_index)_$(h)_$(multiplier)_full"),components)
-            full.status===:ok || begin
-                publish(:forward_full_likelihood_invalid)
-                return refuse(:forward_full_likelihood_invalid,
-                point_scores=scores,forward_differences=probes,failed_components=components)
-            end
-            centered=centered_value(Symbol("fd$(direction_index)_$(h)_$(multiplier)_centered"),components)
-            centered.status===:ok || begin
-                publish(:forward_centered_likelihood_invalid)
-                return refuse(:forward_centered_likelihood_invalid,
-                point_scores=scores,forward_differences=probes,failed_components=components)
-            end
-            push!(pair,(;components,full=full.value,centered=centered.value,
-                centering_ve=Float64(fixed_ve)))
-        end
-        q1c,q2c=-pair[1].centered/Float64(residual_df),-pair[2].centered/Float64(residual_df)
-        q1f,q2f=-pair[1].full/Float64(residual_df),-pair[2].full/Float64(residual_df)
-        estimate_centered=(-3*q0centered+4*q1c-q2c)/(2*h)
-        estimate_full=(-3*q0full+4*q1f-q2f)/(2*h)
-        analytic_direction=sum(analytic .* collect(direction))
-        record=(;direction,direction_index,h,points=pair,
-            full_estimate=estimate_full,centered_estimate=estimate_centered,
-            analytic_direction,centered_absolute_error=abs(estimate_centered-analytic_direction),
-            full_absolute_error=abs(estimate_full-analytic_direction),
-            centered_step_pair_difference=missing)
-        push!(probes,record)
-        any(p->p.centered>corner_centered+1e-8,pair) && begin
-            publish(:better_corner_probe_likelihood)
-            return refuse(
-            :better_corner_probe_likelihood,point_scores=scores,
-            centered_score_spread=centered_spread,full_score_spread=full_spread,
-            physical_gradient=analytic,forward_differences=probes)
-        end
-        estimates=filter(p->p.direction_index==direction_index,probes)
-        if length(estimates)==2
-            difference=abs(estimates[1].centered_estimate-estimates[2].centered_estimate)
-            probes[end]=merge(probes[end],(;centered_step_pair_difference=difference))
-            all(p->p.centered_estimate>=0 && isfinite(p.centered_estimate) &&
-                abs(p.centered_estimate-p.analytic_direction)<=5e-6,estimates) &&
-                difference<=5e-6 || begin
-                    publish(:forward_derivative_unresolved)
-                    return refuse(:forward_derivative_unresolved,
-                    point_scores=scores,centered_score_spread=centered_spread,
-                    full_score_spread=full_spread,physical_gradient=analytic,
-                    forward_differences=probes)
-                end
-        end
-    end
-    publish(:resolved_double_zero_corner)
-    return (status=:resolved_double_zero_corner,components=corner,
-        loglik=scores[:exact_corner].full,
-        centered_loglik=scores[:exact_corner].centered,
-        centered_active=true,centering_ve=Float64(fixed_ve),
-        max_valid_loglik=maximum_seen[],
-        max_valid_centered_loglik=centered_maximum_seen[],
-        original_native=original,returned_native=continuation,
-        initial_certificate=initial_certificate,intersection=intersection,
-        point_scores=scores,full_score_spread=full_spread,
-        centered_score_spread=centered_spread,physical_gradient=analytic,
-        forward_differences=probes,observations=observations,
-        iterations=(original=Int(original.iterations),
-            continuation=Int(continuation.iterations),
-            combined=Int(original.iterations+continuation.iterations),
-            allowance=2000-Int(original.iterations)))
-end
-
-function _arc1_positive_bound_refinement(context, candidate, target_index::Int,
-        s0::Float64, residual_df::Real, faces, intersection, initial_certificate,
-        loglik_at, gradient_at; maximum_seen::Base.RefValue{Float64},
-        centered_maximum_seen::Union{Nothing,Base.RefValue{Float64}} = nothing,
-        centered_loglik_at = nothing, centering_ve = nothing,
-        continuation_runner = nothing)
-    candidate_history = _arc1_profile_record_likelihood_history!(maximum_seen,
-        candidate; centered_maximum = centered_maximum_seen, centering_ve)
-    _arc1_profile_record_likelihood_history!(maximum_seen, initial_certificate;
-        centered_maximum = centered_maximum_seen, centering_ve)
-    centered_active = centered_loglik_at !== nothing && centered_maximum_seen !== nothing &&
-        centering_ve !== nothing && candidate_history.centering_tag_valid
-    report(status; kwargs...) = merge((status = status,
-        parent_candidate_index = get(candidate, :candidate_index, missing),
-        original_iterations = hasproperty(candidate, :iterations) ? candidate.iterations : 0,
-        continuation_iterations = 0,
-        combined_iterations = hasproperty(candidate, :iterations) ? candidate.iterations : 0,
-        original_max_valid_loglik = candidate_history.max_valid_loglik,
-        original_native_max_valid_centered_loglik = hasproperty(candidate,
-            :max_valid_centered_loglik) ? candidate.max_valid_centered_loglik : missing,
-        original_native_centering_ve = hasproperty(candidate, :centering_ve) ?
-            candidate.centering_ve : missing,
-        max_valid_loglik = maximum_seen[], initial_certificate = initial_certificate),
-        centered_active ? (; max_valid_centered_loglik = centered_maximum_seen[],
-            centering_ve = Float64(centering_ve)) : NamedTuple(), (; kwargs...))
-    _arc1_profile_v2_refinement_eligible(candidate, initial_certificate,
-        target_index, faces) || return (status = :not_eligible,
-                                  continuation = report(:not_eligible))
-    contact_index = only(candidate.hit_bound_components).component
-    remaining = only(filter(i -> i != target_index && i != contact_index,
-        Int.(candidate.free_indices)))
-    allowance = 2000 - Int(candidate.iterations)
-    base = copy(candidate.components)
-    continuation = try
-        continuation_runner === nothing ?
-            _arc1_bfgs_candidate(context, base, [remaining], [base[remaining]], s0;
-                max_iterations = allowance,
-                centered_loglik_at = centered_active ? centered_loglik_at : nothing,
-                centering_ve = centered_active ? centering_ve : nothing) :
-            continuation_runner(context, base, [remaining], [base[remaining]], s0,
-                allowance)
-    catch err
-        err isa InterruptException && rethrow()
-        return (status = :continuation_exception,
-            continuation = report(:continuation_exception,
-                error = sprint(showerror, err), remaining_indices = [remaining],
-                iteration_allowance = allowance,
-                continuation_iterations = missing, combined_iterations = missing))
-    end
-    continuation_history = _arc1_profile_record_likelihood_history!(maximum_seen,
-        continuation; centered_maximum = centered_maximum_seen, centering_ve)
-    continuation_iterations = hasproperty(continuation, :iterations) &&
-        continuation.iterations isa Integer && !(continuation.iterations isa Bool) &&
-        continuation.iterations >= 0 ? Int(continuation.iterations) : missing
-    combined_iterations = ismissing(continuation_iterations) ? missing :
-        Int(candidate.iterations) + continuation_iterations
-    continuation_record(status; kwargs...) = report(status;
-        returned_continuation = continuation,
-        starting_projection = base,
-        returned_components = hasproperty(continuation, :components) ?
-                              continuation.components : nothing,
-        continuation_loglik = hasproperty(continuation, :loglik) ?
-                              continuation.loglik : -Inf,
-        continuation_gradient_norm = hasproperty(continuation, :gradient_norm) ?
-                                     continuation.gradient_norm : Inf,
-        termination_code = hasproperty(continuation, :termination_code) ?
-                           continuation.termination_code : :missing,
-        stopped_by = hasproperty(continuation, :stopped_by) ? continuation.stopped_by : nothing,
-        original_iterations = Int(candidate.iterations),
-        continuation_iterations = continuation_iterations,
-        combined_iterations = combined_iterations,
-        iteration_allowance = allowance,
-        objective_evaluations = hasproperty(continuation, :objective_evaluations) ?
-                                continuation.objective_evaluations : 0,
-        gradient_evaluations = hasproperty(continuation, :gradient_evaluations) ?
-                               continuation.gradient_evaluations : 0,
-        max_valid_loglik = maximum_seen[],
-        continuation_status = hasproperty(continuation, :optimizer_status) ?
-                              continuation.optimizer_status : :missing,
-        new_bound_contacts = hasproperty(continuation, :hit_bound_components) ?
-                             continuation.hit_bound_components : Any[], kwargs...)
-    valid = _arc1_profile_face_candidate_valid(continuation) &&
-        hasproperty(continuation, :optimizer_status) &&
-        continuation.optimizer_status == "converged" &&
-        hasproperty(continuation, :termination_code) &&
-        continuation.free_indices == [remaining] && continuation.converged &&
-        continuation.optimizer_converged && continuation.analytic_gradient_valid &&
-        !continuation.line_search_failed && continuation.gradient_norm <= 1e-6 &&
-        continuation.iterations <= allowance &&
-        isempty(continuation.hit_bound_components) &&
-        continuation.components[target_index] == candidate.components[target_index] &&
-        continuation.components[contact_index] == candidate.components[contact_index] &&
-        continuation.components[remaining] > 0 &&
-        haskey(continuation.finite_difference_errors, remaining) &&
-        isfinite(continuation.finite_difference_errors[remaining]) &&
-        continuation.finite_difference_errors[remaining] <= 5e-6
-    valid || return (status = :continuation_unresolved,
-        continuation = continuation_record(:continuation_unresolved,
-            max_valid_centered_loglik = centered_active ? centered_maximum_seen[] : NaN))
-
-    merged_fd = merge(candidate.finite_difference_errors,
-        continuation.finite_difference_errors)
-    terminal = merge(candidate, continuation, (; components = copy(continuation.components),
-        free_indices = [contact_index, remaining], finite_difference_errors = merged_fd,
-        hit_bound = true, hit_bound_components = copy(candidate.hit_bound_components),
-        max_valid_loglik = maximum_seen[], max_valid_centered_loglik =
-            centered_active ? centered_maximum_seen[] : -Inf,
-        centered_loglik = centered_active ? continuation.centered_loglik : -Inf,
-        centering_ve = centered_active ? Float64(centering_ve) : missing))
-    certificate = try
-        _arc1_zero_bound_face_certificate(terminal, target_index, s0, residual_df,
-            faces, intersection, loglik_at, gradient_at;
-            centered_loglik_at = centered_active ? centered_loglik_at : nothing,
-            centering_ve = centered_active ? centering_ve : nothing,
-            maximum_seen, centered_maximum_seen = centered_active ?
-                centered_maximum_seen : nothing,
-            validate_projected_free_fd = true)
-    catch err
-        err isa InterruptException && rethrow()
-        return (status = :recertification_exception,
-            continuation = continuation_record(:recertification_exception,
-                error = sprint(showerror, err)))
-    end
-    _arc1_profile_record_likelihood_history!(maximum_seen, certificate;
-        centered_maximum = centered_maximum_seen, centering_ve)
-    accepted = certificate.status == :resolved_lower_bound_by_zero_face &&
-        _arc1_profile_resolved_face_certificate_valid(certificate, centered_active)
-    accepted || return (status = certificate.status,
-        continuation = continuation_record(certificate.status,
-            boundary_certificate = certificate,
-            max_valid_centered_loglik = centered_active ? centered_maximum_seen[] : NaN))
-    result = (status = :resolved_positive_bound_refine, loglik = continuation.loglik,
-        components = copy(continuation.components), max_valid_loglik = maximum_seen[],
-        boundary_certificate = certificate,
-        continuation = continuation_record(:resolved_positive_bound_refine,
-            boundary_certificate = certificate,
-            max_valid_centered_loglik = centered_active ? centered_maximum_seen[] : NaN))
-    result = merge(result, (; loglik = certificate.loglik,
-        components = copy(certificate.components)))
-    return centered_active ? merge(result, (; centered_loglik = certificate.face_centered_loglik,
-            max_valid_centered_loglik = centered_maximum_seen[],
-            centering_ve = Float64(centering_ve))) : result
-end
-
 function _arc1_profile_invalid_bfgs_record(record, history; centered_active::Bool,
         fixed_ve::Real)
     normalized = (loglik = -Inf, max_valid_loglik = history.max_valid_loglik,
@@ -1991,13 +676,7 @@ mutable struct _Arc1ProfileState
     evaluation_counts::Dict{Symbol,Int}
     max_constrained_loglik::Float64
     nuisance_statuses::Vector{Any}
-    method_version::Symbol
 end
-
-_Arc1ProfileState(context, s0, point_loglik, caches, evaluation_counts,
-    max_constrained_loglik, nuisance_statuses) = _Arc1ProfileState(context,
-    s0, point_loglik, caches, evaluation_counts, max_constrained_loglik,
-    nuisance_statuses, _ARC1_PROFILE_METHOD_VERSION)
 
 _arc1_point_fit_not_optimal(point_loglik::Real, constrained_loglik::Real) =
     constrained_loglik > point_loglik + 1e-7
@@ -2176,8 +855,7 @@ function _arc1_zero_bound_face_certificate(candidate, target_index::Int, s0::Flo
         centered_loglik_at = nothing, centering_ve::Union{Nothing,Real} = nothing,
         historical_centered_likelihoods::AbstractVector{<:Real} = Float64[],
         maximum_seen::Union{Nothing,Base.RefValue{Float64}} = nothing,
-        centered_maximum_seen::Union{Nothing,Base.RefValue{Float64}} = nothing,
-        validate_projected_free_fd::Bool = false)
+        centered_maximum_seen::Union{Nothing,Base.RefValue{Float64}} = nothing)
     candidate_history = _arc1_profile_likelihood_history(candidate;
         centering_ve = centering_ve)
     if maximum_seen !== nothing
@@ -2371,30 +1049,6 @@ function _arc1_zero_bound_face_certificate(candidate, target_index::Int, s0::Flo
     q0 = q_at(projected)
     isfinite(q0) || return (status = :active_derivative_nonfinite,
                             zero_indices = zero_indices)
-    projected_remaining_fd_errors = Dict{Int,Float64}()
-    if validate_projected_free_fd
-        for (j, index) in pairs(free_indices)
-            eta = log(projected[index])
-            step = 1e-5 * max(1.0, abs(eta))
-            plus, minus = copy(projected), copy(projected)
-            plus[index] *= exp(step)
-            minus[index] *= exp(-step)
-            qplus, qminus = q_at(plus), q_at(minus)
-            finite_difference = isfinite(qplus) && isfinite(qminus) ?
-                (qplus - qminus) / (2step) : Inf
-            analytic = grad.log_gradient[j]
-            error = isfinite(finite_difference) && isfinite(analytic) ?
-                abs(finite_difference - analytic) : Inf
-            projected_remaining_fd_errors[index] = error
-            isfinite(error) && error <= 5e-6 ||
-                return (status = :remaining_finite_difference_unresolved,
-                    zero_indices = zero_indices,
-                    projected_remaining_finite_difference_errors =
-                        copy(projected_remaining_fd_errors),
-                    projected_remaining_finite_difference = finite_difference,
-                    projected_remaining_analytic = analytic, step)
-        end
-    end
     for index in zero_indices
         analytic = s0 * grad.component_gradient[index]
         isfinite(analytic) && analytic > 5e-6 ||
@@ -2439,8 +1093,6 @@ function _arc1_zero_bound_face_certificate(candidate, target_index::Int, s0::Flo
             candidate_max_valid_centered_loglik = candidate_centered_maximum,
             likelihood_spread_centered = centered_spread,
             projected_log_gradient_norm = projected_gradient_norm,
-            projected_remaining_finite_difference_errors =
-                projected_remaining_fd_errors,
             analytic_active_derivatives = analytic_active,
             forward_derivatives = forward_active), centered_metadata)
 end
@@ -2780,8 +1432,7 @@ function _arc1_profile_score(state::_Arc1ProfileState, target::Symbol, value::Re
     return 2 * (state.point_loglik - profile.loglik) - _ARC1_PROFILE_CUTOFF_95
 end
 
-function _arc1_profile_cache!(state::_Arc1ProfileState, target::Symbol, value::Float64;
-        v3_evidence_sink = nothing)
+function _arc1_profile_cache!(state::_Arc1ProfileState, target::Symbol, value::Float64)
     cache = get!(state.caches, target, Dict{Float64,Any}())
     if haskey(cache, value)
         return cache[value]
@@ -2790,10 +1441,10 @@ function _arc1_profile_cache!(state::_Arc1ProfileState, target::Symbol, value::F
     if count >= 4097
         return (loglik = -Inf, status = :unresolved_search_budget,
                 nuisance_statuses = Any[:target_evaluation_budget],
-                method_version = state.method_version)
+                method_version = _ARC1_PROFILE_METHOD_VERSION)
     end
     state.evaluation_counts[target] = count + 1
-    result = _arc1_profile_at_uncached(state, target, value; v3_evidence_sink)
+    result = _arc1_profile_at_uncached(state, target, value)
     cache[value] = result
     _arc1_include_valid_profile_max!(state, result)
     return result
@@ -3167,14 +1818,14 @@ function _arc1_physical_zero_endpoint_certificate(make_components,
             get(kwargs, :endpoint_loglik, NaN) : endpoint_full_score[],
         endpoint_loglik_valid = endpoint_full_score[] !== nothing ||
             (haskey(kwargs, :endpoint_loglik) &&
-             _arc1_profile_v3_finite_real(get(kwargs, :endpoint_loglik, NaN)) &&
+             _arc1_profile_finite_real(get(kwargs, :endpoint_loglik, NaN)) &&
              get(kwargs, :endpoint_status, :ok) === :ok),
         endpoint_centered_loglik = endpoint_centered_score[] === nothing ? NaN :
             endpoint_centered_score[],
         endpoint_centered_loglik_valid = endpoint_centered_score[] !== nothing,
         centering_ve = current_centering_tag[] === nothing ? NaN :
             current_centering_tag[],
-        lower_loglik_valid = _arc1_profile_v3_finite_real(lower_loglik),
+        lower_loglik_valid = _arc1_profile_finite_real(lower_loglik),
         forward_logliks_valid = haskey(kwargs, :forward_logliks)), (; kwargs...))
     remaining_index in (1, 2) && face_zero_index in (1, 2) &&
         target_index in 1:3 && remaining_index != target_index &&
@@ -3212,11 +1863,11 @@ function _arc1_physical_zero_endpoint_certificate(make_components,
         return Float64(ll), status, centered
     end
     endpoint_ll, endpoint_status, endpoint_centered_ll = observe_ll(endpoint)
-    if _arc1_profile_v3_finite_real(endpoint_ll) &&
+    if _arc1_profile_finite_real(endpoint_ll) &&
        endpoint_status in (:ok, :centered_likelihood_unresolved)
         endpoint_full_score[] = Float64(endpoint_ll)
     end
-    if centered_active && _arc1_profile_v3_finite_real(endpoint_centered_ll)
+    if centered_active && _arc1_profile_finite_real(endpoint_centered_ll)
         endpoint_centered_score[] = Float64(endpoint_centered_ll)
     end
     endpoint_status == :ok && isfinite(endpoint_ll) ||
@@ -3304,8 +1955,6 @@ function _arc1_scalar_profile_max(context, make_components, s0::Float64;
         target_component::Union{Nothing,Int} = nothing,
         held_zero_component::Union{Nothing,Int} = nothing,
         profile_loglik_at = components -> _arc1_loglik_for_components(context, components),
-        profile_gradient_at = (components; free_indices) ->
-            _arc1_profile_objective_gradient(context, components; free_indices),
         centered_loglik_at = nothing,
         centering_ve::Union{Nothing,Real} = nothing)
     lo, hi = log(s0 * 2.0^-40), log(s0 * 1.0e6)
@@ -3448,7 +2097,9 @@ function _arc1_scalar_profile_max(context, make_components, s0::Float64;
                 _arc1_physical_zero_endpoint_certificate(make_components,
                     physical_zero_component, target_component, held_zero_component,
                     s0, context.residual_df, make_components(exp(lo)), full_values[1],
-                    zero_maximum, profile_loglik_at, profile_gradient_at;
+                    zero_maximum, profile_loglik_at,
+                    (components; free_indices) ->
+                        _arc1_profile_objective_gradient(context, components; free_indices);
                     centered_loglik_at = centered_active ? centered_loglik_at : nothing,
                     centering_ve = centered_active ? centering_ve : nothing,
                     lower_centered_loglik = centered_active ? centered_values[1] : nothing,
@@ -3527,10 +2178,7 @@ function _arc1_scalar_profile_max(context, make_components, s0::Float64;
 end
 
 function _arc1_raw_nuisance(context, target::Symbol, fixed_value::Float64, s0::Float64;
-        method_version::Symbol = _ARC1_PROFILE_METHOD_VERSION,
-        v3_evidence_sink = nothing,
         bfgs_runner = nothing,
-        refinement_runner = nothing,
         scalar_profile_runner = (ctx, make_components, scale; kwargs...) ->
             _arc1_scalar_profile_max(ctx, make_components, scale; kwargs...),
         loglik_runner = (ctx, components) -> _arc1_loglik_for_components(ctx, components),
@@ -3542,105 +2190,17 @@ function _arc1_raw_nuisance(context, target::Symbol, fixed_value::Float64, s0::F
         polish_runner = (ctx, candidate, index, scale, df, faces, intersection, initial; kwargs...) ->
             _arc1_projected_face_polish(ctx, candidate, index, scale, df,
                 faces, intersection, initial; kwargs...))
-    _arc1_validate_profile_method_version(method_version)
-    method_version in (:arc1_profile_v3, :arc1_profile_v4) && v3_evidence_sink !== nothing &&
-        !(v3_evidence_sink isa Dict{Symbol,Any}) && throw(ArgumentError(
-            "v3_evidence_sink must be Dict{Symbol,Any}"))
     target_index = findfirst(==(target),
         (:additive_variance, :permanent_environment_variance, :residual_variance))
     target_index === nothing && throw(ArgumentError("unknown raw variance target"))
         target_index == 3 && fixed_value == 0 &&
         return (loglik = -Inf, status = :singular_proposal,
                 nuisance_statuses = Any[:residual_zero_boundary],
-                method_version = method_version)
+                method_version = _ARC1_PROFILE_METHOD_VERSION)
     centered_active = _arc1_profile_fixed_ve_centering_eligible(
         context, target_index, fixed_value)
-    base_centered_loglik_at = centered_active ?
+    centered_loglik_at = centered_active ?
         (components -> _arc1_profile_centered_loglik_at(context, components, fixed_value)) : nothing
-    centered_loglik_at = base_centered_loglik_at
-    v3_active = method_version in (:arc1_profile_v3, :arc1_profile_v4) &&
-        centered_active && target_index == 3
-    v3_evidence = v3_active ? _arc1_profile_v3_sink_record!(v3_evidence_sink,
-        target, fixed_value) : nothing
-    v3_evidence === nothing && v3_active && (v3_evidence = Dict{Symbol,Any}(
-        :target => target, :fixed_value => fixed_value, :status => :started,
-        :events => Any[], :producer_history => Any[], :max_valid_loglik => -Inf,
-        :max_valid_centered_loglik => -Inf, :provenance_failures => Any[]))
-    v3_full_history = Ref(-Inf)
-    v3_centered_history = Ref(-Inf)
-    v3_provenance_failures = Any[]
-    v3_current_candidate_id = Ref{Union{Nothing,Int}}(nothing)
-    v3_event_sequence = Ref(0)
-    v3_collect!(record, path) = if v3_active
-        history = _arc1_profile_v3_history!(v3_full_history, v3_centered_history,
-            record, fixed_value; sink_record = v3_evidence, path,
-            owner = v3_current_candidate_id[] === nothing ? :shared : :candidate,
-            candidate_id = v3_current_candidate_id[])
-        append!(v3_provenance_failures, history.provenance_failures)
-        history
-    else
-        nothing
-    end
-    v3_publish!(status) = if v3_evidence !== nothing
-        if !(status === :in_progress && get(v3_evidence, :status, nothing) === :interrupted)
-            v3_evidence[:status] = status
-        end
-        v3_evidence[:max_valid_loglik] = max(
-            get(v3_evidence, :max_valid_loglik, -Inf), v3_full_history[])
-        v3_evidence[:max_valid_centered_loglik] = max(
-            get(v3_evidence, :max_valid_centered_loglik, -Inf), v3_centered_history[])
-        nothing
-    else
-        nothing
-    end
-    v3_observe!(kind, value, status, components, path; tag = nothing) = if v3_active
-        valid = status === :ok && value isa Real && !(value isa Bool) && isfinite(value)
-        v3_event_sequence[] += 1
-        candidate_id = v3_current_candidate_id[]
-        event = Dict{Symbol,Any}(:kind => kind, :value => valid ? Float64(value) : missing,
-            :status => valid ? :returned : :invalid_return,
-            :evaluation_valid => valid, :components => copy(components), :path => path,
-            :owner => candidate_id === nothing ? :shared : :candidate,
-            :candidate_id => candidate_id,
-            :source_id => (:raw_observation, target, Float64(fixed_value),
-                v3_event_sequence[]))
-        kind === :centered && tag !== nothing && (event[:centering_ve] = tag)
-        push!(v3_evidence[:events], event)
-        v3_collect!(event, path)
-        v3_publish!(:in_progress)
-        valid
-    else
-        false
-    end
-    observed_loglik_runner(ctx, components) = begin
-        result = loglik_runner(ctx, components)
-        if v3_active && result isa Tuple && length(result) >= 2
-            v3_observe!(:full, result[1], result[2], components, "raw.loglik")
-        end
-        result
-    end
-    observed_centered_loglik_at(components) = begin
-        result = base_centered_loglik_at(components)
-        if v3_active && result !== nothing && hasproperty(result, :status) &&
-           hasproperty(result, :loglik)
-            v3_observe!(:centered, result.loglik, result.status, components,
-                "raw.centered_loglik"; tag = fixed_value)
-        end
-        result
-    end
-    observed_gradient_runner(ctx, components; kwargs...) = begin
-        result = gradient_runner(ctx, components; kwargs...)
-        v3_active && hasproperty(result, :loglik) &&
-            v3_observe!(:full, result.loglik, :ok, components, "raw.gradient")
-        result
-    end
-    v3_active && (centered_loglik_at = observed_centered_loglik_at)
-    if v3_evidence !== nothing
-        v3_evidence[:fixed_value] = fixed_value
-        v3_evidence[:target] = target
-    end
-
-    try
     base = zeros(3)
     base[target_index] = fixed_value
     nuisance = filter(!=(target_index), [1, 2, 3])
@@ -3649,7 +2209,6 @@ function _arc1_raw_nuisance(context, target::Symbol, fixed_value::Float64, s0::F
     invalid_bfgs_record_seen = false
 
     for m1 in _ARC1_START_MULTIPLIERS, m2 in _ARC1_START_MULTIPLIERS
-        v3_current_candidate_id[] = length(candidates) + 1
         candidate_record = if bfgs_runner === nothing
             _arc1_bfgs_candidate(context, base, nuisance, [s0 * m1, s0 * m2], s0;
                 centered_loglik_at = centered_active ? centered_loglik_at : nothing,
@@ -3657,7 +2216,6 @@ function _arc1_raw_nuisance(context, target::Symbol, fixed_value::Float64, s0::F
         else
             bfgs_runner(context, base, nuisance, [s0 * m1, s0 * m2], s0)
         end
-        v3_collect!(candidate_record, "positive_candidate[$(length(candidates)+1)]")
         candidate_history = _arc1_profile_likelihood_history(candidate_record;
             centering_ve = centered_active ? fixed_value : nothing)
         candidate_record_valid = _arc1_profile_bfgs_record_valid(candidate_record)
@@ -3677,8 +2235,6 @@ function _arc1_raw_nuisance(context, target::Symbol, fixed_value::Float64, s0::F
                     candidate.centering_ve : missing) : NamedTuple()))
     end
 
-    v3_current_candidate_id[] = nothing
-
     for zero_index in nuisance
         remaining = only(filter(!=(zero_index), nuisance))
         make_components(value) = begin
@@ -3691,13 +2247,7 @@ function _arc1_raw_nuisance(context, target::Symbol, fixed_value::Float64, s0::F
             physical_zero_component = remaining, target_component = target_index,
             held_zero_component = zero_index,
             centered_loglik_at = centered_active ? centered_loglik_at : nothing,
-            centering_ve = centered_active ? fixed_value : nothing,
-            (v3_active ? (;
-                profile_loglik_at = components -> observed_loglik_runner(context, components),
-                profile_gradient_at = (components; free_indices) ->
-                    observed_gradient_runner(context, components; free_indices)) :
-                NamedTuple())...)
-        v3_collect!(face, "exact_zero_face[$zero_index]")
+            centering_ve = centered_active ? fixed_value : nothing)
         face_status = hasproperty(face, :status) ? face.status : :invalid_scalar_record
         face_value = hasproperty(face, :value) ? face.value : missing
         face_loglik = hasproperty(face, :loglik) && face.loglik isa Real &&
@@ -3755,11 +2305,11 @@ function _arc1_raw_nuisance(context, target::Symbol, fixed_value::Float64, s0::F
         end
         values = make_components(face_value)
         face_gradient_fit = centered_active && !face_centering_record_valid ? nothing :
-            observed_gradient_runner(context, values; free_indices = filter(!=(zero_index), 1:3))
+            gradient_runner(context, values; free_indices = filter(!=(zero_index), 1:3))
         face_gradient = face_gradient_fit === nothing ? NaN :
             face_gradient_fit.component_gradient[zero_index]
         face_ll, face_ll_status = centered_active && !face_centering_record_valid ?
-            observed_loglik_runner(context, values) :
+            loglik_runner(context, values) :
             (face_loglik, face_loglik == -Inf ? :invalid_terminal : :ok)
         face_full_additional = face_ll_status == :ok ? (face_ll,) : ()
         face_gradient_full = face_gradient_fit !== nothing &&
@@ -3817,12 +2367,12 @@ function _arc1_raw_nuisance(context, target::Symbol, fixed_value::Float64, s0::F
     end
     intersection = copy(base)
     intersection[nuisance] .= 0.0
-    ll0, status0 = observed_loglik_runner(context, intersection)
+    ll0, status0 = loglik_runner(context, intersection)
     centered0 = centered_active && status0 == :ok ?
         centered_loglik_at(intersection) :
         (loglik = -Inf, status = :not_evaluated)
     intersection_gradient_fit = status0 == :ok ?
-        observed_gradient_runner(context, intersection) : nothing
+        gradient_runner(context, intersection) : nothing
     intersection_gradient = status0 == :ok ?
         intersection_gradient_fit.component_gradient : fill(NaN, 3)
     intersection_max_full = status0 == :ok ? Float64(ll0) : -Inf
@@ -3848,7 +2398,6 @@ function _arc1_raw_nuisance(context, target::Symbol, fixed_value::Float64, s0::F
         centered_loglik = centered0.status == :ok ? centered0.loglik : -Inf,
         max_valid_centered_loglik = intersection_max_centered,
         centering_ve = fixed_value)))
-    v3_collect!(intersection_candidate, "exact_zero_intersection")
     push!(candidates, intersection_candidate)
     push!(diagnostics, (kind = :exact_zero_intersection,
                         converged = status0 == :ok, loglik = ll0, status = status0,
@@ -3863,16 +2412,13 @@ function _arc1_raw_nuisance(context, target::Symbol, fixed_value::Float64, s0::F
     max_valid_centered_loglik = centered_active ? maximum((
         _arc1_profile_likelihood_history(c; centering_ve = fixed_value).
             max_valid_centered_loglik for c in candidates); init = -Inf) : NaN
-    isempty(finite) && begin
-        v3_publish!(:nuisance_unresolved)
-        return merge((loglik = -Inf,
-        max_valid_loglik = max(max_valid_loglik, v3_full_history[]),
+    isempty(finite) && return merge((loglik = -Inf,
+        max_valid_loglik = max_valid_loglik,
         status = :nuisance_unresolved, nuisance_statuses = diagnostics),
         centered_active ? (centered_active = true,
-            max_valid_centered_loglik = max(max_valid_centered_loglik, v3_centered_history[]),
+            max_valid_centered_loglik = max_valid_centered_loglik,
             centering_ve = fixed_value) : NamedTuple(),
-        (; method_version))
-    end
+        (; method_version = _ARC1_PROFILE_METHOD_VERSION))
     resolved_lower_bound = falses(length(candidates))
     resolved_candidates = Any[]
     resolution_diagnostics = Any[]
@@ -3898,25 +2444,16 @@ function _arc1_raw_nuisance(context, target::Symbol, fixed_value::Float64, s0::F
         candidate.converged && continue
         hasproperty(candidate, :hit_bound_components) && !isempty(candidate.hit_bound_components) || continue
         candidate.hit_bound || continue
-        v3_current_candidate_id[] = i
         local_probe_maximum = Ref(-Inf)
         local_probe_centered_maximum = centered_active ? Ref(-Inf) : nothing
-        v4_shared_maximum = method_version === :arc1_profile_v4 ? Ref(-Inf) : nothing
-        v4_shared_centered_maximum = method_version === :arc1_profile_v4 ? Ref(-Inf) : nothing
-        if v3_active
-            _arc1_profile_v3_history!(local_probe_maximum,
-                local_probe_centered_maximum, candidate, fixed_value;
-                sink_record = v3_evidence, path = "candidate[$i].native",
-                owner = :candidate, candidate_id = i)
-        end
         candidate_history = _arc1_profile_record_likelihood_history!(local_probe_maximum,
             candidate; centered_maximum = local_probe_centered_maximum,
             centering_ve = centered_active ? fixed_value : nothing)
         candidate_maximum = local_probe_maximum[]
         candidate_centered_maximum = centered_active ? local_probe_centered_maximum[] : -Inf
         loglik_at, gradient_at = _arc1_profile_probe_recorders!(local_probe_maximum,
-            components -> observed_loglik_runner(context, components),
-            (components; free_indices) -> observed_gradient_runner(
+            components -> loglik_runner(context, components),
+            (components; free_indices) -> gradient_runner(
                 context, components; free_indices);
             centered_maximum_seen = local_probe_centered_maximum,
             centered_loglik_at = centered_active ? centered_loglik_at : nothing,
@@ -3942,131 +2479,13 @@ function _arc1_raw_nuisance(context, target::Symbol, fixed_value::Float64, s0::F
                 (status = :certificate_exception, error = sprint(showerror, err),
                  max_valid_loglik = local_probe_maximum[])
             end
-            v3_collect!(current, "candidate[$i].initial_certificate")
             initial_certificate = current
             _arc1_profile_record_likelihood_history!(local_probe_maximum, current;
                 centered_maximum = local_probe_centered_maximum,
                 centering_ve = centered_active ? fixed_value : nothing)
-            v3_collect!(current, "candidate[$i].resolution")
             current_status = hasproperty(current, :status) ? current.status :
                 :certificate_record_invalid
-            positive_bound_refinement = nothing
-            positive_bound_refinement_attempted = false
-            if method_version in (:arc1_profile_v2, :arc1_profile_v3, :arc1_profile_v4) &&
-               current_status == :face_likelihood_mismatch &&
-               (!centered_active || _arc1_profile_centering_tag_matches(
-                   candidate, fixed_value))
-                positive_bound_refinement_attempted = true
-                corner_scope = v3_active
-                original_eligibility = corner_scope ?
-                    _arc1_profile_v3_original_status(candidate, current, target_index,
-                        s0, exact_zero_faces, fixed_value) : :eligible
-                positive_bound_refinement = if original_eligibility !== :eligible
-                    (; status = original_eligibility,
-                        original_native = candidate,
-                        initial_certificate = current,
-                        max_valid_loglik = local_probe_maximum[],
-                        max_valid_centered_loglik = centered_active ?
-                            local_probe_centered_maximum[] : -Inf,
-                        centering_ve = centered_active ? fixed_value : missing,
-                        continuation = nothing)
-                else
-                    _arc1_positive_bound_refinement(
-                    context, merge(candidate, (; candidate_index = i)), target_index,
-                    s0, context.residual_df, exact_zero_faces, exact_zero_intersection,
-                    current, loglik_at, gradient_at; maximum_seen = local_probe_maximum,
-                    centered_maximum_seen = centered_active ?
-                        local_probe_centered_maximum : nothing,
-                    centered_loglik_at = centered_active ? centered_loglik_at : nothing,
-                    centering_ve = centered_active ? fixed_value : nothing,
-                    continuation_runner = refinement_runner)
-                end
-                v3_collect!(positive_bound_refinement,
-                    "candidate[$i].positive_bound_refinement")
-                if method_version !== :arc1_profile_v4
-                    _arc1_profile_record_likelihood_history!(local_probe_maximum,
-                        positive_bound_refinement;
-                        centered_maximum = local_probe_centered_maximum,
-                        centering_ve = centered_active ? fixed_value : nothing)
-                end
-                current = merge(positive_bound_refinement,
-                    (; initial_certificate = current))
-                current_status = positive_bound_refinement.status
-                if method_version in (:arc1_profile_v3, :arc1_profile_v4) && target_index == 3 &&
-                   centered_active && current_status == :continuation_unresolved &&
-                   hasproperty(positive_bound_refinement, :continuation) &&
-                   hasproperty(positive_bound_refinement.continuation,
-                       :returned_continuation)
-                    returned_native = positive_bound_refinement.continuation.returned_continuation
-                    corner_certificate = _arc1_profile_v3_double_zero_corner_certificate(
-                        candidate, returned_native, target_index, s0,
-                        context.residual_df, exact_zero_faces, exact_zero_intersection,
-                        initial_certificate,
-                        method_version === :arc1_profile_v4 ?
-                            (components -> observed_loglik_runner(context, components)) :
-                            loglik_at,
-                        method_version === :arc1_profile_v4 ?
-                            ((components; free_indices) -> observed_gradient_runner(
-                                context, components; free_indices)) : gradient_at,
-                        centered_loglik_at, fixed_value;
-                        maximum_seen = method_version === :arc1_profile_v4 ?
-                            v4_shared_maximum : local_probe_maximum,
-                        centered_maximum_seen = method_version === :arc1_profile_v4 ?
-                            v4_shared_centered_maximum : local_probe_centered_maximum,
-                        sink_record = v3_evidence,
-                        observation_owner = method_version === :arc1_profile_v4 ?
-                            (label -> begin
-                                if label === nothing
-                                    v3_current_candidate_id[] = nothing
-                                    nothing
-                                else
-                                    label_text = String(label)
-                                    candidate_route_observation =
-                                        label === :returned_terminal_full ||
-                                        label === :returned_terminal_centered ||
-                                        startswith(label_text, "fd")
-                                    v3_current_candidate_id[] =
-                                        candidate_route_observation ? i : nothing
-                                    (owner = candidate_route_observation ? :candidate : :shared,
-                                     candidate_id = candidate_route_observation ? i : nothing)
-                                end
-                            end) : nothing,
-                        shared_maximum_seen = v4_shared_maximum,
-                        shared_centered_maximum_seen = v4_shared_centered_maximum)
-                    if method_version !== :arc1_profile_v4
-                        _arc1_profile_record_likelihood_history!(local_probe_maximum,
-                            corner_certificate; centered_maximum = local_probe_centered_maximum,
-                            centering_ve = fixed_value)
-                    end
-                    if corner_certificate.status == :resolved_double_zero_corner &&
-                       !_arc1_profile_v3_corner_certificate_valid(corner_certificate,
-                           fixed_value)
-                        corner_certificate = merge(corner_certificate,
-                            (; status = :certificate_record_invalid))
-                    end
-                    current = merge(current, (; status = corner_certificate.status,
-                        double_zero_corner_certificate = corner_certificate,
-                        max_valid_loglik = local_probe_maximum[],
-                        max_valid_centered_loglik = local_probe_centered_maximum[],
-                        centering_ve = fixed_value))
-                    if method_version === :arc1_profile_v4
-                        prior_candidate_id = v3_current_candidate_id[]
-                        v3_current_candidate_id[] = nothing
-                        try
-                            v3_collect!(corner_certificate,
-                                "candidate[$i].double_zero_corner_certificate")
-                        finally
-                            v3_current_candidate_id[] = prior_candidate_id
-                        end
-                    else
-                        v3_collect!(corner_certificate,
-                            "candidate[$i].double_zero_corner_certificate")
-                    end
-                    current_status = corner_certificate.status
-                end
-            end
-            if !positive_bound_refinement_attempted &&
-               current_status == :projected_gradient_unresolved
+            if current_status == :projected_gradient_unresolved
                 polish = try
                     polish_runner(context,
                         merge(candidate, (; candidate_index = i)), target_index, s0,
@@ -4086,7 +2505,6 @@ function _arc1_raw_nuisance(context, target::Symbol, fixed_value::Float64, s0::F
                            parent_candidate_index=i, max_valid_loglik=local_probe_maximum[],
                            error=sprint(showerror, err)))
                 end
-                v3_collect!(polish, "candidate[$i].projected_face_polish")
                 _arc1_profile_record_likelihood_history!(local_probe_maximum, polish;
                     centered_maximum = local_probe_centered_maximum,
                     centering_ve = centered_active ? fixed_value : nothing)
@@ -4135,12 +2553,9 @@ function _arc1_raw_nuisance(context, target::Symbol, fixed_value::Float64, s0::F
                             local_probe_centered_maximum[] : NaN))
                 end
             end
-            if !(method_version === :arc1_profile_v4 &&
-                 hasproperty(current, :double_zero_corner_certificate))
-                _arc1_profile_record_likelihood_history!(local_probe_maximum, current;
-                    centered_maximum = local_probe_centered_maximum,
-                    centering_ve = centered_active ? fixed_value : nothing)
-            end
+            _arc1_profile_record_likelihood_history!(local_probe_maximum, current;
+                centered_maximum = local_probe_centered_maximum,
+                centering_ve = centered_active ? fixed_value : nothing)
             current_status = hasproperty(current, :status) ? current.status :
                 :certificate_record_invalid
             if current_status == :resolved_lower_bound_by_zero_face &&
@@ -4148,17 +2563,6 @@ function _arc1_raw_nuisance(context, target::Symbol, fixed_value::Float64, s0::F
                 current = merge(current, (status = :certificate_record_invalid,))
             elseif current_status == :resolved_projected_face_polish &&
                    !_arc1_profile_resolved_polish_certificate_valid(current, centered_active)
-                current = merge(current, (status = :certificate_record_invalid,))
-            elseif current_status == :resolved_positive_bound_refine &&
-                   (!_arc1_profile_resolved_face_certificate_valid(
-                       current.boundary_certificate, centered_active) ||
-                    !hasproperty(current, :components) ||
-                    !hasproperty(current, :loglik))
-                current = merge(current, (status = :certificate_record_invalid,))
-            elseif current_status == :resolved_double_zero_corner &&
-                   (!hasproperty(current, :double_zero_corner_certificate) ||
-                    !_arc1_profile_v3_corner_certificate_valid(
-                        current.double_zero_corner_certificate, fixed_value))
                 current = merge(current, (status = :certificate_record_invalid,))
             end
             current_status = hasproperty(current, :status) ? current.status :
@@ -4180,14 +2584,6 @@ function _arc1_raw_nuisance(context, target::Symbol, fixed_value::Float64, s0::F
             certificate_maximum[] = max(certificate_maximum[], local_probe_maximum[])
             centered_active && (certificate_centered_maximum[] = max(
                 certificate_centered_maximum[], local_probe_centered_maximum[]))
-            v3_publish!(:in_progress)
-            v3_evidence === nothing || begin
-                v3_evidence[:max_valid_loglik] = max(
-                    v3_evidence[:max_valid_loglik], local_probe_maximum[])
-                centered_active && (v3_evidence[:max_valid_centered_loglik] = max(
-                    v3_evidence[:max_valid_centered_loglik],
-                    local_probe_centered_maximum[]))
-            end
         end
         if centered_active && _arc1_profile_centered_value(
                 candidate, :centered_loglik, fixed_value) !== nothing
@@ -4211,17 +2607,6 @@ function _arc1_raw_nuisance(context, target::Symbol, fixed_value::Float64, s0::F
             required = _arc1_profile_resolved_polish_certificate_valid(
                 certificate, centered_active)
             required || (certificate_status = :certificate_record_invalid)
-        elseif certificate_status == :resolved_positive_bound_refine
-            required = hasproperty(certificate, :boundary_certificate) &&
-                _arc1_profile_resolved_face_certificate_valid(
-                    certificate.boundary_certificate, centered_active)
-            required || (certificate_status = :certificate_record_invalid)
-        elseif certificate_status == :resolved_double_zero_corner
-            required = method_version in (:arc1_profile_v3, :arc1_profile_v4) && centered_active &&
-                hasproperty(certificate, :double_zero_corner_certificate) &&
-                _arc1_profile_v3_corner_certificate_valid(
-                    certificate.double_zero_corner_certificate, fixed_value)
-            required || (certificate_status = :certificate_record_invalid)
         end
         normalized_certificate = hasproperty(certificate, :status) ?
             merge(certificate, (status = certificate_status,)) :
@@ -4235,9 +2620,7 @@ function _arc1_raw_nuisance(context, target::Symbol, fixed_value::Float64, s0::F
             initial_certificate = initial_certificate,
             projected_face_polish = projected_face_polish), normalized_certificate))
         certificate_status in (:resolved_lower_bound_by_zero_face,
-                               :resolved_projected_face_polish,
-                               :resolved_positive_bound_refine,
-                               :resolved_double_zero_corner) || continue
+                               :resolved_projected_face_polish) || continue
         resolved_lower_bound[i] = true
         if certificate_status == :resolved_lower_bound_by_zero_face
             push!(resolved_candidates, merge(candidate, (; loglik = certificate.loglik,
@@ -4251,7 +2634,7 @@ function _arc1_raw_nuisance(context, target::Symbol, fixed_value::Float64, s0::F
                     local_probe_centered_maximum[] : NaN,
                 centering_ve = centered_active ? fixed_value : NaN,
                 boundary_certificate = certificate)))
-        elseif certificate_status == :resolved_projected_face_polish
+        else
             push!(resolved_candidates, merge(candidate, (; loglik = certificate.polished_loglik,
                 components = certificate.polished_components, converged = true, hit_bound = false,
                 original_gradient_norm = candidate.gradient_norm,
@@ -4269,70 +2652,29 @@ function _arc1_raw_nuisance(context, target::Symbol, fixed_value::Float64, s0::F
                 centering_ve = centered_active ? fixed_value : NaN,
                 boundary_certificate = certificate.polished_boundary_certificate,
                 projected_face_polish = projected_face_polish)))
-        elseif certificate_status == :resolved_positive_bound_refine
-            boundary = certificate.boundary_certificate
-            push!(resolved_candidates, merge(candidate, (; loglik = boundary.loglik,
-                components = copy(boundary.components), converged = true, hit_bound = false,
-                resolved_lower_bound_by_zero_face = true,
-                resolved_by_positive_bound_refine = true,
-                producer_source_id = nothing,
-                max_valid_loglik = local_probe_maximum[],
-                centered_loglik = centered_active ?
-                    centered_loglik_at(boundary.components).loglik : NaN,
-                max_valid_centered_loglik = centered_active ?
-                    local_probe_centered_maximum[] : NaN,
-                centering_ve = centered_active ? fixed_value : NaN,
-                boundary_certificate = boundary,
-                positive_bound_refinement = certificate.continuation,
-                original_certificate = certificate.initial_certificate)))
-        else
-            corner = certificate.double_zero_corner_certificate
-            push!(resolved_candidates, merge(candidate, (; loglik = corner.loglik,
-                components = copy(corner.components), converged = true, hit_bound = false,
-                resolved_lower_bound_by_zero_face = true,
-                resolved_by_double_zero_corner = true,
-                producer_source_id = (:exact_zero_intersection, target,
-                    Float64(fixed_value)),
-                max_valid_loglik = local_probe_maximum[],
-                centered_loglik = corner.centered_loglik,
-                max_valid_centered_loglik = local_probe_centered_maximum[],
-                centering_ve = fixed_value,
-                double_zero_corner_certificate = corner,
-                positive_bound_refinement = certificate.continuation,
-                original_certificate = certificate.initial_certificate)))
         end
     end
-    v3_current_candidate_id[] = nothing
-    max_valid_loglik = max(max_valid_loglik, certificate_maximum[], v3_full_history[])
+    max_valid_loglik = max(max_valid_loglik, certificate_maximum[])
     max_valid_centered_loglik = centered_active ?
-        max(max_valid_centered_loglik, certificate_centered_maximum[],
-            v3_centered_history[]) : NaN
+        max(max_valid_centered_loglik, certificate_centered_maximum[]) : NaN
     certified = Any[c for c in finite if c.converged &&
         (!centered_active || _arc1_profile_centered_value(
             c, :centered_loglik, fixed_value) !== nothing)]
     append!(certified, resolved_candidates)
-    isempty(certified) && begin
-        v3_publish!(:nuisance_unresolved)
-        return merge((loglik = -Inf,
-        max_valid_loglik = max(max_valid_loglik, v3_full_history[]),
+    isempty(certified) && return merge((loglik = -Inf,
+        max_valid_loglik = max_valid_loglik,
         status = :nuisance_unresolved,
         nuisance_statuses = merge((; raw_candidates = diagnostics),
             (; lower_bound_resolutions = resolution_diagnostics))),
-        centered_active ? (max_valid_centered_loglik = max(max_valid_centered_loglik,
-                v3_centered_history[]),
+        centered_active ? (max_valid_centered_loglik = max_valid_centered_loglik,
             centering_ve = fixed_value) : NamedTuple(),
-        (; method_version))
-    end
+        (; method_version = _ARC1_PROFILE_METHOD_VERSION))
     best = certified[argmax(comparison_score.(certified))]
     best_comparison = comparison_score(best)
-    unresolved_competitor = if method_version === :arc1_profile_v4 && centered_active
-        false
-    else
-        any(i -> !resolved_lower_bound[i] &&
-            _arc1_raw_competitor_is_competitive(comparison_candidates[i], best_comparison;
-                centering_ve = centered_active ? fixed_value : nothing),
-            eachindex(comparison_candidates))
-    end
+    unresolved_competitor = any(i -> !resolved_lower_bound[i] &&
+        _arc1_raw_competitor_is_competitive(comparison_candidates[i], best_comparison;
+            centering_ve = centered_active ? fixed_value : nothing),
+        eachindex(comparison_candidates))
     winner_zero_face_not_stationary = _arc1_winning_zero_face_rises(
         best, exact_zero_faces, exact_zero_intersection, nuisance, s0)
     winner_probe_found_higher = _arc1_winner_probe_finds_higher(
@@ -4340,157 +2682,15 @@ function _arc1_raw_nuisance(context, target::Symbol, fixed_value::Float64, s0::F
             _arc1_winner_probe_score(context, components,
                 centered_active ? fixed_value : nothing, loglik_runner))
     unresolved_competitor |= winner_zero_face_not_stationary | winner_probe_found_higher
-    v4_shared_history = Any[]
-    v4_shared_history_summary = nothing
-    v4_candidate_histories = Any[]
-    if method_version === :arc1_profile_v4 && centered_active
-        for face in exact_zero_faces
-            face_index = hasproperty(face, :zero_index) ? face.zero_index : nothing
-            centered_score = _arc1_profile_centered_value(face, :centered_loglik, fixed_value)
-            centered_maximum = _arc1_profile_centered_value(
-                face, :max_valid_centered_loglik, fixed_value)
-            valid_score = centered_score !== nothing || centered_maximum !== nothing
-            score = max(something(centered_score, -Inf), something(centered_maximum, -Inf))
-            push!(v4_shared_history, (owner = :shared,
-                source_id = (:exact_zero_face, face_index, target, Float64(fixed_value)),
-                value = valid_score ? Float64(score) : NaN,
-                evaluation_valid = valid_score,
-                centering_ve = hasproperty(face, :centering_ve) ? face.centering_ve : nothing,
-                status = hasproperty(face, :status) ? face.status : :unknown))
-        end
-        intersection_valid = hasproperty(exact_zero_intersection, :centered_loglik) &&
-            _arc1_profile_v3_finite_real(exact_zero_intersection.centered_loglik) &&
-            _arc1_profile_centering_tag_matches(exact_zero_intersection, fixed_value)
-        push!(v4_shared_history, (owner = :shared,
-            source_id = (:exact_zero_intersection, target, Float64(fixed_value)),
-            value = intersection_valid ? Float64(exact_zero_intersection.centered_loglik) : NaN,
-            evaluation_valid = intersection_valid,
-            centering_ve = hasproperty(exact_zero_intersection, :centering_ve) ?
-                exact_zero_intersection.centering_ve : nothing,
-            status = hasproperty(exact_zero_intersection, :status) ?
-                exact_zero_intersection.status : :unknown))
-        certified_shared_solutions = Any[]
-        for face in exact_zero_faces
-            centered_score = _arc1_profile_centered_value(face, :centered_loglik,
-                fixed_value)
-            face_converged = hasproperty(face, :converged) && face.converged === true
-            face_status = hasproperty(face, :status) ? face.status : :unknown
-            if face_converged && face_status in (:ok, :resolved_lower_bound_by_zero_face,
-                    :resolved_projected_face_polish, :resolved_positive_bound_refine,
-                    :resolved_double_zero_corner, :boundary) && centered_score !== nothing &&
-               isapprox(centered_score, best_comparison; atol = 1e-8, rtol = 0)
-                push!(certified_shared_solutions, (
-                    source_id = (:exact_zero_face, face.zero_index, target,
-                        Float64(fixed_value)), status = face_status, converged = true,
-                    value = Float64(centered_score)))
-            end
-        end
-        intersection_score = _arc1_profile_centered_value(exact_zero_intersection,
-            :centered_loglik, fixed_value)
-        intersection_converged = hasproperty(exact_zero_intersection, :converged) &&
-            exact_zero_intersection.converged === true
-        intersection_status = hasproperty(exact_zero_intersection, :status) ?
-            exact_zero_intersection.status : :unknown
-        if intersection_converged && intersection_status in (:ok,
-                :resolved_lower_bound_by_zero_face, :resolved_projected_face_polish,
-                :resolved_positive_bound_refine, :resolved_double_zero_corner, :boundary) &&
-           intersection_score !== nothing &&
-           isapprox(intersection_score, best_comparison; atol = 1e-8, rtol = 0)
-            push!(certified_shared_solutions, (
-                source_id = (:exact_zero_intersection, target, Float64(fixed_value)),
-                status = intersection_status, converged = true,
-                value = Float64(intersection_score)))
-        end
-        v4_shared_history_summary = _arc1_profile_v4_candidate_history(
-            v4_shared_history, :shared, best_comparison, fixed_value;
-            certified_shared_solutions)
-        unresolved_competitor |= v4_shared_history_summary.unresolved
-        for i in eachindex(comparison_candidates)
-            resolved_lower_bound[i] && continue
-            candidate = comparison_candidates[i]
-            # v4 applies the candidate-owned tie rule to failed boundary routes.
-            # A certified winner or ordinary converged start is already part of
-            # the global valid-likelihood guard and is not an unresolved failure.
-            (!candidate.converged && candidate.hit_bound) || continue
-            own_history = _arc1_profile_likelihood_history(candidate;
-                centering_ve = fixed_value)
-            if !own_history.centering_tag_valid
-                unresolved_competitor = true
-                continue
-            end
-            candidate_observations = filter(v3_evidence[:events]) do event
-                _arc1_profile_v3_has(event, :owner) &&
-                    _arc1_profile_v3_get(event, :owner) === :candidate &&
-                    _arc1_profile_v3_has(event, :candidate_id) &&
-                    _arc1_profile_v3_get(event, :candidate_id) == i
-            end
-            candidate_producer_history = filter(v3_evidence[:producer_history]) do item
-                item.owner === :candidate && item.candidate_id == i
-            end
-            candidate_records = Any[]
-            for event in candidate_observations
-                _arc1_profile_v3_has(event, :kind) &&
-                    _arc1_profile_v3_get(event, :kind) === :centered || continue
-                # Invalid optimizer proposals remain in the audit history, but
-                # only validated likelihood evaluations enter the comparison.
-                _arc1_profile_v3_get(event, :evaluation_valid) === true || continue
-                push!(candidate_records, (owner = :candidate, candidate_id = i,
-                    source_id = _arc1_profile_v3_get(event, :source_id),
-                    value = _arc1_profile_v3_get(event, :value),
-                    evaluation_valid = true,
-                    centering_ve = haskey(event, :centering_ve) ?
-                        event[:centering_ve] : missing,
-                    status = _arc1_profile_v3_get(event, :status)))
-            end
-            for item in candidate_producer_history
-                record = item.record
-                _arc1_profile_v3_has(record, :kind) &&
-                    _arc1_profile_v3_get(record, :kind) === :centered || continue
-                _arc1_profile_v3_has(record, :evaluation_valid) &&
-                    _arc1_profile_v3_get(record, :evaluation_valid) === true || continue
-                push!(candidate_records, (owner = :candidate, candidate_id = i,
-                    source_id = item.source_id,
-                    value = _arc1_profile_v3_has(record, :value) ?
-                        _arc1_profile_v3_get(record, :value) : missing,
-                    evaluation_valid = true,
-                    centering_ve = _arc1_profile_v3_has(record, :centering_ve) ?
-                        _arc1_profile_v3_get(record, :centering_ve) : missing,
-                    status = _arc1_profile_v3_has(record, :status) ?
-                        _arc1_profile_v3_get(record, :status) : missing))
-            end
-            own_value = own_history.max_valid_centered_loglik
-            if _arc1_profile_v3_finite_real(own_value)
-                push!(candidate_records, (owner = :candidate, candidate_id = i,
-                    source_id = (:candidate_route, i, Float64(fixed_value)),
-                    value = Float64(own_value), evaluation_valid = true,
-                    centering_ve = Float64(fixed_value), status = :returned))
-            end
-            push!(v4_candidate_histories, (candidate_id = i,
-                observations = deepcopy(candidate_observations),
-                producer_history = deepcopy(candidate_producer_history),
-                comparison_records = deepcopy(candidate_records)))
-            own_summary = _arc1_profile_v4_candidate_history(
-                vcat(candidate_records, v4_shared_history), i, best_comparison,
-                fixed_value;
-                certified_shared_solutions)
-            unresolved_competitor |= own_summary.unresolved
-        end
-    end
-    historical_full_competitor = method_version in
-        (:arc1_profile_v2, :arc1_profile_v3, :arc1_profile_v4) &&
-        !centered_active &&
-        max_valid_loglik > best.loglik + 1e-8
-    unresolved_competitor |= historical_full_competitor
     invalid_centering_tag_indices = centered_active ? findall(c ->
         !_arc1_profile_centering_tag_matches(c, fixed_value), candidates) : Int[]
     historical_centered_competitor = centered_active &&
         max_valid_centered_loglik > best_comparison + 1e-8
-    v3_history_unresolved = v3_active && !isempty(v3_provenance_failures)
     face_centering_tag_mismatch = centered_active && any(d ->
         d.kind == :exact_zero_face && !d.centering_tag_valid, diagnostics)
     status = unresolved_competitor || historical_centered_competitor ||
         !isempty(invalid_centering_tag_indices) ||
-        face_centering_tag_mismatch || invalid_bfgs_record_seen || v3_history_unresolved ?
+        face_centering_tag_mismatch || invalid_bfgs_record_seen ?
         :nuisance_unresolved : :ok
     finite_gradients = [c.gradient_norm for c in candidates
                         if hasproperty(c, :gradient_norm) && isfinite(c.gradient_norm)]
@@ -4544,7 +2744,7 @@ function _arc1_raw_nuisance(context, target::Symbol, fixed_value::Float64, s0::F
          stopped_by = hasproperty(c, :stopped_by) ? c.stopped_by : missing)
     end
     raw_search_status = (kind = :raw_nuisance_search,
-                method_version = method_version,
+                method_version = _ARC1_PROFILE_METHOD_VERSION,
                 exact_zero_faces = exact_zero_faces,
                 exact_zero_intersection = exact_zero_intersection,
                 lower_bound_resolutions = resolution_diagnostics,
@@ -4552,12 +2752,6 @@ function _arc1_raw_nuisance(context, target::Symbol, fixed_value::Float64, s0::F
                 resolved_by_projected_face_polish = count(c ->
                     hasproperty(c, :resolved_by_projected_face_polish) &&
                     c.resolved_by_projected_face_polish, resolved_candidates),
-                resolved_by_positive_bound_refine = count(c ->
-                    hasproperty(c, :resolved_by_positive_bound_refine) &&
-                    c.resolved_by_positive_bound_refine, resolved_candidates),
-                resolved_by_double_zero_corner = count(c ->
-                    hasproperty(c, :resolved_by_double_zero_corner) &&
-                    c.resolved_by_double_zero_corner, resolved_candidates),
                 best_certified = (loglik = best.loglik, components = best.components,
                     gradient_norm = best.gradient_norm,
                     original_gradient_norm = hasproperty(best, :original_gradient_norm) ?
@@ -4584,11 +2778,6 @@ function _arc1_raw_nuisance(context, target::Symbol, fixed_value::Float64, s0::F
                 unresolved_competitor = unresolved_competitor,
                 winner_zero_face_not_stationary = winner_zero_face_not_stationary,
                 winner_probe_found_higher = winner_probe_found_higher,
-                v4_shared_history = v4_shared_history,
-                v4_shared_history_summary = v4_shared_history_summary,
-                v4_candidate_histories = v4_candidate_histories,
-                historical_full_competitor = historical_full_competitor,
-                v3_history_provenance_failures = copy(v3_provenance_failures),
                 invalid_bfgs_record_indices = findall(d ->
                     d.kind == :positive_bfgs && !d.record_valid, diagnostics))
     if centered_active
@@ -4601,23 +2790,11 @@ function _arc1_raw_nuisance(context, target::Symbol, fixed_value::Float64, s0::F
     end
     result = (loglik = best.loglik, max_valid_loglik = max_valid_loglik,
         status = status, nuisance_statuses = [raw_search_status],
-        method_version = method_version)
-    v3_publish!(status)
+        method_version = _ARC1_PROFILE_METHOD_VERSION)
     return centered_active ? merge(result, (
         centered_loglik = best_comparison,
         max_valid_centered_loglik = max_valid_centered_loglik,
         centering_ve = fixed_value)) : result
-    catch err
-        if v3_evidence !== nothing
-            push!(v3_evidence[:events], Dict{Symbol,Any}(
-                :kind => :raw_exception,
-                :status => err isa InterruptException ? :interrupted : :error,
-                :error => sprint(showerror, err)))
-            v3_evidence[:error] = sprint(showerror, err)
-            v3_publish!(err isa InterruptException ? :interrupted : :error)
-        end
-        rethrow()
-    end
 end
 
 function _arc1_ratio_nuisance(context, target::Symbol, ratio::Float64, s0::Float64;
@@ -4770,20 +2947,16 @@ function _arc1_ratio_nuisance(context, target::Symbol, ratio::Float64, s0::Float
                 gradient_extrema = nothing)])
 end
 
-function _arc1_profile_at_uncached(state::_Arc1ProfileState, target::Symbol, value::Float64;
-        v3_evidence_sink = nothing)
-    _arc1_validate_profile_method_version(state.method_version)
+function _arc1_profile_at_uncached(state::_Arc1ProfileState, target::Symbol, value::Float64)
     if target in (:heritability, :repeatability)
         result = _arc1_ratio_nuisance(state.context, target, value, state.s0)
-        return merge(result, (; method_version = state.method_version))
+        return merge(result, (; method_version = _ARC1_PROFILE_METHOD_VERSION))
     end
-    return _arc1_raw_nuisance(state.context, target, value, state.s0;
-        method_version = state.method_version, v3_evidence_sink)
+    return _arc1_raw_nuisance(state.context, target, value, state.s0)
 end
 
-function _arc1_profile_at(state::_Arc1ProfileState, target::Symbol, value::Float64;
-        v3_evidence_sink = nothing)
-    return _arc1_profile_cache!(state, target, value; v3_evidence_sink)
+function _arc1_profile_at(state::_Arc1ProfileState, target::Symbol, value::Float64)
+    return _arc1_profile_cache!(state, target, value)
 end
 
 function _arc1_target_grid(target::Symbol, estimate::Float64, s0::Float64)
@@ -4841,8 +3014,7 @@ end
 
 function _arc1_target_search(state::_Arc1ProfileState, target::Symbol,
                              estimate::Float64;
-                             profile_evaluator = x -> _arc1_profile_at(state, target, x),
-                             v3_evidence_sink = nothing)
+                             profile_evaluator = x -> _arc1_profile_at(state, target, x))
     isfinite(estimate) && estimate >= 0 ||
         return (estimate = estimate, segments = Tuple{Float64,Float64}[],
                 status = :nuisance_unresolved, search_status = :nuisance_unresolved,
@@ -4851,38 +3023,6 @@ function _arc1_target_search(state::_Arc1ProfileState, target::Symbol,
                 evaluated = 0, formed = false)
 
     grid = _arc1_target_grid(target, estimate, state.s0)
-    v4_tail_certificate = nothing
-    if state.method_version === :arc1_profile_v4 && target === :residual_variance
-        H = state.context.transformed_design
-        design_data = hasproperty(state.context, :profile_v4_design_data) ?
-            state.context.profile_v4_design_data : nothing
-        loglik_convention = hasproperty(state.context, :loglik_convention) ?
-            state.context.loglik_convention : nothing
-        normalization_convention = loglik_convention === LOGLIK_CONVENTION_OMIT_2PI ?
-            :omit_2pi : :mismatched_loglik_convention
-        boundary = _arc1_profile_v4_tail_boundary(H, state.point_loglik;
-            normalization_convention, design_data)
-        if boundary !== nothing
-            candidate_certificate = _arc1_profile_v4_tail_certificate(H, boundary,
-                state.point_loglik; variance_coefficients = (2.0, 2.0),
-                eigenvalue_contributions = state.context.animal_eigenvalues,
-                normalization_convention, design_data)
-            if candidate_certificate.certified
-                v4_tail_certificate = candidate_certificate
-                if v3_evidence_sink !== nothing
-                    certificates = get!(v3_evidence_sink, :v4_tail_certificates, Any[])
-                    certificates isa AbstractVector || throw(ArgumentError(
-                        "v3_evidence_sink[:v4_tail_certificates] must be a vector"))
-                    push!(certificates, (; target, certificate = candidate_certificate))
-                end
-            end
-        end
-        if v4_tail_certificate !== nothing
-            filter!(x -> x < v4_tail_certificate.E, grid)
-            push!(grid, v4_tail_certificate.E)
-            sort!(unique!(grid))
-        end
-    end
     scores = Dict{Float64,Float64}()
     mechanisms = Dict{Symbol,Int}()
     examples = Dict{Symbol,Vector{Any}}()
@@ -4894,12 +3034,6 @@ function _arc1_target_search(state::_Arc1ProfileState, target::Symbol,
     budget_exhausted = false
     function evaluate(x::Float64)
         if !haskey(scores, x)
-            if _arc1_profile_v4_tail_membership(v4_tail_certificate, x) === :outside_by_bound
-                # The certificate classifies the whole tail; it is not an
-                # objective value and is deliberately absent from profile history.
-                scores[x] = Inf
-                return scores[x]
-            end
             profile = profile_evaluator(x)
             if profile.status == :unresolved_search_budget
                 budget_exhausted = true
@@ -4925,41 +3059,34 @@ function _arc1_target_search(state::_Arc1ProfileState, target::Symbol,
     end
     tail_screen = nothing
     if target ∉ (:heritability, :repeatability)
-        if v4_tail_certificate !== nothing
-            tail_screen = (method = :uniform_residual_tail_bound,
-                points = Any[], consecutive = 0, cap = v4_tail_certificate.E,
-                passed = true, cap_reached = true,
-                certificate = v4_tail_certificate)
-        else
-            cap = 1.0e6 * state.s0
-            previous_x = maximum(grid)
-            previous_profile = profile_evaluator(previous_x)
-            previous_ll = previous_profile.status == :ok ? previous_profile.loglik : -Inf
-            consecutive = 0
-            tail_points = Any[]
-            while previous_x < cap && consecutive < 4 && !budget_exhausted
-                x = min(2 * previous_x, cap)
-                x <= previous_x && break
-                score, profile = evaluate(x), profile_evaluator(x)
-                ll = profile.status == :ok ? profile.loglik : -Inf
-                outside = isfinite(score) && score > 0
-                decreasing = ll < previous_ll
-                consecutive = outside && decreasing ? consecutive + 1 : 0
-                push!(tail_points, (value = x, loglik = ll, score = score,
-                                    outside = outside, decreasing = decreasing))
-                subdivisions = max(1, ceil(Int, 8 * log2(x / previous_x)))
-                for j in 1:(subdivisions - 1)
-                    intermediate = previous_x * 2.0^(log2(x / previous_x) * j / subdivisions)
-                    push!(grid, intermediate)
-                    evaluate(intermediate)
-                end
-                push!(grid, x)
-                previous_x, previous_ll = x, ll
+        cap = 1.0e6 * state.s0
+        previous_x = maximum(grid)
+        previous_profile = profile_evaluator(previous_x)
+        previous_ll = previous_profile.status == :ok ? previous_profile.loglik : -Inf
+        consecutive = 0
+        tail_points = Any[]
+        while previous_x < cap && consecutive < 4 && !budget_exhausted
+            x = min(2 * previous_x, cap)
+            x <= previous_x && break
+            score, profile = evaluate(x), profile_evaluator(x)
+            ll = profile.status == :ok ? profile.loglik : -Inf
+            outside = isfinite(score) && score > 0
+            decreasing = ll < previous_ll
+            consecutive = outside && decreasing ? consecutive + 1 : 0
+            push!(tail_points, (value = x, loglik = ll, score = score,
+                                outside = outside, decreasing = decreasing))
+            subdivisions = max(1, ceil(Int, 8 * log2(x / previous_x)))
+            for j in 1:(subdivisions - 1)
+                intermediate = previous_x * 2.0^(log2(x / previous_x) * j / subdivisions)
+                push!(grid, intermediate)
+                evaluate(intermediate)
             end
-            tail_screen = (points = tail_points, consecutive = consecutive,
-                           cap = cap, passed = consecutive >= 4,
-                           cap_reached = previous_x >= cap)
+            push!(grid, x)
+            previous_x, previous_ll = x, ll
         end
+        tail_screen = (points = tail_points, consecutive = consecutive,
+                       cap = cap, passed = consecutive >= 4,
+                       cap_reached = previous_x >= cap)
     end
     sort!(unique!(grid))
 
@@ -5210,18 +3337,11 @@ end
 function _arc1_repeatability_profile_intervals(y::AbstractVector, X::AbstractMatrix,
                                               Z::AbstractMatrix, Ainv::AbstractMatrix;
                                               level::Real = 0.95,
-                                              cutoff::Real = _ARC1_PROFILE_CUTOFF_95,
-                                              method_version::Symbol = _ARC1_PROFILE_METHOD_VERSION,
-                                              v3_evidence_sink = nothing)
-    _arc1_validate_profile_method_version(method_version)
-    method_version in (:arc1_profile_v3, :arc1_profile_v4) && v3_evidence_sink !== nothing &&
-        !(v3_evidence_sink isa Dict{Symbol,Any}) && throw(ArgumentError(
-            "v3_evidence_sink must be Dict{Symbol,Any}"))
+                                              cutoff::Real = _ARC1_PROFILE_CUTOFF_95)
     level == 0.95 || throw(ArgumentError("Arc1 profile methods support only level=0.95"))
     cutoff == _ARC1_PROFILE_CUTOFF_95 ||
         throw(ArgumentError("Arc1 profile methods use the fixed chi-square cutoff 3.841458820694124"))
-    context = merge(_arc1_profile_context(y, X, Z, Ainv),
-        (; method_version = method_version))
+    context = _arc1_profile_context(y, X, Z, Ainv)
     ols_beta = qr(context.X) \ context.y
     ols_residual = context.y - context.X * ols_beta
     s0 = dot(ols_residual, ols_residual) / context.residual_df
@@ -5244,7 +3364,7 @@ function _arc1_repeatability_profile_intervals(y::AbstractVector, X::AbstractMat
                 targets = targets, cutoff = Float64(cutoff), level = Float64(level),
                 s0 = s0, max_constrained_loglik = NaN,
                 point_fit_not_optimal = false,
-                method_version = method_version,
+                method_version = _ARC1_PROFILE_METHOD_VERSION,
                 estimand = context.estimand,
                 loglik_convention = context.loglik_convention,
                 loglik_full_constant_offset = context.loglik_full_constant_offset,
@@ -5257,7 +3377,7 @@ function _arc1_repeatability_profile_intervals(y::AbstractVector, X::AbstractMat
 
     state = _Arc1ProfileState(context, s0, point.fit.loglik,
         Dict{Symbol,Dict{Float64,Any}}(), Dict{Symbol,Int}(), point.fit.loglik,
-        Any[], method_version)
+        Any[])
     point_identity = _arc1_point_identity(point.fit.loglik, point.fit.components)
     targets = Dict{Symbol,Any}()
     for target in _ARC1_PROFILE_TARGETS
@@ -5269,11 +3389,7 @@ function _arc1_repeatability_profile_intervals(y::AbstractVector, X::AbstractMat
             continue
         end
         estimate = _arc1_target_estimate(point.fit.components, target)
-        targets[target] = merge(_arc1_target_search(state, target, estimate;
-            profile_evaluator = x -> _arc1_profile_at(state, target, x;
-                v3_evidence_sink = method_version in (:arc1_profile_v3, :arc1_profile_v4) ?
-                    v3_evidence_sink : nothing),
-            v3_evidence_sink = method_version === :arc1_profile_v4 ? v3_evidence_sink : nothing),
+        targets[target] = merge(_arc1_target_search(state, target, estimate),
             (; point_identity = point_identity))
     end
     _arc1_apply_point_fit_guard!(targets, point.fit.loglik, state.max_constrained_loglik)
@@ -5290,7 +3406,7 @@ function _arc1_repeatability_profile_intervals(y::AbstractVector, X::AbstractMat
             max_constrained_loglik = state.max_constrained_loglik,
             point_fit_not_optimal = _arc1_point_fit_not_optimal(point.fit.loglik,
                                                                  state.max_constrained_loglik),
-            method_version = method_version,
+            method_version = _ARC1_PROFILE_METHOD_VERSION,
             estimand = context.estimand,
             loglik_convention = context.loglik_convention,
             loglik_full_constant_offset = context.loglik_full_constant_offset,

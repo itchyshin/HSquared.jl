@@ -227,9 +227,8 @@ end # module
 
     @testset "C. variance endpoints solve the cutoff equation" begin
         cutoff = 3.841458820694124
-        state() = H._Arc1ProfileState((; method_version = :arc1_profile_v1), 1.0, 0.0,
-            Dict{Symbol,Dict{Float64,Any}}(), Dict{Symbol,Int}(), 0.0, Any[],
-            :arc1_profile_v1)
+        state() = H._Arc1ProfileState((;), 1.0, 0.0,
+            Dict{Symbol,Dict{Float64,Any}}(), Dict{Symbol,Int}(), 0.0, Any[])
         evaluator(score) = x -> (loglik = -(score(x) + cutoff) / 2, status = :ok,
             nuisance_statuses = Any[], max_valid_loglik = -Inf)
         # Log-quadratic profile with true interval [e, 9e] and estimate 3e, on

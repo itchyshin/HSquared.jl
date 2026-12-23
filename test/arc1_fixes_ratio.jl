@@ -162,17 +162,14 @@ end
         @test rising >= 5
     end
 
-    @testset "R. the four method versions share one ratio search" begin
+    @testset "R. a ratio profile point carries its method version" begin
         d = R.data(); c = R.context(d); s0 = R.s0_of(c)
         for target in R.TARGETS, ratio in (0.05, 0.6)
-            results = map(HSquared._ARC1_PROFILE_METHOD_VERSIONS) do version
-                state = P._Arc1ProfileState(merge(c, (; method_version = version)), s0, 0.0,
-                    Dict{Symbol,Dict{Float64,Any}}(), Dict{Symbol,Int}(), 0.0, Any[], version)
-                P._arc1_profile_at_uncached(state, target, ratio)
-            end
-            @test all(r -> r.status === :ok && r.loglik === results[1].loglik, results)
-            @test [r.method_version for r in results] ==
-                  collect(HSquared._ARC1_PROFILE_METHOD_VERSIONS)
+            state = P._Arc1ProfileState(c, s0, 0.0,
+                Dict{Symbol,Dict{Float64,Any}}(), Dict{Symbol,Int}(), 0.0, Any[])
+            result = P._arc1_profile_at_uncached(state, target, ratio)
+            @test result.status === :ok
+            @test result.method_version === :arc1_profile_v1
         end
     end
 

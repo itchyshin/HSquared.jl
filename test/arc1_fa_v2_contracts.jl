@@ -2,76 +2,6 @@ using LinearAlgebra
 using Test
 using HSquared
 
-@testset "Arc1 profile v4 evidence sink interface contract" begin
-    n = 4
-    ids = collect(1:n)
-    pedigree = HSquared.normalize_pedigree(ids, zeros(Int, n), zeros(Int, n))
-    retained = Any[Dict(:kind => :tail_certificate, :status => :excluded_tail),
-                   Dict(:kind => :refusal, :status => :unresolved_shared_competitor),
-                   Dict(:kind => :provenance, :status => :retained)]
-    sink = Dict{Symbol,Any}(
-        :arc1_profile_v3_evaluations => retained,
-        :arc1_profile_v4_evaluations => retained,
-        :tail_proof => retained[1],
-        :refusal_record => retained[2],
-        :provenance_record => retained[3],
-    )
-
-    # A deliberately mismatched response length stops after the wrapper stamps
-    # method identity and prepares the sink, without running an optimizer.
-    @test_throws Exception HSquared.arc1_profile_repeatability(
-        zeros(2n - 1), ones(2n, 1), Matrix{Float64}(I, n, n), pedigree;
-        method="arc1_profile_v4", v3_evidence_sink=sink)
-
-    @test sink[:requested_method_version] == "arc1_profile_v4"
-    @test sink[:actual_method_version] == "arc1_profile_v4"
-    @test sink[:source_identity] == HSquared._ARC1_SOURCE_IDENTITY
-    @test sink[:arc1_profile_v4_evaluations] === sink[:arc1_profile_v3_evaluations]
-    @test sink[:arc1_profile_v4_evaluations][1:3] == retained
-    @test sink[:tail_proof] === retained[1]
-    @test sink[:refusal_record] === retained[2]
-    @test sink[:provenance_record] === retained[3]
-
-    stale_identity = Dict{Symbol,Any}(:requested_method_version => "arc1_profile_v3")
-    @test_throws ArgumentError HSquared.arc1_profile_repeatability(
-        zeros(2n - 1), ones(2n, 1), Matrix{Float64}(I, n, n), pedigree;
-        method="arc1_profile_v4", v3_evidence_sink=stale_identity)
-    @test stale_identity == Dict{Symbol,Any}(:requested_method_version => "arc1_profile_v3")
-
-    stale_actual_identity = Dict{Symbol,Any}(
-        :actual_method_version => "arc1_profile_v3",
-    )
-    @test_throws ArgumentError HSquared.arc1_profile_repeatability(
-        zeros(2n - 1), ones(2n, 1), Matrix{Float64}(I, n, n), pedigree;
-        method="arc1_profile_v4", v3_evidence_sink=stale_actual_identity)
-    @test stale_actual_identity[:actual_method_version] == "arc1_profile_v3"
-
-    conflicting_histories = Dict{Symbol,Any}(
-        :arc1_profile_v3_evaluations => Any[:old_history],
-        :arc1_profile_v4_evaluations => Any[:different_history],
-    )
-    @test_throws ArgumentError HSquared.arc1_profile_repeatability(
-        zeros(2n - 1), ones(2n, 1), Matrix{Float64}(I, n, n), pedigree;
-        method="arc1_profile_v4", v3_evidence_sink=conflicting_histories)
-    @test conflicting_histories[:arc1_profile_v3_evaluations] == Any[:old_history]
-    @test conflicting_histories[:arc1_profile_v4_evaluations] == Any[:different_history]
-
-    for method in ("arc1_profile_v1", "arc1_profile_v2")
-        bad_sink = Dict{Symbol,Any}()
-        @test_throws ArgumentError HSquared.arc1_profile_repeatability(
-            zeros(2n), ones(2n, 1), Matrix{Float64}(I, n, n), pedigree;
-            method, v3_evidence_sink=bad_sink)
-        @test isempty(bad_sink)
-    end
-
-    v3_sink = Dict{Symbol,Any}()
-    @test_throws Exception HSquared.arc1_profile_repeatability(
-        zeros(2n - 1), ones(2n, 1), Matrix{Float64}(I, n, n), pedigree;
-        method="arc1_profile_v3", v3_evidence_sink=v3_sink)
-    @test v3_sink[:requested_method_version] == "arc1_profile_v3"
-    @test !haskey(v3_sink, :arc1_profile_v4_evaluations)
-end
-
 function _arc1_v2_contract_fixture()
     Y = [0.1 0.4 -0.2 0.8; 0.7 -0.1 0.5 0.2; -0.3 0.6 0.9 -0.4;
          0.8 0.2 -0.5 0.1; -0.4 -0.3 0.2 0.7]
@@ -176,7 +106,7 @@ end
 
     @testset "malformed optimizer outputs retain v2 attempt identity" begin
         ctx_rank = (; Y = d.Y, X = d.X,
-            Z = Matrix{Float64}(I, size(d.Y, 1), size(d.Y, 1)), A = d.B)
+            Z = Matrix{Float64}(I, size(d.Y, 1), size(d.Y, 1)), A = d.B, phen = ones(4))
         valid = HSquared._arc1_fa_v2_exact_objective_gradient(ctx, d.params, 1)
         nonfinite = copy(d.params)
         nonfinite[1] = NaN
@@ -418,7 +348,7 @@ end
 
     @testset "v2 requires an accepted optimizer assessment" begin
         ctx_rank = (; Y = d.Y, X = d.X, Z = Matrix{Float64}(I, size(d.Y, 1), size(d.Y, 1)),
-            A = d.B)
+            A = d.B, phen = ones(4))
         evaluated = HSquared._arc1_fa_v2_exact_objective_gradient(ctx, d.params, 1)
         output = (; phat = d.params, objective = evaluated.raw_objective,
             converged = true, optimizer_converged = true, iterations = 1,
