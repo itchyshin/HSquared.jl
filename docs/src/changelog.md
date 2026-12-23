@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Changed: standard errors from `multivariate_covariance_standard_errors()` and
+  `direct_maternal_interval()` change where a covariance is near zero. The
+  finite-difference step for a covariance is now ten times `fd_step` times the
+  own-trait standard deviation, so it no longer shrinks to about 1e-7 there. The
+  meaning of an explicit `fd_step` for covariances also changes: it is no longer
+  scaled by the size of the covariance. An `fd_step` above about 1e-3 makes
+  covariance standard errors worse. Agreement with the exact formula is checked
+  only in the test cases (two and three traits, covariance near zero). It does not
+  hold in general: with a very small genetic variance (one trait's genetic variance
+  1e-6 of the other's) the relative error was 4.7e-2.
+
 - New, experimental: `hsquared()` fits models from R's formula spelling,
   `hsquared(@hs(y ~ sex + animal(1 | id, pedigree = ped)), dat)`, with R's result
   functions, `hs_control()` and `gwas()`. It covers the model types the R package

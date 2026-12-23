@@ -221,3 +221,54 @@ end
     cip = direct_maternal_interval(fit, ys[p], X[p, :], Zd[p, :], Zm[p, :], Ainv)
     @test cip.variance_components.sigma_dm.se ≈ ci.variance_components.sigma_dm.se rtol = 1e-6
 end
+
+# Exact standard errors for the genetic covariances and heritabilities of t traits.
+function _exact_mv_se_t(Y, X, Z, A, G, R)
+    t = size(Y, 2); n = size(Y, 1)
+    Kg = Z * A * Z'
+    X2 = kron(Matrix(1.0I, t, t), X)
+    E(a, b) = (M = zeros(t, t); M[a, b] = 1.0; M[b, a] = 1.0; M)
+    pairs = [(a, b) for b in 1:t for a in b:t]
+    m = length(pairs)
+    dVs = vcat([kron(E(a, b), Kg) for (a, b) in pairs],
+               [kron(E(a, b), Matrix(1.0I, n, n)) for (a, b) in pairs])
+    V = kron(G, Kg) + kron(R, Matrix(1.0I, n, n))
+    cov = inv(_exact_reml_information(vec(Y), X2, V, dVs))
+    idx = Dict(p => k for (k, p) in enumerate(pairs))
+    gse = zeros(t, t); h = zeros(t)
+    for (a, b) in pairs
+        gse[a, b] = gse[b, a] = sqrt(cov[idx[(a, b)], idx[(a, b)]])
+    end
+    for i in 1:t
+        grad = zeros(2m)
+        grad[idx[(i, i)]] = R[i, i] / (G[i, i] + R[i, i])^2
+        grad[m + idx[(i, i)]] = -G[i, i] / (G[i, i] + R[i, i])^2
+        h[i] = sqrt(grad' * cov * grad)
+    end
+    return (g = gse, h = h)
+end
+
+@testset "three-trait SEs match the exact formula" begin
+    q = 90
+    Ainv = _small_pedigree(q)
+    A = inv(Symmetric(Matrix(Ainv)))
+    rng = MersenneTwister(31)
+    LA = cholesky(Symmetric(A + 1e-10I)).L
+    LG = cholesky(Symmetric([1.0 0.0 0.0; 0.0 0.8 0.0; 0.0 0.0 0.5])).L
+    U = LA * randn(rng, q, 3) * transpose(LG)
+    rows = repeat(1:q, inner = 2); n = length(rows)
+    Z = zeros(n, q); for (r, a) in enumerate(rows); Z[r, a] = 1.0; end
+    X = ones(n, 1)
+    Y = hcat(2.0 .+ U[rows, 1] .+ randn(rng, n), -1.0 .+ U[rows, 2] .+ 0.8 .* randn(rng, n),
+             U[rows, 3] .+ 0.9 .* randn(rng, n))
+    fit = fit_multivariate_reml(Y, X, Z, Ainv)
+    @test fit.converged
+    G = Matrix(Float64.(Matrix(fit.genetic_covariance)))
+    R = Matrix(Float64.(Matrix(fit.residual_covariance)))
+    ex = _exact_mv_se_t(Y, X, Z, A, G, R)
+    se = multivariate_covariance_standard_errors(fit, Y, X, Z, Ainv)
+    for (i, j) in [(2, 1), (3, 1), (3, 2)]
+        @test se.genetic_covariance[i, j] ≈ ex.g[i, j] rtol = 1e-3
+    end
+    @test se.heritability ≈ ex.h rtol = 1e-3
+end

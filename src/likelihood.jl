@@ -4209,6 +4209,8 @@ must come from these inputs; this is not checked beyond the dense-size guard.
 ten times `fd_step` times `sqrt(σ²_ad σ²_am)` (the default `1e-4` gives `1e-3`), so
 a covariance near zero still gets a usable step. A fit with `|r_am|` very close to 1
 can fail at this larger step and is reported as undefined, as at a boundary.
+Warning: an `fd_step` above about 1e-3 makes the covariance standard error worse,
+because the covariance uses ten times it.
 
 INTERVALS ARE ASYMPTOTIC / UNCALIBRATED (normal-`z` Wald / delta on the observed
 REML information; Fisher-`z` for `r_am`), NOT coverage-calibrated — the same house

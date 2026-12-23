@@ -1810,6 +1810,8 @@ deviation `sqrt(C[i,i])`, so the default `1e-4` gives `1e-3` and a covariance ne
 zero still gets a usable step. The covariance steps therefore follow trait
 units, but the variance steps still have a floor relative to the largest factor
 entry. Traits whose scales differ by about 1e5 or more should be rescaled first.
+Warning: an `fd_step` above about 1e-3 makes the covariance standard errors worse,
+because covariances use ten times it (a step of 1e-2 becomes 1e-1 for them).
 Experimental, asymptotic, dense/validation-scale, REML-only. SEs are
 finite-difference approximations and are wide/unreliable at small `n`; not
 coverage-calibrated. Throws if the observed information is not finite
