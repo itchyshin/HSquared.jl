@@ -35,8 +35,10 @@ Checks of the documents, run with this entry:
 
 ## Failures before the fixes
 
-The counts for each new test file on code without the fix are in `docs/dev-log/after-task/2026-12-23-arc1-review-and-fixes.md`. The first reviewers' random seeds gave other data on Julia 1.10.10, so some of their examples could not be repeated exactly. Each of those defects was reproduced on other data and that data is stored in the test.
+The counts for each new test file on code without the fix are in `docs/dev-log/after-task/2026-12-23-arc1-review-and-fixes.md`. The first reviewers' random seeds gave other data on Julia 1.10.10, so some of their examples could not be repeated exactly. The defects were then reproduced on other data.
+
+The factor-analytic tests store their data. The interface and ratio tests use data built without random numbers. The profile tests (`arc1_fixes_prof`) draw theirs from fixed random seeds, and some of their test points were chosen on Julia 1.10.10 on Linux. On another Julia version or machine they may use other data and may not reach the same failing cases. A pass there is weaker evidence that the old defects are gone.
 
 ## Claim boundary
 
-The tests and reviews show that known defects are gone on small data. They do not show how often the selector picks the right rank or whether the intervals cover. The reviews were done by separate AI agents. No study was run, no status word changed, and the covered count stays 7.
+The tests and reviews show that known defects are gone on small data, except that `arc1_profile_v4` still refuses some residual-variance intervals. They do not show how often the selector picks the right rank or whether the intervals cover. The reviews were done by separate AI agents. No study was run, no status word changed, and the covered count stays 7.

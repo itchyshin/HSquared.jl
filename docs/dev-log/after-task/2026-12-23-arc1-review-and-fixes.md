@@ -49,7 +49,10 @@ Each new test file was run on code without the fix. Counts are individual checks
 
 - For the first two files the row shows the last round only. The tests of earlier rounds failed on the original code. Examples: the selected rank was 1 where 0 is right, and a K0 fit was 2.27 log-likelihood units below the best start.
 - Many of the errors only mean that a function or field did not exist yet. The search guard could not be tested on the original code at all, because the test needs a hook that was added later. A separate script showed the defect there: 971 of 1,872 forced cases were wrong.
-- Three groups are regression checks only and pass without the fix: the natural points in `arc1_fixes_ratio.jl`, the recoded two-level factor in `arc1_fixes_prof.jl`, and the swapped-point check in `arc1_fixes_iface.jl`.
+- These groups are regression checks only. They do not show a defect in the old code:
+  - `arc1_fixes_ratio.jl`: the natural points (without the fix they fail only because a new field is missing) and the check that the four method versions share one ratio search.
+  - `arc1_fixes_prof.jl`: the recoded two-level factor, and the check that the stored design determinant is still checked in full. The second covers a change to a comment; on the original code it fails only because a new field is missing.
+  - `arc1_fixes_iface.jl`: the swapped-point check.
 - Three existing test files changed: `arc1_bootstrap.jl`, `arc1_optimizer_contracts.jl` and `arc1_fa_v2_contracts.jl`. Each had checks that required the old behaviour, or data that is now refused. Each change is explained in a comment. No tolerance was loosened.
 
 ## Review
@@ -75,6 +78,7 @@ None added. Arc 1 stays experimental and opt-in. No status word changed and the 
 
 ## Known limitations
 - All evidence comes from small simulated or constructed data: 6 to 46 animals for the profiles and up to 80 for selection. It says nothing about coverage, reliability or refusal rates in real data.
+- The profile tests in `arc1_fixes_prof.jl` draw their data from fixed random seeds, and some of their test points were chosen on Julia 1.10.10 on Linux. On another Julia version or machine they may use other data and may not reach the same failing cases.
 - The variance floor is still fixed in recorded units, so results depend slightly on units.
 - `arc1_v2` has one K0 start. In one of 12 datasets it gave an answer in one trait order and none in the other.
 - Two traits that nearly add up to a third are refused a little more often than before.

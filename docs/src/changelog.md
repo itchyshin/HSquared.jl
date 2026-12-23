@@ -11,9 +11,11 @@
     0.1 in its recorded units. They reject a start that stops on a boundary while the likelihood still
     rises, and they give no selection when an attempt that was not accepted has a higher likelihood
     than the chosen fit.
-  - Profile results give no estimates when the point fit fails or when the design cannot separate the
-    additive and permanent-environment variances. A profile point is refused when a higher likelihood
-    was found at the same value, and one refused point can withhold the whole interval.
+  - Profile results give no estimates when the point fit fails or when the design cannot determine the
+    residual variance. When the design cannot separate the additive and permanent-environment
+    variances, those two and heritability are withheld; residual variance, and sometimes
+    repeatability, is still given. A profile point is refused when a higher likelihood was found at
+    the same value, and one refused point can withhold the whole interval.
   - `arc1_bootstrap()` forms no interval when `B` is below 41. Its bounds use successful refits only,
     and its lower bound can never be 0.
 
