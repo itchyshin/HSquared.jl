@@ -3393,7 +3393,14 @@ function _arc1_scalar_profile_max(context, make_components, s0::Float64;
     unresolved_candidates = Float64[]
     observed_maximum = Ref(maximum(full_values; init = -Inf))
     observed_centered_maximum = Ref(maximum(centered_values; init = -Inf))
+    # With the residual variance held at zero the likelihood is undefined at
+    # every point of the face, so every grid value is -Inf, every interior grid
+    # point passes the >= test below, and each bracketed search would run to
+    # its evaluation limit on a constant objective. Those searches are skipped.
+    # The face then has no candidate and is recorded as unresolved, as before.
+    searchable = held_zero_component != 3 || any(isfinite, comparison_values)
     for i in 2:(length(grid) - 1)
+        searchable || break
         comparison_values[i] >= comparison_values[i - 1] &&
             comparison_values[i] >= comparison_values[i + 1] || continue
         observed_likelihoods = Float64[comparison_values[i - 1], comparison_values[i],

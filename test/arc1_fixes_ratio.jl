@@ -54,6 +54,15 @@ function dense_profile(d, a, p, e)
     return -0.5 * (logdet(F) + n * log(s) + logdet(M) - k * log(s) + q / s)
 end
 
+# The same dense likelihood at given components, with no scale profiling.
+function dense_profile_at(d, components)
+    n, k = size(d.X)
+    F = cholesky(Symmetric(components[1] * d.G + components[2] * d.ZZ + components[3] * I))
+    FX = F \ d.X; M = Symmetric(d.X' * FX)
+    r = d.y - d.X * (M \ (FX' * d.y))
+    return -0.5 * (logdet(F) + logdet(M) + dot(r, F \ r))
+end
+
 function golden(f, a, b)
     g = (sqrt(5) - 1) / 2; c = b - g * (b - a); e = a + g * (b - a)
     fc = f(c); fe = f(e); best = max(fc, fe)
@@ -196,5 +205,46 @@ end
             end
         end
         @test refused >= 12
+    end
+end
+
+@testset "Arc1 profile fixes: the face with zero residual variance is not searched" begin
+    R = Arc1FixesRatio
+    P = HSquared
+    d = R.data(); c = R.context(d); s0 = R.s0_of(c)
+    # Additive variance fixed, residual variance held at zero: the likelihood
+    # is undefined on the whole face. The seven grid points are evaluated and
+    # no bracketed search is run on the constant objective.
+    calls = Ref(0)
+    counted(components) = (calls[] += 1; P._arc1_loglik_for_components(c, components))
+    face = P._arc1_scalar_profile_max(c, value -> [0.3 * s0, value, 0.0], s0;
+        physical_zero_component = 2, target_component = 1, held_zero_component = 3,
+        profile_loglik_at = counted)
+    @test calls[] == 7
+    @test face.status === :nuisance_unresolved
+    @test face.loglik == -Inf
+    @test isempty(face.candidates)
+    @test face.max_valid_loglik == -Inf
+
+    # A face on which the likelihood is defined is searched as before.
+    calls[] = 0
+    other = P._arc1_scalar_profile_max(c, value -> [0.3 * s0, 0.0, value], s0;
+        physical_zero_component = 3, target_component = 1, held_zero_component = 2,
+        profile_loglik_at = counted)
+    @test calls[] > 7
+    @test other.status === :ok
+    @test isfinite(other.loglik)
+
+    # The whole nuisance point keeps its value and status, and still records
+    # the residual face as unresolved.
+    for target in (:additive_variance, :permanent_environment_variance)
+        result = P._arc1_raw_nuisance(c, target, 0.3 * s0, s0)
+        @test result.status === :ok
+        faces = result.nuisance_statuses[1].exact_zero_faces
+        residual_face = only(filter(f -> f.zero_index == 3, faces))
+        @test !residual_face.converged
+        @test residual_face.loglik == -Inf
+        best = result.nuisance_statuses[1].best_certified.components
+        @test abs(result.loglik - R.dense_profile_at(d, best)) <= 1e-8
     end
 end
