@@ -225,6 +225,61 @@ const AFP = Arc1FixesProf
         @test above.nuisance_statuses[1].unresolved_competitor
     end
 
+    @testset "C. a zero face that wins must not have the likelihood rising off it" begin
+        # Every start is replaced by a failed bound-hit record on the face
+        # V_pe = 0, tied with that exact face. The true optimum is interior.
+        d = AFP.data(; m = 20, seed = 2)
+        c = AFP.context(d); s0 = AFP.s0_of(c); fixed = 0.05 * s0
+        clean = HSquared._arc1_raw_nuisance(c, :additive_variance, fixed, s0)
+        clean_best = clean.nuisance_statuses[1].best_certified.components
+        @test clean.status === :ok
+        @test clean_best[2] > 0.1 * s0
+        @test AFP.dense_reml(d.y, d.X, d.Z, d.A, clean_best) ≈ clean.loglik atol = 1e-8
+        function on_wrong_face(cc, base, free, start, s)
+            record = HSquared._arc1_bfgs_candidate(cc, base, [3], [start[2]], s)
+            w = copy(record.components); w[2] = s0 * 2.0^-40
+            ll = HSquared._arc1_profile_reml(cc, w...).loglik
+            merge(record, (components = w, free_indices = [2, 3], loglik = ll,
+                max_valid_loglik = ll, converged = false, hit_bound = true,
+                finite_difference_errors = Dict(2 => 0.0, 3 => 0.0),
+                hit_bound_components = [(component = 2, side = :lower, value = w[2],
+                    log_value = log(w[2]))]))
+        end
+        doctored = HSquared._arc1_raw_nuisance(c, :additive_variance, fixed, s0;
+            bfgs_runner = on_wrong_face)
+        # the face value is far below the profile value, so it must not be "ok"
+        @test doctored.loglik < clean.loglik - 1.0
+        @test doctored.status === :nuisance_unresolved
+        @test doctored.nuisance_statuses[1].winner_zero_face_not_stationary
+        @test !clean.nuisance_statuses[1].winner_zero_face_not_stationary
+    end
+
+    @testset "C. the first-order check on a winning zero face" begin
+        rises = HSquared._arc1_winning_zero_face_rises
+        face(i, g) = (kind = :exact_zero_face, zero_index = i,
+            one_sided_objective_gradient = g)
+        corner(g) = (kind = :exact_zero_intersection, one_sided_objective_gradient = g)
+        on_face(i) = (producer_zero_index = i, optimizer_status = "ok")
+        at_corner = (optimizer_status = "exact_zero_intersection",)
+        s0 = 2.0; flat = corner([0.0, 0.0, 0.0])
+        # derivative of -loglik/df off the face: positive means the face is a maximum
+        @test !rises(on_face(1), [face(1, 0.3), face(2, -1e-3)], flat, [1, 2], s0)
+        @test rises(on_face(2), [face(1, 0.3), face(2, -1e-3)], flat, [1, 2], s0)
+        # the undecidable band keeps the face; just outside it does not
+        @test !rises(on_face(2), [face(2, -4e-6 / s0)], flat, [1, 2], s0)
+        @test !rises(on_face(2), [face(2, 0.0)], flat, [1, 2], s0)
+        @test rises(on_face(2), [face(2, -6e-6 / s0)], flat, [1, 2], s0)
+        # a derivative that cannot be checked, or a missing face record, refuses
+        @test rises(on_face(2), [face(2, NaN)], flat, [1, 2], s0)
+        @test rises(on_face(2), [face(1, 0.3)], flat, [1, 2], s0)
+        # an interior or separately certified winner is not this check's business
+        @test !rises((optimizer_status = "converged",), [face(2, -1.0)], flat, [1, 2], s0)
+        # the corner: only the nuisance components count, not the fixed target
+        @test !rises(at_corner, Any[], corner([0.1, 0.2, -9.0]), [1, 2], s0)
+        @test rises(at_corner, Any[], corner([0.1, -1e-3, 0.0]), [1, 2], s0)
+        @test rises(at_corner, Any[], corner([NaN, 0.2, 0.0]), [1, 2], s0)
+    end
+
     @testset "B. the units of y do not change whether a nuisance point resolves" begin
         d = AFP.data(; m = 16, va = 0.4, vpe = 0.0, seed = 13)
         for multiple in (0.0030121305183748847, 0.005154327776456619)
