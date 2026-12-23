@@ -128,7 +128,9 @@ function _arc1_profile_v4_tail_certificate(H::AbstractMatrix, E::Real,
     precision >= 256 || return unavailable(:precision_below_minimum)
     ν = n - p
     ν > 0 || return unavailable(:nonpositive_residual_df)
-    # The exact determinant is context-cached; validate its fingerprint before reuse.
+    # The context carries the exact determinant, but it is not trusted as a
+    # cache: the check below recomputes it from H and compares every field, so
+    # a record with the right fingerprint and a wrong determinant is refused.
     data = design_data === nothing ? _arc1_profile_v4_design_certificate_data(H) : design_data
     _arc1_profile_v4_design_data_matches(H, data) ||
         return unavailable(:design_context_mismatch)
@@ -332,6 +334,61 @@ function _arc1_validate_profile_method_version(method_version::Symbol)
     return method_version
 end
 
+# Orthonormal basis of the transformed design, built once per context.
+#
+# Write H = Q R with Q'Q = I. Q spans the same column space as H, so the
+# weighted residual quadratic is the same for both, and
+#     log|H'WH| = log|Q'WQ| + 2 log|det R|,
+# hence  loglik_H(theta) = loglik_Q(theta) - log|det R|  for every theta, and
+# beta_H = R^-1 beta_Q. The likelihood kernel works with Q, where Q'WQ is as
+# well conditioned as W itself, and adds the constant, so a recoding of X that
+# leaves its column space unchanged (an uncentred polynomial, another level
+# coding) no longer breaks the Cholesky factor of H'WH.
+#
+# Order matters. The exact zero difference block is formed first (in the
+# context); when it is all zero only the upper block is factorized, so the
+# lower block of Q stays exactly zero as fixed-Ve centring requires.
+#
+# The constant is 0.5 log det(H'H). When the exact rational determinant is
+# available it is used, so that the reported likelihood and the v4 tail bound,
+# which uses the same exact determinant, share one constant.
+function _arc1_profile_orthonormal_design(H::Matrix{Float64}, m::Int, design_data)
+    p = size(H, 2)
+    none = (design = nothing, triangular = nothing, logabsdet = 0.0)
+    all(isfinite, H) || return none
+    lower_zero = size(H, 1) == 2m && all(iszero, view(H, (m + 1):(2m), :))
+    block = lower_zero ? H[1:m, :] : H
+    size(block, 1) >= p || return none
+    factor = qr(block)
+    R = Matrix{Float64}(factor.R)
+    all(x -> isfinite(x) && x != 0, diag(R)) || return none
+    Q = Matrix{Float64}(factor.Q)[:, 1:p]
+    all(isfinite, Q) || return none
+    design = lower_zero ? vcat(Q, zeros(size(H, 1) - m, p)) : Q
+    logabsdet = if design_data.status === :ok
+        setprecision(BigFloat, 256) do
+            Float64(log(BigFloat(design_data.determinant)) / 2)
+        end
+    else
+        sum(x -> log(abs(x)), diag(R))
+    end
+    isfinite(logabsdet) || return none
+    return (design = design, triangular = UpperTriangular(R), logabsdet = logabsdet)
+end
+
+# The kernel uses the orthonormal design only when it was built from the very
+# array now stored as `transformed_design`; a context whose design was replaced
+# by hand falls back to that design with no constant.
+function _arc1_profile_kernel_design(context)
+    if hasproperty(context, :orthonormal_design) && context.orthonormal_design !== nothing &&
+       hasproperty(context, :orthonormal_source) &&
+       context.orthonormal_source === context.transformed_design
+        return (design = context.orthonormal_design, triangular = context.design_triangular,
+            logabsdet = context.design_logabsdet)
+    end
+    return (design = context.transformed_design, triangular = nothing, logabsdet = 0.0)
+end
+
 function _arc1_profile_context(y::AbstractVector, X::AbstractMatrix,
                                Z::AbstractMatrix, Ainv::AbstractMatrix)
     yv, Xs = _likelihood_design(y, X; method = :REML)
@@ -373,10 +430,32 @@ function _arc1_profile_context(y::AbstractVector, X::AbstractMatrix,
     end
     transform = vcat(eig.vectors' * pair_transform[1:m, :],
                      pair_transform[(m + 1):(2m), :])
-    baseline_beta = qr(Matrix{Float64}(Xs)) \ Vector{Float64}(yv)
-    H = transform * Matrix{Float64}(Xs)
-    z = transform * (Vector{Float64}(yv) - Matrix{Float64}(Xs) * baseline_beta)
+    Xd = Matrix{Float64}(Xs)
+    yd = Vector{Float64}(yv)
+    baseline_beta = qr(Xd) \ yd
+    # Form the paired sum and difference rows by adding or subtracting the two
+    # records first. Two equal design rows then give an exact zero difference
+    # on every platform. The product `transform * X` does not: with fused
+    # multiply-add, a*x - round(a*x) leaves about 1e-17, which switched the
+    # fixed-Ve centring off for any covariate that is constant within animal.
+    X_sum = Matrix{Float64}(undef, m, p)
+    X_difference = Matrix{Float64}(undef, m, p)
+    y_sum = Vector{Float64}(undef, m)
+    y_difference = Vector{Float64}(undef, m)
+    for (j, animal) in pairs(observed_animals)
+        rows = findall(!iszero, view(Zd, :, animal))
+        for k in 1:p
+            X_sum[j, k] = (Xd[rows[1], k] + Xd[rows[2], k]) * inv(sqrt(2.0))
+            X_difference[j, k] = (Xd[rows[1], k] - Xd[rows[2], k]) * inv(sqrt(2.0))
+        end
+        y_sum[j] = (yd[rows[1]] + yd[rows[2]]) * inv(sqrt(2.0))
+        y_difference[j] = (yd[rows[1]] - yd[rows[2]]) * inv(sqrt(2.0))
+    end
+    H = vcat(eig.vectors' * X_sum, X_difference)
+    z = vcat(eig.vectors' * (y_sum - X_sum * baseline_beta),
+             y_difference - X_difference * baseline_beta)
     profile_v4_design_data = _arc1_profile_v4_design_certificate_data(H)
+    orthonormal = _arc1_profile_orthonormal_design(H, m, profile_v4_design_data)
     convention = loglik_convention_fields(LOGLIK_CONVENTION_OMIT_2PI, n, p)
     return merge((
         y = Vector{Float64}(yv),
@@ -388,6 +467,10 @@ function _arc1_profile_context(y::AbstractVector, X::AbstractMatrix,
         transform = transform,
         transformed_response = z,
         transformed_design = H,
+        orthonormal_design = orthonormal.design,
+        orthonormal_source = H,
+        design_triangular = orthonormal.triangular,
+        design_logabsdet = orthonormal.logabsdet,
         profile_v4_design_data,
         baseline_beta = Vector{Float64}(baseline_beta),
         nobs = n,
@@ -431,16 +514,18 @@ function _arc1_profile_reml(context, sigma_a2::Real,
             return _arc1_profile_result(context, -Inf, :singular_proposal,
                                         fill(NaN, context.nfixed), components...)
         w = 1.0 ./ v
-        H, z = context.transformed_design, context.transformed_response
+        kernel = _arc1_profile_kernel_design(context)
+        H, z = kernel.design, context.transformed_response
         M = Symmetric(H' * (w .* H))
         FM = cholesky(M; check = true)
         delta = FM \ (H' * (w .* z))
-        beta = context.baseline_beta + delta
+        beta = context.baseline_beta +
+            (kernel.triangular === nothing ? delta : kernel.triangular \ delta)
         residual = z - H * delta
         q = dot(residual, w .* residual)
         logdet_v = sum(log, v)
         logdet_m = 2sum(log, diag(FM.L))
-        loglik = -0.5 * (logdet_v + logdet_m + q)
+        loglik = -0.5 * (logdet_v + logdet_m + q) - kernel.logabsdet
         isfinite(loglik) ||
             return _arc1_profile_result(context, -Inf, :singular_proposal,
                                         fill(NaN, context.nfixed), components...)
@@ -1300,10 +1385,20 @@ function _arc1_profile_v3_double_zero_corner_certificate(original, continuation,
         shared_centered_maximum_seen::Union{Nothing,Base.RefValue{Float64}} = nothing)
     observations = sink_record === nothing ? Any[] : sink_record[:events]
     history_provenance_failures = Any[]
+    # The exact zero faces and their intersection are shared evidence: every
+    # candidate sees the same records, and the caller already holds them as
+    # candidates of their own. They must not enter this candidate's running
+    # maximum. Without separate shared references (v3) they used to fall back
+    # to the candidate's own, so a failed candidate inherited the certified
+    # winner's value and then tied with it.
+    unowned_maximum = Ref(-Inf)
+    unowned_centered_maximum = Ref(-Inf)
     record_history!(record, path; shared = false) = begin
-        full_ref = shared && shared_maximum_seen !== nothing ? shared_maximum_seen : maximum_seen
-        centered_ref = shared && shared_centered_maximum_seen !== nothing ?
-            shared_centered_maximum_seen : centered_maximum_seen
+        full_ref = !shared ? maximum_seen :
+            shared_maximum_seen !== nothing ? shared_maximum_seen : unowned_maximum
+        centered_ref = !shared ? centered_maximum_seen :
+            shared_centered_maximum_seen !== nothing ? shared_centered_maximum_seen :
+            unowned_centered_maximum
         history = _arc1_profile_v3_history!(full_ref,
             centered_ref, record, fixed_ve; sink_record, path)
         append!(history_provenance_failures, history.provenance_failures)
@@ -1755,7 +1850,8 @@ function _arc1_profile_centered_loglik(context, components::AbstractVector)
         all(x -> isfinite(x) && x > 0, v) ||
             return (loglik = -Inf, status = :singular_proposal)
         w = 1.0 ./ v
-        H = view(context.transformed_design, 1:m, :)
+        kernel = _arc1_profile_kernel_design(context)
+        H = view(kernel.design, 1:m, :)
         z = view(context.transformed_response, 1:m)
         FM = cholesky(Symmetric(H' * (w .* H)); check = true)
         delta = FM \ (H' * (w .* z))
@@ -1763,7 +1859,7 @@ function _arc1_profile_centered_loglik(context, components::AbstractVector)
         q = dot(residual, w .* residual)
         logdet_v_sum = sum(log, v)
         logdet_m = 2sum(log, diag(FM.L))
-        loglik = -0.5 * (logdet_v_sum + logdet_m + q)
+        loglik = -0.5 * (logdet_v_sum + logdet_m + q) - kernel.logabsdet
         return isfinite(loglik) ? (loglik = loglik, status = :ok) :
                (loglik = -Inf, status = :singular_proposal)
     catch err
@@ -1807,7 +1903,7 @@ function _arc1_profile_objective_gradient(context, components::AbstractVector;
     v = vcat(2components[1] .* context.animal_eigenvalues .+
              2components[2] .+ components[3], fill(Float64(components[3]), m))
     w = 1.0 ./ v
-    H, z = context.transformed_design, context.transformed_response
+    H, z = _arc1_profile_kernel_design(context).design, context.transformed_response
     M = Symmetric(H' * (w .* H))
     FM = cholesky(M; check = true)
     delta = FM \ (H' * (w .* z))
@@ -1844,7 +1940,7 @@ function _arc1_profile_scale(context, proportions::Tuple)
     all(x -> isfinite(x) && x > 0, h) ||
         throw(ArgumentError("Arc1 unit-proportion covariance is singular"))
     w = 1.0 ./ h
-    H, z = context.transformed_design, context.transformed_response
+    H, z = _arc1_profile_kernel_design(context).design, context.transformed_response
     Fm = cholesky(Symmetric(H' * (w .* H)); check = true)
     delta = Fm \ (H' * (w .* z))
     residual = z - H * delta
@@ -1961,8 +2057,117 @@ function _arc1_raw_competitor_is_competitive(candidate, best_loglik::Real;
         history.centering_tag_valid || return false
         evaluated = history.max_valid_centered_loglik
     end
-    return evaluated > best_loglik + 1e-8 ||
-           (!candidate.converged && candidate.hit_bound && evaluated >= best_loglik - 1e-8)
+    # Only evidence of a higher likelihood can veto a certified optimum: some
+    # valid evaluation above the certified best by more than the tolerance.
+    #
+    # The profile value is sup over the nuisance of the likelihood, and the
+    # certified best is attained. A failed start whose every evaluation lies at
+    # or below best + 1e-8 shows no point where the likelihood is higher, so
+    # the reported value best is within 1e-8 of everything that was evaluated.
+    # The earlier rule also refused when an unconverged bound-hit start came
+    # within 1e-8 *below* the best. That compared the running maximum, while
+    # the face certificate that had just failed compared the terminal value,
+    # so a start 1.4e-8 below at its end and 0.98e-8 below at its best was both
+    # "not the face" and "a tie", and one such start discarded the interval.
+    # What this rule cannot see is a winner that is not a maximum although
+    # nothing higher was evaluated: starts that all stop on a zero face tie
+    # with that face, or a start that stops just beside it. The evidence there
+    # is the gradient on the face (_arc1_winning_zero_face_rises) and direct
+    # evaluations off the winner (_arc1_winner_probe_finds_higher).
+    return evaluated > best_loglik + 1e-8
+end
+
+# First-order condition for a winning exact zero face (or the exact zero
+# intersection). Write q = -loglik / residual_df. On the face theta_j = 0 the
+# point is a constrained maximum of the likelihood only if
+# d loglik / d theta_j <= 0 there, that is s0 * dq/dtheta_j >= 0. If
+# s0 * dq/dtheta_j < -5e-6 then loglik(t) > loglik(0) for small t > 0, so the
+# supremum over the nuisance is above the face value and the face value is not
+# the profile likelihood. An exact face enters the certified set on the status
+# of its own one-dimensional search alone, so without this check a face could
+# win while its own derivative says the likelihood still rises off it. That
+# happens when no start reaches the interior optimum (for example every start
+# stops on that face). The one-sided veto rule above cannot see it, because
+# those starts tie with the face and show no higher value.
+#
+# 5e-6 is the tolerance at which the face certificate decides the sign of the
+# same derivative (it certifies above +5e-6). Inside [-5e-6, 5e-6] the sign is
+# not decidable at that accuracy and the face value is kept. A derivative that
+# is not finite cannot be checked and counts as a failure.
+function _arc1_winning_zero_face_rises(best, exact_zero_faces, exact_zero_intersection,
+                                       nuisance, s0::Real)
+    derivatives = if hasproperty(best, :producer_zero_index)
+        matches = [face for face in exact_zero_faces
+                   if hasproperty(face, :zero_index) &&
+                      face.zero_index == best.producer_zero_index]
+        length(matches) == 1 || return true
+        Any[only(matches).one_sided_objective_gradient]
+    elseif hasproperty(best, :optimizer_status) &&
+           best.optimizer_status == "exact_zero_intersection"
+        gradient = exact_zero_intersection.one_sided_objective_gradient
+        gradient isa AbstractVector && length(gradient) == 3 || return true
+        Any[gradient[index] for index in nuisance]
+    else
+        return false
+    end
+    return any(derivative -> !(derivative isa Real) || derivative isa Bool ||
+        !isfinite(derivative) || s0 * derivative < -5e-6, derivatives)
+end
+
+# Probe off the winning optimum. The profile value is the supremum of the
+# likelihood over the nuisance components with the target fixed, so every
+# valid evaluation at a feasible point is a lower bound for it. If one such
+# evaluation exceeds the reported best by more than the 1e-8 comparison
+# tolerance, the reported value is not the profile likelihood and the point
+# is refused. This is the same quantity and the same tolerance as the
+# competitor rule above, so the probe can only add a refusal for which a
+# higher valid evaluation is in hand.
+#
+# Why it is needed. The optimizer works in z = log(theta), where
+# dq/dz_j = theta_j * dq/dtheta_j. Its stopping rule bounds |dq/dz_j|, which
+# says nothing about dq/dtheta_j once theta_j is small: a run begun at
+# theta_j = 1e-10 * s0 with s0 * dq/dtheta_j = -0.03 has |dq/dz_j| = 3e-12 and
+# is reported converged where it started, although the likelihood rises
+# steeply as theta_j grows. Such a record is not an exact zero face, so
+# _arc1_winning_zero_face_rises does not see it, and it ties the face from
+# above, so no failed start shows a higher value either. A threshold on
+# dq/dtheta_j cannot replace the probe: at a true optimum with a very small
+# theta_j the same division by theta_j turns rounding in dq/dz_j into a large
+# dq/dtheta_j.
+#
+# Each nuisance component in turn is raised to s0 * 10^k, k = -8, ..., 1,
+# (only values above the winner's own), the others held at the winner. The
+# probe is one-dimensional and on a fixed grid: finding nothing is not a
+# certificate that the winner is the global optimum.
+function _arc1_winner_probe_finds_higher(components, best_score, nuisance, s0::Real,
+                                         score_at)
+    components isa AbstractVector && length(components) == 3 &&
+        all(x -> x isa Real && !(x isa Bool) && isfinite(x) && x >= 0, components) &&
+        best_score isa Real && isfinite(best_score) || return true
+    for index in nuisance, exponent in -8:1
+        value = s0 * 10.0^exponent
+        value > components[index] || continue
+        trial = Float64.(components)
+        trial[index] = value
+        score = score_at(trial)
+        score isa Real && !(score isa Bool) && isfinite(score) &&
+            score > best_score + 1e-8 && return true
+    end
+    return false
+end
+
+# The comparison quantity of _arc1_raw_nuisance at one point: the centred
+# likelihood when the fixed-Ve centring is active, otherwise the full one.
+# NaN when the evaluation is not valid.
+function _arc1_winner_probe_score(context, components, centering_ve, loglik_runner)
+    if centering_ve === nothing
+        result = loglik_runner(context, components)
+        result isa Tuple && length(result) >= 2 && result[2] === :ok &&
+            result[1] isa Real && isfinite(result[1]) || return NaN
+        return Float64(result[1])
+    end
+    result = _arc1_profile_centered_loglik_at(context, components, centering_ve)
+    return result.status === :ok && isfinite(result.loglik) ? Float64(result.loglik) : NaN
 end
 
 function _arc1_zero_bound_face_certificate(candidate, target_index::Int, s0::Float64,
@@ -4126,6 +4331,13 @@ function _arc1_raw_nuisance(context, target::Symbol, fixed_value::Float64, s0::F
                 centering_ve = centered_active ? fixed_value : nothing),
             eachindex(comparison_candidates))
     end
+    winner_zero_face_not_stationary = _arc1_winning_zero_face_rises(
+        best, exact_zero_faces, exact_zero_intersection, nuisance, s0)
+    winner_probe_found_higher = _arc1_winner_probe_finds_higher(
+        best.components, best_comparison, nuisance, s0, components ->
+            _arc1_winner_probe_score(context, components,
+                centered_active ? fixed_value : nothing, loglik_runner))
+    unresolved_competitor |= winner_zero_face_not_stationary | winner_probe_found_higher
     v4_shared_history = Any[]
     v4_shared_history_summary = nothing
     v4_candidate_histories = Any[]
@@ -4368,6 +4580,8 @@ function _arc1_raw_nuisance(context, target::Symbol, fixed_value::Float64, s0::F
                 winner_hit_bound = best.hit_bound,
                 winner_gradient_norm = best.gradient_norm,
                 unresolved_competitor = unresolved_competitor,
+                winner_zero_face_not_stationary = winner_zero_face_not_stationary,
+                winner_probe_found_higher = winner_probe_found_higher,
                 v4_shared_history = v4_shared_history,
                 v4_shared_history_summary = v4_shared_history_summary,
                 v4_candidate_histories = v4_candidate_histories,
