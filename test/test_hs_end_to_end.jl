@@ -187,6 +187,31 @@ end
     ids = fit.payload.ids
     M = Float64[(i^2 * (j + 3) + 5i * j + i ÷ 7) % 11 % 3 for i in eachindex(ids), j in 1:4]
     scan = gwas(fit, M; rownames = ids)
+    # sim200's animals are related, so the permutation test is refused (it needs an intercept-only fit).
+    intercept = hsquared(@hs(y ~ animal(1 | id, pedigree = ped)), dat)
+    refused = try
+        gwas(intercept, M; rownames = ids, method = "single", genome_wide = true, n_permutations = 9)
+    catch e
+        e
+    end
+    @test refused isa HSquaredError && occursin("needs one record per animal and unrelated animals", refused.message)
+    # Unrelated animals with one record each: REML cannot separate the two variances, so a default
+    # fit is refused as not converged; with supplied variances the permutation test runs.
+    n = 30
+    uped = (id = ["u$i" for i in 1:n], sire = fill(missing, n), dam = fill(missing, n))
+    udat = (id = uped.id, y = Float64[(7i^2 + 3i) % 23 / 5 for i in 1:n])
+    U = Float64[(i^2 * (j + 3) + 5i * j) % 11 % 3 for i in 1:n, j in 1:4]
+    genome_wide(f) = gwas(f, U; rownames = uped.id, method = "single", genome_wide = true, n_permutations = 9)
+    unidentified = try
+        genome_wide(hsquared(@hs(y ~ animal(1 | id, pedigree = uped)), udat))
+    catch e
+        e
+    end
+    @test unidentified isa HSquaredError && occursin("did not converge", unidentified.message)
+    supplied = hsquared(@hs(y ~ animal(1 | id, pedigree = uped)), udat;
+        control = hs_control(engine_control = (target = "henderson_mme",
+            variance_components = (sigma_a2 = 0.5, sigma_e2 = 0.5))))
+    @test length(genome_wide(supplied).columns.genome_wide_p) == 4
     # Row order must not matter: rows are matched to the pedigree by name.
     @test gwas(fit, M[end:-1:1, :]; rownames = reverse(ids)).columns == scan.columns
     @test gwas(fit, HSMatrix(M; rownames = ids)).columns == scan.columns

@@ -92,16 +92,27 @@ const IDS = _str(I["ids"])
 const SIRE = Any[_na(v) for v in I["sire"]]
 const DAM = Any[_na(v) for v in I["dam"]]
 const REC = Int.(I["rec_animal"])
-const ZMAT = sparse(1:length(REC), REC, 1.0, length(REC), length(IDS))
+
+# `genome_wide = true` needs one record per animal and unrelated animals. This is the "base" data as
+# 12 unrelated founders with one record each (R's "base" fit has relatives and repeated records).
+function unrelated_fit()
+    base = build_fit("base")
+    n = length(IDS)
+    return merge(base, (y = base.y[1:n], X = ones(n, 1), Z = sparse(1:n, 1:n, 1.0, n, n),
+                        sire = fill(missing, n), dam = fill(missing, n)))
+end
 
 function build_fit(name)
     f = I["fits"][name]
     X = Matrix{Float64}(_matrix(f["X"], length(f["y"]), length(f["X"][1])))
     has_ped = only(f["has_pedigree"])
+    rec = haskey(f, "rec_animal") ? Int.(f["rec_animal"]) : REC[1:length(f["y"])]
     return (family = only(f["family"]), converged = only(f["converged"]),
             optimizer_status = only(f["optimizer_status"]), y = Float64.(f["y"]), X = X,
-            Z = only(f["has_Z"]) ? ZMAT[1:length(f["y"]), :] : nothing, ids = has_ped ? IDS : nothing,
-            sire = has_ped ? SIRE : nothing, dam = has_ped ? DAM : nothing,
+            Z = only(f["has_Z"]) ? sparse(1:length(rec), rec, 1.0, length(rec), length(IDS)) : nothing,
+            ids = has_ped ? IDS : nothing,
+            sire = has_ped ? (haskey(f, "sire") ? Any[_na(v) for v in f["sire"]] : SIRE) : nothing,
+            dam = has_ped ? (haskey(f, "dam") ? Any[_na(v) for v in f["dam"]] : DAM) : nothing,
             components = _str(f["components"]), estimates = Float64.(f["estimates"]))
 end
 
@@ -246,8 +257,8 @@ end
             end
         end
     end
-    @test ncase_ok == 26    # results compared with R
-    @test ncase_err == 49   # refusals compared with R (the two scalar-marker-id cases are separate)
+    @test ncase_ok == 27    # results compared with R
+    @test ncase_err == 55   # refusals compared with R (the two scalar-marker-id cases are separate)
 end
 
 @testset "gwas: a fit with a variance the scan would ignore is refused, with R's text" begin
@@ -300,9 +311,10 @@ end
     got = gwas(f, M; rownames = rn, colnames = cn)
     ped = HSquared.normalize_pedigree(IDS, ["0" for _ in IDS], ["0" for _ in IDS])
     @test got isa HSGwas && length(got.columns.marker) == 1 && got.columns.marker == ["snp2"]
-    gw = gwas(f, M; rownames = rn, colnames = cn, method = "single", genome_wide = true, n_permutations = 30, seed = 1)
+    u = unrelated_fit()   # the permutation test refuses the relatives and repeated records in `f`
+    gw = gwas(u, M; rownames = rn, colnames = cn, method = "single", genome_wide = true, n_permutations = 30, seed = 1)
     @test length(gw.columns.genome_wide_p) == 1 && gw.calibration.n_replicates == 30
-    @test gw.columns.p_value[1] ≈ gwas(f, M; rownames = rn, colnames = cn, method = "single", genome_wide = true,
+    @test gw.columns.p_value[1] ≈ gwas(u, M; rownames = rn, colnames = cn, method = "single", genome_wide = true,
                                        n_permutations = 5, seed = 9).columns.p_value[1]
 end
 
@@ -462,8 +474,9 @@ end
     gi = HSquared.gwas_inputs((y = [1.0],))
     @test gi.family == "gaussian" && gi.Z === nothing && gi.converged === nothing
     # a different seed gives a different permutation null, the same seed the same
-    a = gwas(f, M; rownames = rn, colnames = cn, method = "single", genome_wide = true, n_permutations = 40, seed = 3)
-    b = gwas(f, M; rownames = rn, colnames = cn, method = "single", genome_wide = true, n_permutations = 40, seed = 3)
+    u = unrelated_fit()   # the permutation test refuses the relatives and repeated records in `f`
+    a = gwas(u, M; rownames = rn, colnames = cn, method = "single", genome_wide = true, n_permutations = 40, seed = 3)
+    b = gwas(u, M; rownames = rn, colnames = cn, method = "single", genome_wide = true, n_permutations = 40, seed = 3)
     @test a.columns.genome_wide_p == b.columns.genome_wide_p
     @test a.calibration.package_version == string(pkgversion(HSquared))
 end
@@ -475,4 +488,154 @@ end
         e = try gwas(f, M; rownames = rn, kw...) catch e; e end
         @test occursin("must not contain missing values", sprint(showerror, e))
     end
+end
+
+# ---- genome_wide = true needs one record per animal and unrelated animals -------------------------
+
+const GW_HEAD = "`genome_wide = TRUE` needs one record per animal and unrelated animals. "
+const GW_TAIL = "Use `method = \"mixed\"` and read its `bonferroni_p` column instead."
+gw_related_message(x, y) = GW_HEAD * "Animals `" * x * "` and `" * y * "` are related in the pedigree. " *
+    "The permutation test treats records as interchangeable, so with related animals it reports too " *
+    "many false positives. " * GW_TAIL
+gw_repeated_message(x) = GW_HEAD * "Animal `" * x * "` has more than one record. " *
+    "The permutation test treats records as interchangeable, so with repeated records it reports too " *
+    "many false positives. " * GW_TAIL
+
+# A pedigree of `(id, sire, dam)` rows and the ids of the animals with records, in record order
+function gw_fit(rows, records; sigma_a2 = 0.6)
+    ids = String[r[1] for r in rows]
+    n = length(records)
+    cols = Int[findfirst(==(id), ids) for id in records]
+    return (y = Float64[(7i) % 11 for i in 1:n], X = ones(n, 1), Z = sparse(1:n, cols, 1.0, n, length(ids)),
+            ids = ids, sire = Any[r[2] for r in rows], dam = Any[r[3] for r in rows],
+            components = ["animal", "residual"], estimates = [sigma_a2, 0.9])
+end
+# any two animals differ at every marker, so a scan of a few records never has a constant column
+gw_markers(fit) = Float64[2 * (i / (length(fit.ids) + 1))^j for i in eachindex(fit.ids), j in 1:3]
+gw_scan(fit; markers = gw_markers(fit), kwargs...) = gwas(fit, markers; rownames = fit.ids,
+    method = "single", genome_wide = true, n_permutations = 9, kwargs...)
+function gw_refusal(fit; kwargs...)
+    try
+        gw_scan(fit; kwargs...)
+    catch e
+        e isa HSquaredError || rethrow()
+        return e.message
+    end
+    return nothing
+end
+founders(ids...) = [(id, missing, missing) for id in ids]
+
+@testset "gwas genome_wide refuses related animals" begin
+    full = [founders("s", "d"); ("k1", "s", "d"); ("k2", "s", "d")]
+    @test gw_refusal(gw_fit(full, ["k1", "k2"])) == gw_related_message("k1", "k2")
+    # half sibs, through the sire and through the dam
+    paternal = [founders("s", "d1", "d2"); ("k1", "s", "d1"); ("k2", "s", "d2")]
+    @test gw_refusal(gw_fit(paternal, ["k1", "k2"])) == gw_related_message("k1", "k2")
+    maternal = [founders("s1", "s2", "d"); ("k1", "s1", "d"); ("k2", "s2", "d")]
+    @test gw_refusal(gw_fit(maternal, ["k1", "k2"])) == gw_related_message("k1", "k2")
+    # one an ancestor of the other, whichever record comes first
+    line = [founders("g"); ("p", "g", missing); ("c", missing, "p"); founders("u")]
+    @test gw_refusal(gw_fit(line, ["p", "c", "u"])) == gw_related_message("p", "c")
+    @test gw_refusal(gw_fit(line, ["c", "p", "u"])) == gw_related_message("c", "p")
+    @test gw_refusal(gw_fit(line, ["u", "g", "c"])) == gw_related_message("g", "c")     # grandparent
+    # cousins: related only through a grandparent with no record
+    cousins = [founders("g", "a", "b"); ("p1", "g", "a"); ("p2", "g", "b");
+               founders("x", "y"); ("c1", "p1", "x"); ("c2", "y", "p2"); founders("u")]
+    @test gw_refusal(gw_fit(cousins, ["u", "c1", "c2"])) == gw_related_message("c1", "c2")
+    # parents listed after their offspring
+    late = [("c2", "p2", missing); ("c1", "p1", missing); ("p2", "g", missing); ("p1", "g", missing);
+            founders("g")]
+    @test gw_refusal(gw_fit(late, ["c1", "c2"])) == gw_related_message("c1", "c2")
+    # the pair is chosen by record order: the first record with an earlier relative, then the
+    # earliest record it is related to
+    pair = [founders("a", "b", "c"); ("ka", "a", missing); ("kc", "c", missing); ("kab", "a", "b")]
+    @test gw_refusal(gw_fit(pair, ["ka", "c", "kc", "a"])) == gw_related_message("c", "kc")
+    @test gw_refusal(gw_fit(pair, ["kab", "c", "ka", "b"])) == gw_related_message("kab", "ka")
+    @test gw_refusal(gw_fit(pair, ["b", "ka", "kab"])) == gw_related_message("b", "kab")
+    # the estimated animal variance does not matter
+    @test gw_refusal(gw_fit(full, ["k1", "k2"]; sigma_a2 = 0.0)) == gw_related_message("k1", "k2")
+end
+
+@testset "gwas genome_wide refuses repeated records" begin
+    rows = founders("a", "b", "c")
+    @test gw_refusal(gw_fit(rows, ["a", "b", "c", "b"])) == gw_repeated_message("b")
+    @test gw_refusal(gw_fit(rows, ["a", "b", "b", "a"])) == gw_repeated_message("b")   # first second record
+    @test gw_refusal(gw_fit(rows, ["a", "b", "a"]; sigma_a2 = 0.0)) == gw_repeated_message("a")
+    # repeated records are checked before relationships
+    full = [founders("s", "d"); ("k1", "s", "d"); ("k2", "s", "d")]
+    @test gw_refusal(gw_fit(full, ["k1", "k2", "k2"])) == gw_repeated_message("k2")
+end
+
+@testset "gwas genome_wide refusal comes after the option checks and before the marker checks" begin
+    full = [founders("s", "d"); ("k1", "s", "d"); ("k2", "s", "d")]
+    f = gw_fit(full, ["k1", "k2"])
+    @test gw_refusal(f; markers = fill(NaN, 4, 3)) == gw_related_message("k1", "k2")
+    @test gw_refusal(f; markers = zeros(2, 3)) == gw_related_message("k1", "k2")
+    @test gw_refusal(f; n_permutations = 0) == "`n_permutations` must be a positive whole number."
+    @test startswith(gw_refusal(merge(f, (X = [1.0 0.0; 1.0 1.0],))), "`genome_wide = TRUE` is validated for")
+    # no pedigree to check: stop rather than assume the animals are unrelated
+    @test startswith(gw_refusal(merge(f, (sire = nothing, dam = nothing))),
+                     "`gwas()` requires a fitted pedigree animal model")
+end
+
+@testset "gwas genome_wide runs on unrelated animals with one record each" begin
+    # every coding of an unknown parent; a shared "0" does not make two animals relatives
+    for unknown in (missing, nothing, NaN, "", "0", 0)
+        rows = [(id, unknown, unknown) for id in ("a", "b", "c", "d")]
+        @test length(gw_scan(gw_fit(rows, ["a", "b", "c", "d"])).columns.genome_wide_p) == 3
+    end
+    # relatives in the pedigree that have no record do not matter
+    rows = [founders("a", "b", "c", "d"); ("k1", "a", "b"); ("k2", "a", "b"); ("k3", "c", missing)]
+    @test length(gw_scan(gw_fit(rows, ["a", "b", "c", "d"])).columns.genome_wide_p) == 3
+    @test length(gw_scan(gw_fit(rows, ["k1", "c", "d"])).columns.genome_wide_p) == 3
+end
+
+@testset "gwas without genome_wide still runs on related animals and repeated records" begin
+    full = [founders("s", "d"); ("k1", "s", "d"); ("k2", "s", "d")]
+    for records in (["k1", "k2", "s", "d"], ["k1", "k1", "k2", "k2", "s"])
+        f = gw_fit(full, records)
+        M = gw_markers(f)
+        for kw in ((method = "mixed",), (method = "single",), (method = "loco", marker_groups = ["a", "b", "b"]))
+            @test gwas(f, M; rownames = f.ids, kw...) isa HSGwas
+        end
+    end
+end
+
+@testset "gwas genome_wide checks a pedigree of 100,000 animals in seconds" begin
+    n = 100_000
+    # one long line of descent: the record at the end walks all of it
+    chain = [(string(i), i == 1 ? missing : string(i - 1), missing) for i in 1:n]
+    f = gw_fit(chain, [string(n), "1"])
+    @test (@elapsed @test gw_refusal(f; markers = zeros(1, 1)) == gw_related_message(string(n), "1")) < 30
+    # 50,000 unrelated recorded founders, and the last record is a child of the first
+    wide = [founders((string(i) for i in 1:n-1)...); (string(n), "1", missing)]
+    g = gw_fit(wide, [string.(1:50_000); string(n)])
+    @test (@elapsed @test gw_refusal(g; markers = zeros(1, 1)) == gw_related_message("1", string(n))) < 30
+end
+
+@testset "gwas print: the genome-wide lines name their limit" begin
+    f = gw_fit(founders("a", "b", "c", "d"), ["a", "b", "c", "d"])
+    lines = HSquared.gwas_banner(gw_scan(f))
+    text = join(strip.(lines), " ")
+    @test occursin("unrelated animals with one record each, as far as the pedigree shows.", text)
+    @test occursin("Relatives missing from the pedigree are not detected.", text)
+    @test occursin("Significant when genome_wide_p <= 0.05.", text)
+    @test occursin("columns remain NOT genome-wide calibrated.", text)
+    @test all(l -> length(l) <= 78, lines)
+    # the plain single scan points to genome_wide = TRUE with the same limit
+    plain = HSquared.gwas_banner(gwas(f, gw_markers(f); rownames = f.ids, method = "single"))
+    @test occursin("`genome_wide_p` column, for unrelated animals with one record each.", join(strip.(plain), " "))
+    @test all(l -> length(l) <= 78, plain)
+end
+
+@testset "gwas genome_wide: the residual variance moves the nominal columns, not genome_wide_p" begin
+    f = gw_fit(founders((string("a", i) for i in 1:12)...), [string("a", i) for i in 1:12])
+    M = Float64[(i^2 * (j + 3) + 5i * j) % 11 % 3 for i in 1:12, j in 1:3]
+    half, most = merge(f, (estimates = [0.5, 0.5],)), merge(f, (estimates = [0.1, 0.9],))
+    a, b = gw_scan(half; markers = M), gw_scan(most; markers = M)
+    @test a.columns.genome_wide_p == b.columns.genome_wide_p
+    @test a.columns.chisq .* 0.5 ≈ b.columns.chisq .* 0.9
+    plain(fit) = gwas(fit, M; rownames = f.ids, method = "single").columns
+    @test plain(half) == plain(most)      # plain single does not read it
+    @test occursin("unrelated animals with one record each", a.calibration.validation_reference)
 end
