@@ -258,6 +258,8 @@ end
         e = try call_gwas(byname[name]); nothing catch err; err end
         @test e isa HSquaredError && e.message == only(byname[name]["error"])
         @test occursin("This fit also has " * extra * ", which the scan would ignore", e.message)
+        @test occursin("the variance you left out then goes into the animal variance, the residual, or both", e.message)
+        @test !occursin("animal variance then also holds", e.message)
     end
     for name in ("direct_maternal_fit", "random_regression_fit")     # no `animal` component: refused earlier
         e = try call_gwas(byname[name]); nothing catch err; err end

@@ -106,8 +106,10 @@ function _warn_if_unusable(fit::HSquaredFit; what = "heritability")
     iters = _fit_field(fit.result, :diagnostics, :iterations)
     remedy = _target_label(fit) == "multivariate" && iters isa Real && isfinite(iters) ?
         string(" The optimizer used ", Int(iters), " iterations. If that is its iteration limit (the default is 2000), ",
-            "it stopped at the limit before the fit finished. Raise the limit and refit, for example ",
-            "`engine_control = (iterations = 10000,)`; a larger limit can take several times as long.") : ""
+            "it stopped at the limit before the fit finished. Raise the limit and refit by adding ",
+            "`iterations = 10000` to your existing `engine_control` and keeping its other entries ",
+            "(such as `target`, `genetic_structure` and `rank`), because dropping them changes the ",
+            "model; a larger limit can take several times as long.") : ""
     _warn("This `hsquared_fit` object did not converge. The ", what,
         " number is not an estimate; do not report it.", extra, remedy,
         " Inspect `fit_diagnostics(fit)` before reading any number.")

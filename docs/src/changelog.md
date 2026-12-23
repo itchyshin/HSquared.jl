@@ -4,13 +4,16 @@
 
 - Changed: the warning for a `target = "multivariate"` fit that did not converge now says that, if
   the iterations used equal the limit (2000 by default), the optimizer stopped at the limit before
-  the fit finished, and shows how to raise it, `engine_control = (iterations = 10000,)`. Only the
-  text changes; no fit changes.
+  the fit finished, and shows how to raise it: add `iterations = 10000` to your existing `engine_control` and keep its
+  other entries (`target`, `genetic_structure`, `rank`, `julia_project`). Replacing `engine_control`
+  with `(iterations = 10000,)` alone would refit a different model (an unstructured G instead of a
+  factor-analytic one). Only the text changes; no fit changes.
 
 - Changed: `gwas()` now refuses a fit that has a variance component besides `animal` and
   `residual`, such as `permanent` or `common_env`, with the same message as R. It used to scan
-  the fit as if that variance were absent, which made the standard errors too small. Fits with
-  only `animal` and `residual` are unchanged.
+  the fit as if that variance were absent, which made the standard errors too small. The message also says that the
+  variance left out then goes into the animal variance, the residual, or both, so heritability
+  should not be read from the animal-only fit. Fits with only `animal` and `residual` are unchanged.
 
 - New, experimental: `hsquared()` fits models from R's formula spelling,
   `hsquared(@hs(y ~ sex + animal(1 | id, pedigree = ped)), dat)`, with R's result

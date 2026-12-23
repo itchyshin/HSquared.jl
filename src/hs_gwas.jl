@@ -66,7 +66,7 @@ function _validate_gwas_fit(f)
         join(("`" * c * "`" for c in ignored), ", ") *
         ", which the scan would ignore, so its standard errors and p-values could be too small. " *
         "Use a fit with only the animal effect instead, for example `y ~ animal(1 | id, pedigree = ped)`; " *
-        "the animal variance then also holds the variance you left out.")
+        "the variance you left out then goes into the animal variance, the residual, or both, so do not read heritability from the animal-only fit.")
     return nothing
 end
 
@@ -376,7 +376,8 @@ Post-fit marker scan of a fitted Gaussian animal model, as R's `gwas()`. `fit` i
 The scan uses only the `animal` and `residual` variances. A fit that also has another variance
 component (a `permanent` or `common_env` effect, a second random effect, or a direct-maternal or
 random-regression model) is refused, because the scan would ignore that variance and report standard
-errors that could be too small. Use a fit with only the animal effect.
+errors that could be too small. Use a fit with only the animal effect; the variance you leave out
+then goes into the animal variance, the residual, or both, so do not read heritability from that fit.
 
 - `method = "mixed"`: relatedness-corrected GLS scan ([`mixed_model_marker_scan`](@ref)).
 - `"single"`: relatedness-uncorrected OLS scan, one marker at a time ([`single_marker_scan`](@ref)).
