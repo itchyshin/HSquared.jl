@@ -312,6 +312,25 @@ function _single_ols_residual_mse(y, X, markers)
     end
 end
 
+# R: hs_gwas_lod_threshold
+# The engine's threshold is a chi-square at the fit's residual variance: threshold * sigma_e2 is the
+# sum of squares a marker must explain (`ssr`). The `lod` column divides by each regression's own
+# residual variance, (sst - ssr) / (n - 2) for an intercept-only design, so the same `ssr` gives
+# chi-square ssr * (n - 2) / (sst - ssr). That rises with `ssr`, so the markers keep their order. When
+# only an exact fit reaches the threshold it has no finite value there, and the largest number stands
+# for it. `chisq` is the engine's column and `lod` the reported one. The last two lines keep
+# `lod >= threshold` equal to `chisq >= threshold` at ties, where the two calculations can round
+# differently. Tied markers that the engine's rounding put on both sides all reach the new threshold.
+function _gwas_lod_threshold(threshold, chisq, lod, y, sigma_e2)
+    ssr = threshold * sigma_e2
+    sst = sum(abs2, y .- sum(y) / length(y))
+    moved = sst - ssr > 1e-10 * sst ? ssr * (length(y) - 2) / (sst - ssr) / (2 * log(10)) :
+            floatmax(Float64)
+    reached = chisq .>= threshold
+    moved = maximum(lod[.!reached] .* (1 + eps()); init = moved)
+    return minimum(lod[reached]; init = moved)
+end
+
 # ---- calibration metadata (R: hs_validate_gwas_calibration_metadata) -----------------------------
 
 const _GWAS_CALIBRATION_FIELDS = (:calibration_method, :threshold_scale, :threshold, :alpha,
@@ -478,13 +497,14 @@ hsquared(@hs(y ~ animal(1 | id, pedigree = ped)), dat;
 
 `genome_wide_p` does not depend on the values you supply.
 
-With `genome_wide = true`, read significance from `genome_wide_p` only. The `se`, `z`, `chisq`,
-`lod`, `p_value`, `bonferroni_p` and `bh_qvalue` columns of that scan use the fit's residual variance
-alone and leave out the animal variance, so their p-values can be far too small. In a simulation of
-1,000 datasets (300 unrelated animals, 20 markers with no effect, a true variance of 1 split in the
-fit as 0.5 animal and 0.5 residual), 0.480 of datasets had a `bonferroni_p` of 0.05 or less. For the
-nominal columns run `method = "single"` without `genome_wide`, which uses each marker regression's
-own residual variance (0.052 on the same datasets).
+With `genome_wide = true`, the nominal columns are those of the plain `method = "single"` scan. The
+`se`, `z`, `chisq`, `lod`, `p_value`, `bonferroni_p` and `bh_qvalue` columns use each marker
+regression's own residual variance, so they do not depend on the variances you supply either. They
+are still not genome-wide calibrated: read genome-wide significance from `genome_wide_p`. The
+`threshold` in `calibration` is on the scale of the `lod` column. It is the 95% point of the
+permutation maxima, for display; `genome_wide_p` is the decision rule, and the two can disagree close
+to the limit. When only a marker that fits the phenotype exactly could reach the threshold, it is the
+largest number the computer can hold.
 
 The nominal `p_value`, `bonferroni_p` and `bh_qvalue` columns are not genome-wide calibrated.
 Returns an [`HSGwas`](@ref); throws R's messages for every refusal R makes.
@@ -533,7 +553,22 @@ function gwas(fit, markers; rownames = markers isa HSMatrix ? markers.rownames :
     y = Float64.(f.y)
     X = Matrix{Float64}(f.X)
     Mrec = Matrix{Float64}(f.Z * M)
-    single_mse = method == "single" && !gw ? _single_ols_residual_mse(y, X, Mrec) : nothing
+    genome_wide_scan = calibration = nothing
+    if gw
+        # the permutation test; its chi-squares and threshold are on the scale of the fit's residual variance
+        genome_wide_scan = genome_wide_marker_scan(y, X, Mrec; n_permutations = nperm, alpha = 0.05,
+            sigma_e2 = sigma_e2, marker_ids = names, rng = Random.MersenneTwister(seed_i))
+        calibration = validate_gwas_calibration(
+            (calibration_method = string(genome_wide_scan.calibration.method), threshold_scale = "lod",
+             threshold = genome_wide_scan.genome_wide_threshold / (2 * log(10)), alpha = genome_wide_scan.alpha,
+             empirical_type1 = missing,
+             marker_panel_mode = string(genome_wide_scan.calibration.marker_panel_mode),
+             scan_method = method, n_replicates = genome_wide_scan.n_permutations, seed = seed_i,
+             engine = "HSquared.genome_wide_marker_scan", package_version = string(pkgversion(HSquared)),
+             validation_reference = _GWAS_VALIDATION_REFERENCE);
+            scan_method = method)
+    end
+    single_mse = method == "single" ? _single_ols_residual_mse(y, X, Mrec) : nothing
 
     scan = if method == "mixed"
         ped = normalize_pedigree(_r_character.(f.ids), _parents_for_engine(f.sire), _parents_for_engine(f.dam))
@@ -542,10 +577,7 @@ function gwas(fit, markers; rownames = markers isa HSMatrix ? markers.rownames :
     elseif method == "loco"
         prec = loco_relationship_precisions(M, groups)
         loco_mixed_model_marker_scan(y, X, f.Z, prec, groups, Mrec, sigma_a2, sigma_e2; marker_ids = names)
-    elseif gw
-        genome_wide_marker_scan(y, X, Mrec; n_permutations = nperm, alpha = 0.05, sigma_e2 = sigma_e2,
-                                marker_ids = names, rng = Random.MersenneTwister(seed_i))
-    else
+    else        # `genome_wide = true` reports the same columns beside `genome_wide_p`
         parts = [single_marker_scan(y, X, Mrec[:, j:j]; sigma_e2 = single_mse[j], marker_ids = names[j:j])
                  for j in axes(Mrec, 2)]
         pick(field) = [only(getproperty(s, field)) for s in parts]
@@ -556,7 +588,7 @@ function gwas(fit, markers; rownames = markers isa HSMatrix ? markers.rownames :
 
     bonferroni = Float64.(scan.bonferroni_p_values)
     bh = Float64.(scan.bh_q_values)
-    if method == "single" && !gw
+    if method == "single"
         bonferroni = Float64.(p_adjust(scan.p_values, "bonferroni"))
         bh = Float64.(p_adjust(scan.p_values, "BH"))
     end
@@ -564,17 +596,10 @@ function gwas(fit, markers; rownames = markers isa HSMatrix ? markers.rownames :
             se = Float64.(scan.standard_errors), z = Float64.(scan.z_scores), chisq = Float64.(scan.chisq),
             p_value = Float64.(scan.p_values), bonferroni_p = bonferroni, bh_qvalue = bh,
             lod = Float64.(scan.lod_scores))
-    calibration = nothing
     if gw
-        cols = merge(cols, (genome_wide_p = Float64.(scan.genome_wide_p_values),))
-        calibration = validate_gwas_calibration(
-            (calibration_method = string(scan.calibration.method), threshold_scale = "lod",
-             threshold = scan.genome_wide_threshold / (2 * log(10)), alpha = scan.alpha,
-             empirical_type1 = missing, marker_panel_mode = string(scan.calibration.marker_panel_mode),
-             scan_method = method, n_replicates = scan.n_permutations, seed = seed_i,
-             engine = "HSquared.genome_wide_marker_scan", package_version = string(pkgversion(HSquared)),
-             validation_reference = _GWAS_VALIDATION_REFERENCE);
-            scan_method = method)
+        cols = merge(cols, (genome_wide_p = Float64.(genome_wide_scan.genome_wide_p_values),))
+        calibration = merge(calibration, (threshold = _gwas_lod_threshold(
+            genome_wide_scan.genome_wide_threshold, genome_wide_scan.chisq, cols.lod, y, sigma_e2),))
     end
     return HSGwas(cols, method, calibration)
 end
