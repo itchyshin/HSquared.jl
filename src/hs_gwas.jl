@@ -39,6 +39,10 @@ function gwas_inputs(x::NamedTuple)
     return merge(defaults, x)
 end
 
+const _GWAS_NEEDS_PEDIGREE =
+    "`gwas()` requires a fitted pedigree animal model (the default " *
+    "`hsquared(y ~ ... + animal(1 | id, pedigree = ped))` path)."
+
 # R: hs_validate_gwas_fit
 function _validate_gwas_fit(f; uses_variances = true)
     family = f.family === nothing ? "gaussian" : String(f.family)
@@ -51,9 +55,7 @@ function _validate_gwas_fit(f; uses_variances = true)
             "are not valid inputs for a marker scan. Inspect `fit_diagnostics(fit)` before running `gwas()`.")
     end
     if f.ids === nothing || f.Z === nothing || f.y === nothing || f.X === nothing
-        _gwas_stop(
-            "`gwas()` requires a fitted pedigree animal model (the default " *
-            "`hsquared(y ~ ... + animal(1 | id, pedigree = ped))` path).")
+        _gwas_stop(_GWAS_NEEDS_PEDIGREE)
     end
     if f.components === nothing || !("animal" in f.components && "residual" in f.components)
         _gwas_stop(
@@ -79,6 +81,58 @@ function _validate_gwas_genome_wide_design(X)
         "`genome_wide = TRUE` is validated for an intercept-only design (`y ~ animal(...)`). " *
         "This fit has covariates; supplied-covariate X is an experimental residual-permutation " *
         "utility and is not type-I-control validated. Refit without covariates or run `genome_wide = FALSE`.")
+end
+
+# R: hs_validate_gwas_genome_wide_records
+# The permutation test treats records as interchangeable, so refuse two records of one animal, or two
+# recorded animals that share an ancestor or where one is an ancestor of the other (additive
+# relationship above 0). Repeated records are checked first. The pair named is the first record that
+# has an earlier relative, with the earliest record it is related to.
+function _validate_gwas_genome_wide_records(f)
+    (f.sire === nothing || f.dam === nothing) && _gwas_stop(_GWAS_NEEDS_PEDIGREE)
+    ids = _r_character.(f.ids)
+    rows, cols, vals = findnz(sparse(f.Z))
+    column = zeros(Int, size(f.Z, 1))
+    for (r, c, v) in zip(rows, cols, vals)
+        iszero(v) || (column[r] = c)
+    end
+    records = String[ids[c] for c in column if c > 0]
+    head = "`genome_wide = TRUE` needs one record per animal and unrelated animals. "
+    tail = "Use `method = \"mixed\"` and read its `bonferroni_p` column instead."
+
+    seen = Set{String}()
+    for animal in records
+        animal in seen && _gwas_stop(head * "Animal `" * animal * "` has more than one record. " *
+            "The permutation test treats records as interchangeable, so with repeated records it " *
+            "reports too many false positives. " * tail)
+        push!(seen, animal)
+    end
+
+    parents = Dict(zip(ids, zip(_parents_for_engine(f.sire), _parents_for_engine(f.dam))))
+    # animal or ancestor => the record that reached it first. Until a pair is found the records'
+    # ancestor sets do not overlap, so the walk stops at a reached animal and visits each one once.
+    reached = Dict{String,Int}()
+    stack = String[]
+    for (k, animal) in pairs(records)
+        earliest = k
+        push!(stack, animal)
+        while !isempty(stack)
+            a = pop!(stack)
+            owner = get(reached, a, 0)
+            if owner == 0
+                reached[a] = k
+                for p in get(parents, a, ())
+                    (p == "0" || p == "") || push!(stack, p)
+                end
+            else
+                earliest = min(earliest, owner)
+            end
+        end
+        earliest < k && _gwas_stop(head * "Animals `" * records[earliest] * "` and `" * animal *
+            "` are related in the pedigree. The permutation test treats records as " *
+            "interchangeable, so with related animals it reports too many false positives. " * tail)
+    end
+    return nothing
 end
 
 # ---- argument checks (R: hs_validate_gwas_markers, hs_gwas_marker_ids, hs_gwas_marker_groups) -----
@@ -386,6 +440,31 @@ Direct-maternal and random-regression fits are refused by every method.
 - `"loco"`: leave-one-group-out scan; needs `marker_groups`, one label per marker.
 - `genome_wide = true` (only `"single"`, intercept-only design): adds `genome_wide_p` from the
   add-one permutation null ([`genome_wide_marker_scan`](@ref)) and the calibration metadata.
+  It needs one record per animal and unrelated animals, and stops otherwise (see below).
+
+**`genome_wide = true` needs unrelated animals with one record each.**
+
+The permutation test treats records as interchangeable. `gwas()` therefore stops when an animal has
+more than one record, or when two animals with records are related in the fit's pedigree (they share
+an ancestor, or one is an ancestor of the other), whatever the estimated animal variance. Animals
+without records do not matter by themselves. `genome_wide_p` is calibrated for unrelated animals
+with one record each, as far as the pedigree shows; relatives missing from the pedigree are not
+detected.
+
+Why, from a simulation of 1,000 datasets per case (300 records, 300 markers with no effect, 199
+permutations), giving the share of datasets with a false positive at a nominal 0.05:
+
+| records | heritability or animal variance share | share with a false positive |
+| :--- | :--- | :--- |
+| unrelated animals, one record each | 0.6 | 0.044 |
+| full sibs, 60 families of 5 | 0, 0.3, 0.6 | 0.055, 0.240, 0.509 |
+| paternal half sibs, 60 families of 5 | 0.3, 0.6 | 0.079, 0.127 |
+| unrelated animals, 3 records each | 0, 0.3, 0.6 | 0.050, 0.532, 0.955 |
+
+For related animals or repeated records, use `method = "mixed"` and read `bonferroni_p`. That is
+not a calibrated genome-wide test either. The simulation ran it only with one record each and only
+at the true variances (0.035 to 0.055 for the family designs at heritability 0.3 and 0.6), not at
+estimated ones.
 
 The nominal `p_value`, `bonferroni_p` and `bh_qvalue` columns are not genome-wide calibrated.
 Returns an [`HSGwas`](@ref); throws R's messages for every refusal R makes.
@@ -422,6 +501,7 @@ function gwas(fit, markers; rownames = markers isa HSMatrix ? markers.rownames :
     # plain `single` reads neither variance (its own OLS residual variance), so it is not refused
     _validate_gwas_fit(f; uses_variances = method != "single" || gw)
     gw && _validate_gwas_genome_wide_design(f.X)
+    gw && _validate_gwas_genome_wide_records(f)
     sigma_a2 = Float64(f.estimates[findfirst(==("animal"), f.components)])
     sigma_e2 = Float64(f.estimates[findfirst(==("residual"), f.components)])
 
@@ -549,9 +629,12 @@ function gwas_banner(x::HSGwas)
             cal = x.calibration
             method = cal === nothing ? "permutation_addone" : cal.calibration_method
             alpha = cal === nothing ? 0.05 : cal.alpha
-            append!(lines, ["  The `genome_wide_p` column IS genome-wide calibrated: the exact",
-                "  per-dataset add-one permutation p (HSquared.jl `genome_wide_marker_scan`,",
-                "  $(method), type-I-control validated). Significant when genome_wide_p <= $(_gwas_g2(alpha)).",
+            append!(lines, ["  The `genome_wide_p` column IS genome-wide calibrated for unrelated",
+                "  animals with one record each, as far as the pedigree shows. Relatives",
+                "  missing from the pedigree are not detected. It is the exact per-dataset",
+                "  add-one permutation p (HSquared.jl `genome_wide_marker_scan`,",
+                "  $(method), type-I-control validated).",
+                "  Significant when genome_wide_p <= $(_gwas_g2(alpha)).",
                 "  The nominal `p_value`/`bonferroni_p`/`bh_qvalue` columns remain NOT",
                 "  genome-wide calibrated."])
         else

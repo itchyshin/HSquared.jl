@@ -187,6 +187,14 @@ end
     ids = fit.payload.ids
     M = Float64[(i^2 * (j + 3) + 5i * j + i ÷ 7) % 11 % 3 for i in eachindex(ids), j in 1:4]
     scan = gwas(fit, M; rownames = ids)
+    # sim200's animals are related, so the permutation test is refused (it needs an intercept-only fit).
+    intercept = hsquared(@hs(y ~ animal(1 | id, pedigree = ped)), dat)
+    refused = try
+        gwas(intercept, M; rownames = ids, method = "single", genome_wide = true, n_permutations = 9)
+    catch e
+        e
+    end
+    @test refused isa HSquaredError && occursin("needs one record per animal and unrelated animals", refused.message)
     # Row order must not matter: rows are matched to the pedigree by name.
     @test gwas(fit, M[end:-1:1, :]; rownames = reverse(ids)).columns == scan.columns
     @test gwas(fit, HSMatrix(M; rownames = ids)).columns == scan.columns

@@ -3107,6 +3107,13 @@ end
                             marker_ids = nothing, rng = Random.default_rng())
 
 Fixed-effect single-marker scan with a per-dataset residual-permutation null.
+
+!!! warning "Unrelated animals with one record each only"
+    This function receives no pedigree and no animal ids, so it cannot check this. The permutation
+    test treats records as interchangeable: with related animals or repeated records it reports too
+    many false positives. [`gwas`](@ref) refuses those cases as far as the fit's pedigree shows and
+    gives the simulated rates in its help. Do not call this function directly on such data.
+
 Runs [`single_marker_scan`](@ref),
 then builds a PER-DATASET residual-permutation null of the per-scan MAXIMUM chi-square
 (permute the residuals of `y` on `X`, re-scan `n_permutations` times) and returns the
