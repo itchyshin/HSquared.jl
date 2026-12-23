@@ -164,6 +164,15 @@ HSquared.genome_wide_threshold_from_null
 HSquared.genome_wide_pvalue
 HSquared.genome_wide_marker_scan
 HSquared.gwas_table
+autoplot
+autoplot_data
+model_spec
+animal
+metafounder
+rr
+group
+unknown_parent_group
+inbreeding
 HSquared.qtl_table
 HSquared.eqtl_table
 HSquared.marker_effects

@@ -56,6 +56,7 @@ export AMDGPUBackend,
     accuracy,
     animal_model_spec,
     build_model_spec,
+    model_spec,
     build_payload,
     hs_data,
     backend_info,
@@ -147,6 +148,12 @@ export AMDGPUBackend,
     genome_wide_threshold_from_null,
     genome_wide_marker_scan,
     genomic,
+    animal,
+    group,
+    rr,
+    metafounder,
+    unknown_parent_group,
+    inbreeding,
     genomic_relationship_inverse,
     apy_genomic_relationship_inverse,
     genomic_relationship_matrix,
@@ -252,6 +259,7 @@ export AMDGPUBackend,
     variance_components
 
 export HSGwas, gwas, lod_scores, gwas_plot_data
+export autoplot, autoplot_data
 
 include("backends.jl")
 include("control.jl")
@@ -283,6 +291,8 @@ include("hs_extractors.jl")
 include("hs_gwas.jl")
 include("hs_route.jl")
 include("hs_frontend.jl")
+include("hs_plots.jl")
+include("hs_not_a_fit.jl")
 include("hs_docs.jl")
 
 export HSTable, HSNamed, HSMatrix, HSList, HSquaredError, HSquaredFit, HSquaredFitSummary,

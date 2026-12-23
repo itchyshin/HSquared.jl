@@ -297,6 +297,7 @@ add_case("relmat", "se_observed", "gen", ctl("julia", "relmat", se_method = "obs
 add_case("relmat", "bad_key", "gen", ctl("julia", "relmat", em_warmup = 1L), formula = "y ~ sex + relmat(1 | id, K = Kmat)")
 add_case("precision", "interior", "gen", ctl("julia", "precision"), formula = "y ~ sex + precision(1 | id, Q = Qmat)")
 add_case("precision", "iterations_1", "gen", ctl("julia", "precision", iterations = 1L), formula = "y ~ sex + precision(1 | id, Q = Qmat)")
+add_case("precision", "bad_key", "gen", ctl("julia", "precision", em_warmup = 1L), formula = "y ~ sex + precision(1 | id, Q = Qmat)")
 add_case("single_step", "interior", "gen", ctl("julia", "single_step"), formula = "y ~ sex + single_step(1 | id, Hinv = Hinv)")
 add_case("single_step", "bad_key", "gen", ctl("julia", "single_step", variance_components = c(sigma_a2 = 1, sigma_e2 = 1)), formula = "y ~ sex + single_step(1 | id, Hinv = Hinv)")
 
@@ -319,6 +320,7 @@ add_case("single_step_construct", "iterations_1", "ss", ctl("julia", "single_ste
 add_case("single_step_construct", "bad_key", "ss", ctl("julia", "single_step_construct", em_warmup = 1L), formula = F_SC)
 F_MS <- "y ~ sex + single_step(1 | id, pedigree = ped, markers = M, ridge = 0.05, group = mf_group, Gamma = Gamma)"
 add_case("metafounder_single_step", "interior", "ss", ctl("julia", "metafounder_single_step"), formula = F_MS)
+add_case("metafounder_single_step", "bad_key", "ss", ctl("julia", "metafounder_single_step", em_warmup = 1L), formula = F_MS)
 add_case("snp_blup", "supplied", "gen", ctl("julia", "snp_blup", variance_components = c(sigma_g2 = 0.8, sigma_e2 = 0.6)), formula = F_GM)
 add_case("snp_blup", "reml", "gen", ctl("julia", "snp_blup"), formula = F_GM)
 add_case("snp_blup", "reml_ml_refused", "gen", ctl("julia", "snp_blup"), formula = F_GM, REML = FALSE)

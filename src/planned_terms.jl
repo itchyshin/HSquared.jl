@@ -13,6 +13,9 @@ const PLANNED_QUANTGEN_TERMS = (
     :epistasis,
     :relmat,
     :precision,
+    :group,
+    :unknown_parent_group,
+    :inbreeding,
 )
 
 const PLANNED_MODEL_TERMS = (PLANNED_GENOMIC_QTL_TERMS..., PLANNED_QUANTGEN_TERMS...)
@@ -172,9 +175,22 @@ function _planned_model_term_error(name::Symbol)
         " For direct marker-effect fitting, see `fit_snp_blup()` or `fit_snp_blup_reml()`."
     elseif name === :marker_scan
         " For a direct marker scan, see `single_marker_scan()` or `mixed_model_marker_scan()`."
+    elseif name === :group || name === :unknown_parent_group
+        " The grouping term that works is a bare `(1 | group)` with `target = \"multi_effect\"`."
+    elseif name === :inbreeding
+        " Pedigree inbreeding is already used when the relationship inverse is built."
     else
         ""
     end
+    # `rr()` and `metafounder()` work in a formula but are not rows of formula_status().
+    name === :rr && throw(ArgumentError(
+        "`rr()` is a formula term, not a function to call on its own. Use it inside an animal term, for example " *
+        "`hsquared(@hs(y ~ animal(rr(age, order = 2) | id, pedigree = ped)), data; control = hs_control(" *
+        "engine_control = (target = \"random_regression\",)))`; see `formula_status()`."))
+    name === :metafounder && throw(ArgumentError(
+        "`metafounder()` is a formula term, not a function to call on its own. Use it inside a formula, for example " *
+        "`hsquared(@hs(y ~ metafounder(1 | id, pedigree = ped, group = mf_group, Gamma = Gamma)), data; " *
+        "control = hs_control(engine_control = (target = \"metafounder\",)))`; see `formula_status()`."))
     name in FITTED_FORMULA_TERMS && throw(ArgumentError(
         "`$(name)()` is a formula term, not a function to call on its own. Use it inside a formula, for example " *
         "`hsquared(@hs(y ~ animal(1 | id, pedigree = ped) + ...), data)`; see `formula_status()`." * direct))
@@ -356,3 +372,64 @@ Use it inside a formula given to [`hsquared`](@ref), with R's spelling. Calling 
 its own is an error.
 """
 precision(args...; kwargs...) = _planned_model_term_error(:precision)
+
+"""
+    animal(args...; kwargs...)
+
+Additive-genetic (animal) model term.
+
+Use it inside a formula given to [`hsquared`](@ref), with R's spelling, for example
+`animal(1 | id, pedigree = ped)`. Calling it on its own is an error.
+"""
+animal(args...; kwargs...) = _planned_model_term_error(:animal)
+
+"""
+    group(args...; kwargs...)
+
+Reserved genetic-group model term.
+
+Mirrors the R `group()` formula marker. A formula that uses it is refused. For a
+grouping term that works, see bare `(1 | group)` with `target = "multi_effect"`.
+"""
+group(args...; kwargs...) = _planned_model_term_error(:group)
+
+"""
+    unknown_parent_group(args...; kwargs...)
+
+Reserved unknown-parent-group model term.
+
+Mirrors the R `unknown_parent_group()` formula marker. A formula that uses it is
+refused.
+"""
+unknown_parent_group(args...; kwargs...) = _planned_model_term_error(:unknown_parent_group)
+
+"""
+    inbreeding(args...; kwargs...)
+
+Reserved inbreeding-effect model term.
+
+Mirrors the R `inbreeding()` formula marker. A formula that uses it is refused.
+Pedigree inbreeding is already used when the relationship inverse is built.
+"""
+inbreeding(args...; kwargs...) = _planned_model_term_error(:inbreeding)
+
+"""
+    metafounder(args...; kwargs...)
+
+Metafounder model term.
+
+Use it inside a formula given to [`hsquared`](@ref), with R's spelling, for example
+`metafounder(1 | id, pedigree = ped, group = mf_group, Gamma = Gamma)`. It fits
+with `target = "metafounder"`. Calling it on its own is an error.
+"""
+metafounder(args...; kwargs...) = _planned_model_term_error(:metafounder)
+
+"""
+    rr(args...; kwargs...)
+
+Random-regression marker for an animal term.
+
+Use it inside an animal term given to [`hsquared`](@ref), with R's spelling:
+`animal(rr(age, order = 2) | id, pedigree = ped)`. Calling it on its own is an error.
+"""
+rr(args...; kwargs...) = _planned_model_term_error(:rr)

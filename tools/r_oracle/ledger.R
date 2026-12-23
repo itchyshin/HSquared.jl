@@ -181,6 +181,25 @@ ledger$stage[ledger$s3_class != "" & ledger$r_name %in% c("print", "summary", "c
   "logLik", "AIC", "nobs", "BIC", "plot", "autoplot", "vcov", "confint", "anova", "profile")] <-
   ifelse(ledger$r_name[ledger$s3_class != "" & ledger$r_name %in% c("print", "summary", "coef", "fitted", "residuals", "predict",
   "logLik", "AIC", "nobs", "BIC", "plot", "autoplot", "vcov", "confint", "anova", "profile")] %in% c("plot", "autoplot", "vcov", "confint", "anova", "profile"), "5", "3")
+# ---------------- dispositions: the answers a person gave, kept apart so a rerun does not erase them ----------------
+# docs/design/60-r-julia-api-parity-dispositions.csv is keyed by r_name, kind and s3_class. Only `disposition`
+# and `test_id` are merged into the ledger; its `note` column is for the reader. A key that matches no ledger row
+# is reported, not dropped silently. Rows with no entry stay blank.
+dispo_path <- file.path(docdir, "60-r-julia-api-parity-dispositions.csv")
+if (file.exists(dispo_path)) {
+  dsp <- utils::read.csv(dispo_path, stringsAsFactors = FALSE, colClasses = "character", na.strings = character())
+  need <- c("r_name", "kind", "s3_class", "disposition", "test_id")
+  if (!all(need %in% names(dsp))) stop("dispositions file needs the columns: ", paste(need, collapse = ", "), call. = FALSE)
+  row_key <- function(d) paste(d$r_name, d$kind, d$s3_class, sep = "\r")
+  if (anyDuplicated(row_key(dsp))) stop("dispositions file has a repeated key: ", paste(row_key(dsp)[duplicated(row_key(dsp))], collapse = "; "), call. = FALSE)
+  hit <- match(row_key(ledger), row_key(dsp))
+  have <- !is.na(hit)
+  ledger$disposition[have] <- dsp$disposition[hit[have]]
+  ledger$test_id[have] <- dsp$test_id[hit[have]]
+  orphan <- setdiff(row_key(dsp), row_key(ledger))
+  if (length(orphan)) warning(length(orphan), " disposition row(s) match no ledger row: ", paste(gsub("\r", " / ", orphan), collapse = "; "), call. = FALSE)
+  cat(sprintf("dispositions: %d of %d ledger rows filled from %s\n", sum(nzchar(ledger$disposition)), nrow(ledger), basename(dispo_path)))
+}
 utils::write.csv(ledger, file.path(docdir, "60-r-julia-api-parity-ledger.csv"), row.names = FALSE, na = "")
 
 # ---------------- targets table ----------------

@@ -184,6 +184,16 @@ for (txt in unique(stress)) {
   if (!is.null(tree)) stress_rows[[length(stress_rows) + 1L]] <- list(source = txt, origin = "stress", tree = tree)
 }
 
+# ---- documented term forms that no repo file writes as a full formula ------------------------------
+# R/formula-status.R lists group(1 | genetic_group) and unknown_parent_group(1 | upg) as reserved terms.
+# R refuses both (see spec_cases.R), but no README, vignette, example or test writes them inside a formula,
+# so they would never reach the oracle.  They are added here in the form R documents, inside an animal model.
+status_lines <- readLines(file.path(repo, "R", "formula-status.R"), warn = FALSE)
+for (term in c("group(1 | genetic_group)", "unknown_parent_group(1 | upg)")) {
+  stopifnot(any(grepl(sprintf("\"%s\"", term), status_lines, fixed = TRUE)))   # still documented in R
+  add(paste("y ~ animal(1 | id, pedigree = ped) +", term), "R/formula-status.R (documented form)")
+}
+
 # ---- de-duplicate and write -----------------------------------------------------------
 seen <- character(); rows <- list()
 for (f in found) {

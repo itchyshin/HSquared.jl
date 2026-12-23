@@ -365,6 +365,9 @@ add("anr_planned_dominance", A(pa("sex") |> paste("+ dominance(1 | id)")), dat, 
 add("anr_planned_inbreeding", A(pa("sex") |> paste("+ inbreeding(1 | id)")), dat, P, keys = "`inbreeding()` is planned")
 add("anr_planned_maternal_env", A(pa("sex") |> paste("+ maternal_env(1 | dam)")), dat, P, keys = "`maternal_genetic(1 | dam)`")
 add("anr_planned_marker_scan", A(pa("sex") |> paste("+ marker_scan(1 | id)")), dat, P, keys = "`marker_scan()` is planned")
+# group() and unknown_parent_group() as R documents them in formula_status() (R/formula-status.R): reserved, so R stops.
+add("anr_planned_group", A(pa("sex") |> paste("+ group(1 | genetic_group)")), dat, P, keys = "`group()` is planned, not implemented")
+add("anr_planned_unknown_parent_group", A(pa("sex") |> paste("+ unknown_parent_group(1 | upg)")), dat, P, keys = "`unknown_parent_group()` is planned, not implemented")
 add("anr_two_second_effects", A(pa("sex") |> paste("+ permanent(1 | id) + common_env(1 | litter)")), dat, P, keys = "at most one additional random effect")
 add("anr_iid_with_second", A(pa("sex") |> paste("+ permanent(1 | id) + (1 | litter)")), dat, P, keys = "cannot be combined with `permanent()`")
 add("anr_random_slope", A(pa("sex") |> paste("+ (age | litter)")), dat, P, keys = "Unsupported random-effect term")

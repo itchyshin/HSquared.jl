@@ -13,6 +13,7 @@ Julia engine, not whether that number is right.
 | File | What it is |
 | --- | --- |
 | `docs/design/60-r-julia-api-parity-ledger.csv` | One row per exported R name (97) and per registered S3 method (157). |
+| `docs/design/60-r-julia-api-parity-dispositions.csv` | The answers for the ledger's `disposition` and `test_id` columns, keyed by `r_name`, `kind` and `s3_class`, with a `note` for the reader. `ledger.R` merges it, so a rerun keeps them. |
 | `docs/design/60-r-julia-api-parity-targets.csv` | One row per `engine_control$target` (21), plus the default `engine = "fit"` path. |
 | `test/fixtures/r_oracle/design/<case>.json` | Design-matrix answers: R's y, X, Z, ids and pedigree order for one small input. 62 cases. |
 | `test/fixtures/r_oracle/fit/<case>.json` | Fit answers: every result function called on one fit. 31 cases (30 fits, one refusal). |
@@ -34,7 +35,7 @@ Julia engine, not whether that number is right.
 - `julia_exists`: `TRUE` if the name is in `names(HSquared)` (exported).
 - `julia_status`: `works` (exported and has at least one method that is not the fail-closed `(args...; kwargs...)` stub), `throws` (exported, only the stub), `missing` (not exported). `works` means "has real methods". It does not mean it accepts an hsquared-style fit. Method rows repeat the generic's status.
 - `stage`: the build stage from the plan (3, 4a to 4e, 5). This is my proposed assignment from the function's topic. Check it against the plan before relying on it.
-- `disposition` and `test_id`: blank. The team fills them as each row is decided and tested.
+- `disposition` and `test_id`: filled from the dispositions file. `matches`: Julia gives R's result and `test_id` is text in a `test/*.jl` file that compares it with R's saved answer. `refuses_both`: both refuse (or both only mark a term inside a formula) and a test checks it. `exception`: needs the owner's acceptance and has no test. Blank: not decided yet.
 
 ## Targets columns
 

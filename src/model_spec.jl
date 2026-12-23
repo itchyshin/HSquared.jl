@@ -1686,3 +1686,84 @@ function _build_relinv_payload(spec::HSModelSpec, primary)
         :relationship => primary.relationship, :method => spec.method, :family => spec.family.family, :ids => ids,
         :pedigree => nothing, :metadata => meta))
 end
+
+
+# ------------------------------------------------------- model_spec()
+
+"""
+    model_spec(formula, data; family = :gaussian, REML = true)
+
+Check a formula and a data table and return the model specification, without fitting.
+Experimental. This is R's `model_spec()`: the checks and their messages are the same, and
+the result is what `hsquared(formula, data; control = hs_control(engine = "validate"))`
+returns, an [`HSModelSpec`](@ref). Printing it shows what R prints for an `hs_model_spec`.
+
+The grammar previewed is the pedigree animal model, as in R. A `genomic()` or
+`single_step()` formula is refused with the call that fits it. `data` may be an
+[`HSData`](@ref) bundle.
+
+```julia
+spec = model_spec(@hs(y ~ sex + animal(1 | id, pedigree = ped)), dat)
+```
+"""
+model_spec(formula, data; family = :gaussian, REML = true, kwargs...) =
+    _model_spec(formula, data; family, REML, kwargs...)
+function model_spec(args...; kwargs...)
+    isempty(args) && throw(HSquaredError(:error, "`formula` is required."))
+    length(args) > 2 && throw(HSquaredError(:error, "`model_spec()` takes a formula and a data table."))
+    return _model_spec(args...; kwargs...)
+end
+
+function _model_spec(args...; family = :gaussian, REML = true, kwargs...)
+    # `HSFormula` is defined after this file, so the type is checked here and not in the signature.
+    args[1] isa HSFormula || throw(HSquaredError(:error,
+        "Write the formula as `@hs(y ~ sex + animal(1 | id, pedigree = ped))` or as text, " *
+        "`hs\"y ~ sex + animal(1 | id, pedigree = ped)\"`."))
+    length(args) == 1 && throw(HSquaredError(:error, haskey(kwargs, :data) ?
+        "Give the data as the second argument, without a name: `model_spec(formula, dat)`." : "`data` is required."))
+    haskey(kwargs, :pedigree) && throw(HSquaredError(:error,
+        "`pedigree` goes inside the formula: `@hs(y ~ animal(1 | id, pedigree = ped))`."))
+    isempty(kwargs) || throw(HSquaredError(:error, string("`model_spec()` does not accept ",
+        join(string.('`', keys(kwargs), '`'), ", "), ". Its options are `family` and `REML`; ",
+        "other names are reserved for future `model_spec()` options.")))
+    formula, data = args
+    try
+        spec = build_model_spec(formula, data; family, REML)
+        for term in (:genomic, :single_step)
+            haskey(spec.random, term) && _abort_unsupported(
+                "`model_spec()` previews the pedigree animal-model grammar only. The ", term,
+                " model is experimental and opt-in; fit it with `hsquared(..., control = hs_control(",
+                "engine = \"julia\", engine_control = list(target = \"", term, "\")))`.")
+        end
+        build_payload(spec)
+        return spec
+    catch err
+        err isa HSquaredError || rethrow()
+        throw(HSquaredError(err.class, _julia_text(err.message)))
+    end
+end
+
+# What R prints for an `hs_model_spec`, built from the payload the spec would send to the engine.
+function Base.show(io::IO, ::MIME"text/plain", s::HSModelSpec)
+    p = try
+        build_payload(s)
+    catch
+        nothing
+    end
+    if p === nothing
+        return show(io, s)
+    end
+    response = p.y === nothing ? p.Y : p.y
+    n = response isa AbstractMatrix ? size(response, 1) : length(response)
+    key = findfirst(k -> haskey(s.random, k), (:animal, :metafounder, :genomic, :single_step, :relmat, :precision))
+    block = key === nothing ? nothing : s.random[(:animal, :metafounder, :genomic, :single_step, :relmat, :precision)[key]]
+    println(io, "<hs_model_spec>")
+    println(io, "  response: ", s.response.name)
+    println(io, "  family: ", s.family.family, "(", s.family.link, ")")
+    println(io, "  method: ", s.method)
+    println(io, "  observations: ", n, "; fixed columns: ", size(p.X, 2), "; animal IDs: ", length(p.ids))
+    block === nothing || println(io, "  animal term: ", get(block, :term, ""), "; group: ", get(block, :group, ""))
+    println(io, "  random design: sparse Z with ", nnz(p.Z), " nonzero entries")
+    println(io, "  Ainv: ", get(p.metadata, :ainv_status, ""))
+    print(io, "  fitting: not run by `model_spec()`")
+end
