@@ -1807,8 +1807,9 @@ Requires `converged = true` and a finite positive representable difference step.
 `fd_step` is the relative step for the log-variances. A covariance (a
 Cholesky off-diagonal) uses ten times `fd_step`, times the own-trait standard
 deviation `sqrt(C[i,i])`, so the default `1e-4` gives `1e-3` and a covariance near
-zero still gets a usable step. Rescaling one trait does not change a unit-free
-standard error.
+zero still gets a usable step. The covariance steps therefore follow trait
+units, but the variance steps still have a floor relative to the largest factor
+entry. Traits whose scales differ by about 1e5 or more should be rescaled first.
 Experimental, asymptotic, dense/validation-scale, REML-only. SEs are
 finite-difference approximations and are wide/unreliable at small `n`; not
 coverage-calibrated. Throws if the observed information is not finite
