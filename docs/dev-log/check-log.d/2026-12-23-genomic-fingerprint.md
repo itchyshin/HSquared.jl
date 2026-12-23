@@ -20,7 +20,7 @@ The largest difference between two processor code paths on one Mac was 1.5e-15 f
 
 The saved R answers were written again from hsquared `9bed51ff`. No number in them changed.
 
-Seven saved R answer files for direct-maternal and multivariate fits had been made before the change to the covariance step in HSquared.jl#517. They were made again. Apart from commit labels, run times and the example data of one refused case, only standard errors and intervals moved, by at most 6.3e-6 relative. The largest gap between Julia and the saved R answers in `test_hs_route.jl` is now 0. This was done after the full suites; the five test files that read these answers pass.
+Three saved R answer files in `test/fixtures/r_oracle/route/` (direct-maternal, multivariate, and multivariate with permanent effects) had been made before the change to the covariance step in HSquared.jl#517. They were made again. Apart from commit labels and the example data of one refused case, only standard errors and intervals moved, by at most 6.3e-6 relative. The largest gap between Julia and these answers in `test_hs_route.jl` is now 0. The answers in `test/fixtures/r_oracle/fit/` must all come from one R commit, so they were left as they were; their standard errors for these models differ by about 2e-6 relative, inside the test limit. This was done after the full suites above.
 
 ## Claim boundary
 
