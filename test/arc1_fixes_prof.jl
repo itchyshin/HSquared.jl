@@ -381,16 +381,23 @@ const AFP = Arc1FixesProf
         @test gap.above <= 1e-12 * abs(tiny.loglik)
 
         # (2) Ve next to the value where the derivative off the Va = Vpe = 0
-        # corner in the Va direction crosses zero (found by bisection, about
-        # 1.8607626 s0 for this dataset). The certificate cannot decide the sign
-        # there; the reported value must still be the supremum to within 1e-8.
+        # corner in the Va direction crosses zero. The point is found by bisection, because
+        # the same seed gives other data on another Julia version. The certificate cannot
+        # decide the sign there; the reported value must still be the supremum to within 1e-8.
         d = AFP.data(; m = 24, va = 0.3, vpe = 0.3, seed = 1, X = :within)
         c = AFP.context(d); s0 = AFP.s0_of(c)
-        for multiple in (1.860760772588466,)
+        derivative(multiple) = s0 * HSquared._arc1_profile_objective_gradient(c,
+            [0.0, 0.0, multiple * s0]).component_gradient[1]
+        lo, hi = 0.2, 20.0
+        @test derivative(lo) * derivative(hi) < 0
+        for _ in 1:60
+            mid = (lo + hi) / 2
+            derivative(lo) * derivative(mid) <= 0 ? (hi = mid) : (lo = mid)
+        end
+        # just beside the crossing, where the failure was first seen, and at it
+        for multiple in ((1 - 9.8e-7) * lo, lo)
             fixed = multiple * s0
-            derivative = s0 * HSquared._arc1_profile_objective_gradient(c,
-                [0.0, 0.0, fixed]).component_gradient[1]
-            @test abs(derivative) < 5e-6
+            @test abs(derivative(multiple)) < 5e-5
             near = HSquared._arc1_raw_nuisance(c, :residual_variance, fixed, s0)
             @test near.status === :ok
             gap = AFP.oracle_gap(d, s0, fixed, near)
