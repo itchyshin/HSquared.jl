@@ -20,6 +20,8 @@ The largest difference between two processor code paths on one Mac was 1.5e-15 f
 
 The saved R answers were written again from hsquared `9bed51ff`. No number in them changed.
 
+Seven saved R answer files for direct-maternal and multivariate fits had been made before the change to the covariance step in HSquared.jl#517. They were made again. Apart from commit labels, run times and the example data of one refused case, only standard errors and intervals moved, by at most 6.3e-6 relative. The largest gap between Julia and the saved R answers in `test_hs_route.jl` is now 0. This was done after the full suites; the five test files that read these answers pass.
+
 ## Claim boundary
 
 No estimate changes. No user route passes markers to the boundary check, so nothing a user runs today is newly accepted. No status row or covered count changes.
