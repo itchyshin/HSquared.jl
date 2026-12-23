@@ -29,6 +29,16 @@ Measured cost (one Mac, one run each, not a benchmark): one `select_fa_rank` cal
 
 The Julia engine entry points are `arc1_profile_repeatability(y, X, Z, pedigree; ids=pedigree.ids)` and `arc1_confint(profile_result)`. Supply a validated `Pedigree`, a finite full-column-rank fixed-effect matrix `X` with fewer columns than response rows, an incidence matrix `Z`, and two responses per observed animal. The interface does not impose an intercept-only design. Measured cost (one Mac, one run, not a benchmark): one `arc1_profile_repeatability` call at N=80 took about 70 s and allocated about 70 GiB in total over the call. That total is not held at once: in a separate N=80 run the whole Julia process peaked at about 1.1 GiB. The scripts and logs are not in this tree. Cost varies with the data; expect longer run times on larger data. The result may retain separate rows for disconnected confidence-set segments. A refused or unresolved target has no interval bounds; formation on a single dataset does not establish repeated-sampling coverage.
 
+### Covariates, recoding and refusals in the profile methods
+
+A fixed-effect column that is constant within each animal (sex, cohort, birth year) is recognised as such whatever numbers code it. Such a column does not change which route the residual-variance profile takes. A column that differs between the two records of an animal still uses the general route.
+
+The columns of `X` may be recoded without changing the estimates or the limits. An uncentred polynomial, such as year and year squared, does not need centring by the user. A recoding changes the reported log-likelihood only by the usual restricted-likelihood constant: for `X` replaced by `X * T` it is minus the log of the absolute determinant of `T`. `X` must still have full column rank.
+
+A profile point is refused (`nuisance_unresolved`) when some likelihood evaluation in the nuisance search lies above the best certified optimum by more than 1e-8. A failed optimizer start that stays at or below the best certified value no longer causes a refusal on its own. This holds for `arc1_profile_v1`, `arc1_profile_v2` and `arc1_profile_v3`. `arc1_profile_v4` keeps its own rule when every covariate is constant within animal: there a failed boundary start that comes within 1e-8 of the best certified value is still refused. Refusals remain possible with every method, and a refused target has no limits.
+
+Variance estimates and limits are in the squared units of `y`; heritability and repeatability have no units. The search itself still runs in the units of `y`, so a status can in principle differ between two unit choices for the same data.
+
 ## Full-reselection bootstrap intervals
 
 `arc1_bootstrap_v1` targets the four trait heritabilities from the automatic K0/K1 selector. Every bootstrap sample reruns the complete selector. The user supplies a fixed bootstrap budget `B` and exactly `B` distinct UInt64 seeds; no seed schedule is chosen implicitly.
