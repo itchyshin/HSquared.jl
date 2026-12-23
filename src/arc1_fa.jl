@@ -116,7 +116,7 @@ _Arc1DomainHagerZhang(stats; max_domain_restarts = 32, max_callback_requests = 2
 function _arc1_line_search_wolfe_check!(search::_Arc1DomainHagerZhang, origin,
         direction, requested_initial_step, initial_step, step_cap, domain_restart,
         returned_step, origin_value, origin_slope, trial_value, trial_slope,
-        wolfe, approximate_wolfe)
+        wolfe, approximate_wolfe; capped_decrease = false)
     events = search.stats.observation_events
     events === nothing && return nothing
     baseline = search.stats.search_baseline
@@ -127,11 +127,13 @@ function _arc1_line_search_wolfe_check!(search::_Arc1DomainHagerZhang, origin,
            objective_evaluations = search.stats.objective_evaluations - baseline.objective_evaluations,
            rejected_trials = search.stats.rejected_trials - baseline.rejected_trials,
            domain_restarts = search.stats.domain_restarts - baseline.domain_restarts)
-    accepted = wolfe || approximate_wolfe
+    accepted = wolfe || approximate_wolfe || capped_decrease
     push!(events, (; search_index = search.stats.search_index,
         stage = :line_search_wolfe_check,
-        reason = accepted ? "returned step satisfies a Wolfe condition" :
-                            "returned step satisfies neither Wolfe condition",
+        reason = capped_decrease ?
+            "returned step is the domain-imposed cap and satisfies sufficient decrease" :
+            accepted ? "returned step satisfies a Wolfe condition" :
+                       "returned step satisfies neither Wolfe condition",
         outcome = accepted ? :accepted : :rejected,
         origin = copy(origin), direction = copy(direction),
         requested_initial_step = Float64(requested_initial_step),
@@ -321,13 +323,27 @@ function (search::_Arc1DomainHagerZhang)(df, x, direction, alpha, xnew, phi0, dp
         phi_lim = phi0 + 1e-6 * abs(phi0)
         wolfe = 0.1 * dphi0 >= (value - phi0) / step && slope >= 0.9 * dphi0
         approximate_wolfe = (2 * 0.1 - 1) * dphi0 >= slope >= 0.9 * dphi0 && value <= phi_lim
+        # A domain rejection lowers the step cap. Hager-Zhang then returns the
+        # cap itself whenever the slope there is still steeper than the
+        # curvature condition allows: it wanted a longer step and the domain
+        # forbids one. The curvature condition only guards against steps that
+        # are too short, so at a domain-imposed cap the longest admissible
+        # step with sufficient decrease (the Armijo half of the Wolfe test,
+        # same delta = 0.1) is a valid descent step. The BFGS update skips
+        # itself when the step gives no positive curvature (s'y <= 0), so the
+        # metric stays positive definite.
+        capped_decrease = !(wolfe || approximate_wolfe) && restart > 0 &&
+            isfinite(cap) && step >= cap * (1 - 8eps(Float64)) &&
+            0.1 * dphi0 >= (value - phi0) / step && slope < 0.9 * dphi0
         _arc1_line_search_wolfe_check!(search, original_x, original_direction,
             original_guess, guess, cap, restart, step, phi0, dphi0, value, slope,
-            wolfe, approximate_wolfe)
-        (wolfe || approximate_wolfe) ||
+            wolfe, approximate_wolfe; capped_decrease)
+        (wolfe || approximate_wolfe || capped_decrease) ||
             restore_origin("Hager-Zhang returned a finite step that satisfies neither Wolfe condition")
         if search.stats.observation_events !== nothing
             _arc1_observation!(search.stats, :hager_zhang_terminal,
+                capped_decrease ?
+                "Hager-Zhang returned the domain-imposed step cap with sufficient decrease" :
                 "Hager-Zhang returned a step satisfying an independently checked Wolfe condition";
                 coordinates = original_x .+ step .* original_direction,
                 direction = original_direction, step, value, slope, outcome = :accepted)
@@ -576,13 +592,22 @@ function _arc1_fa_exact_objective_gradient(ctx::_Arc1FASpectralContext, params, 
         hcat(Matrix(Diagonal(sqrt.(ψ))), reshape(λ, 4, 1))
     all(isfinite, Gfactor) || return _arc1_fa_invalid("genetic factor is nonfinite", q)
 
+    # `standardized_objective` is the same objective in standardized trait
+    # units (see `_arc1_fa_coordinates`), accumulated without the constant
+    # (n - p) sum(log s) so that the optimizer does not lose digits to the
+    # units. With s a power of two each product below is exact: the lower
+    # factor of V_i = S V_std S is S L_std, and the Cholesky factor of
+    # C = (I⊗S^-1) C_std (I⊗S^-1) is (I⊗S^-1) times that of C_std.
+    trait_scale = _arc1_fa_trait_scales(ctx)
     Ws = Matrix{Float64}[]
     logdetV = 0.0
+    logdetV_std = 0.0
     for i in 1:ctx.n
         block = _arc1_fa_v1_block_factor(L, Gfactor, ctx.eigenvalues[i])
         block.status == :ok || return _arc1_fa_invalid(block.reason, q)
         push!(Ws, block.inverse)
         logdetV += block.logdet
+        logdetV_std += 2sum(log, diag(block.factor) ./ trait_scale)
     end
 
     nc = 4 * ctx.p
@@ -616,12 +641,14 @@ function _arc1_fa_exact_objective_gradient(ctx::_Arc1FASpectralContext, params, 
     all(isfinite, β) && all(isfinite, Cinv) ||
         return _arc1_fa_invalid("fixed-effect information solve is nonfinite", q)
     raw = 0.5 * (ctx.df * log(2π) + logdetV + logdet(FC))
+    raw_std = 0.5 * (ctx.df * log(2π) + logdetV_std + _arc1_fa_standardized_logdet(FC, trait_scale))
     SG = zeros(Float64, 4, 4)
     SR = zeros(Float64, 4, 4)
     for i in 1:ctx.n
         D, z, W = ctx.design_blocks[i], ctx.response_blocks[i], Ws[i]
         e = z - D * β
         raw += 0.5 * dot(e, W * e)
+        raw_std += 0.5 * dot(e, W * e)
         WD = W * D
         H = W - WD * Cinv * transpose(WD)
         a = W * e
@@ -656,7 +683,132 @@ function _arc1_fa_exact_objective_gradient(ctx::_Arc1FASpectralContext, params, 
     return (; status = :ok, reason = nothing,
             objective, raw_objective = raw, loglik = -raw,
             gradient = grad,
-            fixed_effects = permutedims(reshape(β, 4, ctx.p)))
+            fixed_effects = permutedims(reshape(β, 4, ctx.p)),
+            genetic_score = SG, residual_score = SR,
+            standardized_objective = raw_std / ctx.df)
+end
+
+# log det of the fixed-effect information in standardized trait units, with
+# the summation order of `logdet(::Cholesky)`.
+function _arc1_fa_standardized_logdet(FC::Cholesky, trait_scale)
+    total = 0.0
+    for i in axes(FC.factors, 1)
+        total += log(FC.factors[i, i] * trait_scale[mod1(i, 4)])
+    end
+    return total + total
+end
+
+# Acceptance limits of the ARC1 FA certificate. They are written once here and
+# read by both `_arc1_fa_assess_optimizer_result` and
+# `_arc1_fa_v2_accuracy_check`, so the tested copy is the one that decides.
+const _ARC1_FA_FINAL_GRADIENT_TOL = 1e-6
+const _ARC1_FA_NUMERICAL_GRADIENT_TOL = 5e-6
+const _ARC1_FA_LIKELIHOOD_CERTIFICATE_TOL = 1e-8
+# One-sided optimality limit in natural coordinates (see
+# `_arc1_fa_boundary_check`), in units of the scaled objective per unit of
+# standardized variance.
+const _ARC1_FA_BOUNDARY_TOL = 1e-5
+const _ARC1_FA_ZERO_LOADING_TOL = 1e-3
+const _ARC1_FA_BOUNDARY_RESTART_FRACTION = 0.1
+
+# Trait units for the optimizer. s_j is the phenotypic standard deviation of
+# trait j rounded to a power of two, so multiplying or dividing by it is exact
+# in Float64 and data whose standard deviations lie in [2^-0.5, 2^0.5) are
+# fitted exactly as without it.
+function _arc1_fa_trait_scales(ctx::_Arc1FASpectralContext)
+    n = ctx.n
+    return [begin
+        column = @view ctx.Y[:, j]
+        center = sum(column) / n
+        variance = n > 1 ? sum(abs2, column .- center) / (n - 1) : 0.0
+        scale = isfinite(variance) && variance > 0 ? 2.0^round(log2(variance) / 2) : 1.0
+        isfinite(scale) && scale > 0 ? scale : 1.0
+    end for j in 1:4]
+end
+
+# Optimizer coordinates. The model is not changed: the objective is always
+# evaluated at the original parameters x with the original data and the
+# original uniqueness floor. BFGS, its convergence test and the certificate
+# work in theta, the parameters the same model has after each trait is divided
+# by s_j (G_std = S^-1 G S^-1, R_std = S^-1 R S^-1, S = diag(s)):
+#   loading            lambda_j = s_j * lambda_std_j
+#   log uniqueness     eta_j    = eta_std_j + 2 log s_j   (excess above the floor;
+#                      the standardized floor is 1e-4 / s_j^2)
+#   log Cholesky diag  log L_jj = log L_std_jj + log s_j
+#   Cholesky off-diag  L_ij     = s_i * L_std_ij
+# A shift does not change a gradient or a BFGS step, so theta = x ./ scale is
+# used and `shift` only enters the relative finite-difference step. Both REML
+# log determinants change by a constant under the rescaling,
+#   log|V| = log|V_std| + 2n sum(log s),  log|X'V^-1 X| = log|.|_std - 2p sum(log s),
+# so loglik = loglik_std - (n - p) sum(log s) and, with df = 4(n - p), the
+# scaled objective is objective_std + sum(log s) / 4. That `offset` is removed
+# inside the optimizer so its relative tests do not depend on the units.
+function _arc1_fa_coordinates(ctx::_Arc1FASpectralContext, k)
+    s = _arc1_fa_trait_scales(ctx)
+    q = k == 0 ? 14 : 18
+    ng = k == 0 ? 4 : 8
+    scale = ones(Float64, q)
+    shift = zeros(Float64, q)
+    k == 1 && (scale[1:4] .= s)
+    shift[(ng - 3):ng] .= 2 .* log.(s)
+    idx = ng
+    for j in 1:4, i in j:4
+        idx += 1
+        i == j ? (shift[idx] = log(s[j])) : (scale[idx] = s[i])
+    end
+    return (; trait_scale = s, scale, shift, offset = sum(log, s) / 4)
+end
+
+"""
+One-sided optimality conditions that the gradient in optimizer coordinates
+cannot see. `f` is the scaled objective, `SG = df/dG` and `SR = df/dR`.
+
+1. Uniqueness. `psi_j = floor + exp(eta_j)`, so `df/d(eta_j) = exp(eta_j) * SG_jj`
+   tends to zero as `eta_j -> -Inf` whatever the sign of `SG_jj`. A minimum
+   needs `df/d(psi_j) = SG_jj >= 0` on the floor (and `= 0` inside, which the
+   eta gradient does test). Require `s_j^2 * SG_jj >= -tol`.
+2. Residual. `R = L L'` with log-diagonal `L`. A minimum over `R >= 0` needs
+   `SR` positive semidefinite; the gradient `2 SR L` loses the direction of a
+   vanishing `L_jj`. Require `eigmin(S SR S) >= -tol`.
+3. Zero loadings. `G = lambda lambda' + Psi` gives
+   `f(lambda) - f(0) = lambda' SG lambda + O(|lambda|^4)`; the gradient
+   `2 SG lambda` is zero at `lambda = 0`, which is a saddle when `SG` has a
+   negative eigenvalue. Require `eigmin(S SG S) >= -tol` when every
+   standardized loading is at most `1e-3` in size.
+
+The scores are scaled by the trait variances, so the test does not depend on
+the units of the traits.
+"""
+function _arc1_fa_boundary_check(ctx::_Arc1FASpectralContext, params, k, evaluation;
+                                 tolerance = _ARC1_FA_BOUNDARY_TOL)
+    unavailable(reason) = (; status = :not_evaluated, reason, tolerance,
+        uniqueness_scores = nothing, violated_uniqueness = Int[],
+        residual_score_min_eigenvalue = nothing, zero_loadings = false,
+        genetic_score_min_eigenvalue = nothing)
+    hasproperty(evaluation, :genetic_score) && hasproperty(evaluation, :residual_score) ||
+        return unavailable("objective evaluation carries no covariance scores")
+    s = _arc1_fa_trait_scales(ctx)
+    SG = s .* Matrix{Float64}(evaluation.genetic_score) .* transpose(s)
+    SR = s .* Matrix{Float64}(evaluation.residual_score) .* transpose(s)
+    all(isfinite, SG) && all(isfinite, SR) ||
+        return unavailable("covariance scores are nonfinite")
+    uniqueness_scores = diag(SG)
+    violated = findall(<(-tolerance), uniqueness_scores)
+    residual_min = eigmin(Symmetric(SR))
+    zero_loadings = k == 1 &&
+        maximum(abs, params[1:4] ./ s) <= _ARC1_FA_ZERO_LOADING_TOL
+    genetic_min = eigmin(Symmetric(SG))
+    reason = !isempty(violated) ?
+        "uniqueness $(join(violated, ", ")) rests on its floor while the likelihood still rises when it is raised" :
+        residual_min < -tolerance ?
+        "the residual covariance rests on a singular boundary while the likelihood still rises off it" :
+        zero_loadings && genetic_min < -tolerance ?
+        "the loadings are zero at a saddle point: a nonzero loading raises the likelihood" :
+        nothing
+    return (; status = reason === nothing ? :ok : :failed, reason, tolerance,
+        uniqueness_scores, violated_uniqueness = violated,
+        residual_score_min_eigenvalue = residual_min, zero_loadings,
+        genetic_score_min_eigenvalue = genetic_min)
 end
 
 _arc1_fa_policy_objective_gradient(ctx, params, k, policy) =
@@ -676,7 +828,7 @@ function _arc1_fa_central_difference_failed_sides(parameter, relative_scale,
 end
 
 function _arc1_fa_assess_optimizer_result(raw_result, ctx::_Arc1FASpectralContext, k;
-                                          final_gradient_tol = 1e-6,
+                                          final_gradient_tol = _ARC1_FA_FINAL_GRADIENT_TOL,
                                           evaluation_callback = nothing,
                                           optimizer_policy = "arc1_v1")
     phat = try
@@ -691,24 +843,38 @@ function _arc1_fa_assess_optimizer_result(raw_result, ctx::_Arc1FASpectralContex
     optimizer_status = try string(raw_result.optimizer_status) catch; "unknown" end
     final = _arc1_fa_policy_objective_gradient(ctx, phat, k, optimizer_policy)
     evaluation_callback === nothing || evaluation_callback(copy(phat), final)
-    final_norm = final.status == :ok ? norm(final.gradient, Inf) : Inf
+    # Gradient norms and finite differences are taken in optimizer coordinates
+    # (see `_arc1_fa_coordinates`), so the limits do not depend on trait units.
+    coordinates = length(phat) == (k == 0 ? 14 : 18) ? _arc1_fa_coordinates(ctx, k) : nothing
+    final_norm = final.status == :ok ?
+        norm(coordinates === nothing ? final.gradient : coordinates.scale .* final.gradient, Inf) : Inf
     # Independent central differences of the cached objective provide a
     # numerical check of the analytic gradient at two step sizes. This is
     # cheap relative to fitting because each evaluation only visits n 4×4
     # blocks. A parameter is never omitted from either sweep.
     fd = final.status == :ok ? _arc1_fa_central_gradient_sweep(ctx, phat, k;
-         evaluation_callback, optimizer_policy) :
+         evaluation_callback, optimizer_policy,
+         coordinate_scale = coordinates === nothing ? nothing : coordinates.scale,
+         coordinate_shift = coordinates === nothing ? nothing : coordinates.shift) :
          (; status = :not_evaluated, reason = final.reason,
             gradients = (Float64[], Float64[]), norms = (Inf, Inf),
             discrepancies = (Inf, Inf), steps = (1e-4, 1e-5), failed_sides = Any[])
     numerical_ok = fd.status == :ok &&
-                   maximum(fd.norms) <= 5e-6 && maximum(fd.discrepancies) <= 5e-6
+                   maximum(fd.norms) <= _ARC1_FA_NUMERICAL_GRADIENT_TOL &&
+                   maximum(fd.discrepancies) <= _ARC1_FA_NUMERICAL_GRADIENT_TOL
     certificate = optimizer_policy == "arc1_v2" && final.status == :ok ?
         _arc1_fa_v2_certify(ctx.Y, ctx.X, ctx.B, phat, k, final.loglik) : nothing
     certificate_ok = certificate === nothing || certificate.status == :ok
+    boundary = final.status == :ok ? _arc1_fa_boundary_check(ctx, phat, k, final) :
+        (; status = :not_evaluated, reason = final.reason, tolerance = _ARC1_FA_BOUNDARY_TOL,
+           uniqueness_scores = nothing, violated_uniqueness = Int[],
+           residual_score_min_eigenvalue = nothing, zero_loadings = false,
+           genetic_score_min_eigenvalue = nothing)
+    boundary_ok = boundary.status != :failed
+    gradient_ok = isfinite(final_norm) && final_norm <= final_gradient_tol
     accepted = final.status == :ok && isfinite(final.objective) &&
-               optimizer_converged && line_search_success && isfinite(final_norm) && final_norm <= final_gradient_tol &&
-               numerical_ok && certificate_ok
+               optimizer_converged && line_search_success && gradient_ok &&
+               numerical_ok && certificate_ok && boundary_ok
     status = accepted ? :converged : final.status != :ok ? :failed :
              !line_search_success ? :line_search_failed :
              fd.status != :ok || !numerical_ok || !certificate_ok ? :numerical_gradient_failure : :not_converged
@@ -718,11 +884,13 @@ function _arc1_fa_assess_optimizer_result(raw_result, ctx::_Arc1FASpectralContex
              fd.status != :ok ? fd.reason : !numerical_ok ? "central-difference gradient check failed" :
              !certificate_ok ? certificate.reason :
              !optimizer_converged ? "optimizer did not converge" :
-             "final scaled-gradient infinity norm exceeds $(final_gradient_tol)"
+             !gradient_ok ? "final scaled-gradient infinity norm exceeds $(final_gradient_tol)" :
+             boundary.reason
     assessment_status = accepted ? :accepted : final.status != :ok ? :objective_or_gradient_failure :
         !line_search_success ? :line_search_failure :
         fd.status != :ok || !numerical_ok || !certificate_ok ? :numerical_gradient_failure :
-        !optimizer_converged ? :optimizer_unconverged : :final_gradient_failure
+        !optimizer_converged ? :optimizer_unconverged :
+        !gradient_ok ? :final_gradient_failure : :boundary_optimality_failure
     result = (; status, reason, accepted, phat,
             objective = final.status == :ok ? final.objective : Inf,
             raw_objective = final.status == :ok ? final.raw_objective : Inf,
@@ -739,7 +907,10 @@ function _arc1_fa_assess_optimizer_result(raw_result, ctx::_Arc1FASpectralContex
             numerical_gradient_inf_norms = fd.norms,
             numerical_gradient_discrepancies = fd.discrepancies,
             numerical_gradient_failed_sides = fd.failed_sides,
-            numerical_gradient_tolerance = 5e-6,
+            numerical_gradient_tolerance = _ARC1_FA_NUMERICAL_GRADIENT_TOL,
+            boundary_check = boundary,
+            optimizer_coordinate_scale = coordinates === nothing ? nothing : coordinates.scale,
+            trait_scale = coordinates === nothing ? nothing : coordinates.trait_scale,
             fixed_effects = final.status == :ok ? final.fixed_effects : nothing)
     optimizer_policy == "arc1_v2" || return result
     return merge(result, (; optimizer_policy, optimizer_policy_version = 2,
@@ -755,8 +926,17 @@ end
 function _arc1_fa_central_gradient_sweep(ctx::_Arc1FASpectralContext, params, k;
                                          evaluation_callback = nothing,
                                          optimizer_policy = "arc1_v1",
-                                         objective_evaluator = nothing)
+                                         objective_evaluator = nothing,
+                                         coordinate_scale = nothing,
+                                         coordinate_shift = nothing)
     p0 = Float64.(params)
+    # With a coordinate scale the differences are taken in optimizer
+    # coordinates theta = (p - shift) ./ scale: the step is relative to theta,
+    # and both the difference quotient and the analytic gradient are d/dtheta.
+    unit = coordinate_scale === nothing ? ones(Float64, length(p0)) : Float64.(coordinate_scale)
+    origin = coordinate_shift === nothing ? zeros(Float64, length(p0)) : Float64.(coordinate_shift)
+    value(out) = coordinate_scale !== nothing && hasproperty(out, :standardized_objective) ?
+        out.standardized_objective : out.objective
     evaluate = objective_evaluator === nothing ?
         (parameters -> _arc1_fa_policy_objective_gradient(ctx, parameters, k, optimizer_policy)) :
         (parameters -> objective_evaluator(ctx, parameters, k, optimizer_policy))
@@ -772,10 +952,10 @@ function _arc1_fa_central_gradient_sweep(ctx::_Arc1FASpectralContext, params, k;
     for scale in steps
         fd = similar(p0)
         for j in eachindex(p0)
-            h = scale * max(1.0, abs(p0[j]))
+            h = scale * max(1.0, abs((p0[j] - origin[j]) / unit[j]))
             plus, minus = copy(p0), copy(p0)
-            plus[j] += h
-            minus[j] -= h
+            plus[j] += h * unit[j]
+            minus[j] -= h * unit[j]
             fp = evaluate(plus)
             evaluation_callback === nothing || evaluation_callback(copy(plus), fp)
             fm = evaluate(minus)
@@ -787,11 +967,11 @@ function _arc1_fa_central_gradient_sweep(ctx::_Arc1FASpectralContext, params, k;
                     gradients = (Float64[], Float64[]), norms = (Inf, Inf),
                     discrepancies = (Inf, Inf), steps, failed_sides)
             end
-            fd[j] = (fp.objective - fm.objective) / (2h)
+            fd[j] = (value(fp) - value(fm)) / (2h)
         end
         push!(gradients, fd)
         push!(norms, norm(fd, Inf))
-        push!(discrepancies, norm(fd - base.gradient, Inf))
+        push!(discrepancies, norm(fd - unit .* base.gradient, Inf))
     end
     return (; status = :ok, reason = nothing,
             gradients = (gradients[1], gradients[2]),
@@ -862,7 +1042,8 @@ end
 
 function _arc1_fa_bfgs(ctx::_Arc1FASpectralContext, params0, k;
                        iterations = 2_000, optimizer_tol = 1e-8,
-                       final_gradient_tol = 1e-6, evaluation_callback = nothing,
+                       final_gradient_tol = _ARC1_FA_FINAL_GRADIENT_TOL,
+                       evaluation_callback = nothing,
                        observation_events = nothing, optimizer_state_events = nothing,
                        optimizer_policy = "arc1_v1", optimizer_runner = nothing,
                        identity_search_runner = nothing, objective_evaluator = nothing,
@@ -893,13 +1074,27 @@ function _arc1_fa_bfgs(ctx::_Arc1FASpectralContext, params0, k;
         (; algorithm = :bfgs_hager_zhang, status = :failed,
            accepted = false, final_status = initial.status, reason = initial.reason))
 
-    last_x = copy(Float64.(params0))
-    last_value = initial
+    # Optim works in optimizer coordinates theta = x ./ scale (see
+    # `_arc1_fa_coordinates`); the objective and `evaluation_callback` always
+    # receive the original parameters x. `scale` holds powers of two, so both
+    # directions of the map are exact. Line-search and optimizer-state events
+    # and the recovery records are in optimizer coordinates; multiply by
+    # `optimizer_coordinate_scale` to read them as parameters.
+    coordinates = _arc1_fa_coordinates(ctx, k)
+    scale = coordinates.scale
+    in_optimizer_coordinates(out) = merge(out,
+        (; objective = hasproperty(out, :standardized_objective) ? out.standardized_objective :
+               out.objective - coordinates.offset,
+           gradient = scale .* out.gradient))
+    last_x = Float64.(params0) ./ scale
+    last_value = in_optimizer_coordinates(initial)
     function evaluate(x)
         if !isequal(x, last_x)
             last_x .= x
             line_search_stats.objective_evaluations += 1
-            last_value = objective_gradient(x)
+            parameters = scale .* Float64.(x)
+            original_value = objective_gradient(parameters)
+            last_value = in_optimizer_coordinates(original_value)
             if last_value.status != :ok
                 context = line_search_stats.diagnostic_context
                 slope = context === nothing || !all(isfinite, last_value.gradient) ? nothing :
@@ -908,7 +1103,7 @@ function _arc1_fa_bfgs(ctx::_Arc1FASpectralContext, params0, k;
                     last_value.reason; coordinates = Float64.(x),
                     value = last_value.objective, slope, outcome = last_value.status)
             end
-            evaluation_callback === nothing || evaluation_callback(copy(Float64.(x)), last_value)
+            evaluation_callback === nothing || evaluation_callback(parameters, original_value)
         end
         last_value
     end
@@ -946,7 +1141,7 @@ function _arc1_fa_bfgs(ctx::_Arc1FASpectralContext, params0, k;
             terminal_reason = line_search_stats.terminal_reason,
             trace = optimizer_state_events === nothing ? nothing : Optim.trace(runner_result))
     end
-    first_run = run_bfgs(Float64.(params0), iterations)
+    first_run = run_bfgs(Float64.(params0) ./ scale, iterations)
     runs = Any[(; stage = :original, iterations = first_run.iterations,
         line_search_success = first_run.line_search_success,
         terminal_reason = first_run.terminal_reason, status = first_run.status)]
@@ -1057,6 +1252,48 @@ function _arc1_fa_bfgs(ctx::_Arc1FASpectralContext, params0, k;
         end
     end
 
+    # A uniqueness can stop on its floor while the likelihood still rises when
+    # it is raised (`_arc1_fa_boundary_check`, condition 1): the gradient in
+    # eta is then zero for the wrong reason. Move each such uniqueness once to
+    # the interior, a tenth of the trait's variance scale above the floor, and
+    # continue with a fresh BFGS run inside the same iteration budget. The
+    # final assessment rejects the fit if the condition still fails.
+    recovered_run = final_run
+    boundary_restart = (; attempted = false, uniqueness = Int[], origin = nothing,
+        start = nothing, iterations = 0, status = nothing, trace_offset = 0, trace = nothing)
+    if final_run.converged && final_run.line_search_success && accepted_iterations < iterations
+        stuck_at = Float64.(final_run.minimizer)
+        stuck_value = evaluate(stuck_at)
+        # Only a point the gradient test would pass can be a false optimum.
+        stuck = stuck_value.status == :ok &&
+                norm(stuck_value.gradient, Inf) <= final_gradient_tol ?
+            _arc1_fa_boundary_check(ctx, scale .* stuck_at, k, stuck_value).violated_uniqueness : Int[]
+        if !isempty(stuck)
+            restart = copy(stuck_at)
+            first_eta = k == 0 ? 0 : 4
+            for j in stuck
+                restart[first_eta + j] = max(restart[first_eta + j],
+                    log(_ARC1_FA_BOUNDARY_RESTART_FRACTION * coordinates.trait_scale[j]^2))
+            end
+            if evaluate(restart).status == :ok
+                line_search_stats.terminal_reason = nothing
+                remaining = iterations - accepted_iterations
+                rerun = run_bfgs(restart, remaining)
+                boundary_restart = (; attempted = true, uniqueness = stuck, origin = stuck_at,
+                    start = restart, iterations = Int(rerun.iterations), status = rerun.status,
+                    trace_offset = accepted_iterations, trace = rerun.trace)
+                accepted_iterations += Int(rerun.iterations)
+                final_run = rerun
+                push!(runs, (; stage = :boundary_restart, iterations = rerun.iterations,
+                    line_search_success = rerun.line_search_success,
+                    terminal_reason = rerun.terminal_reason, status = rerun.status,
+                    iteration_budget = remaining))
+            else
+                evaluate(stuck_at)
+            end
+        end
+    end
+
     if optimizer_state_events !== nothing
         first_run.trace === nothing || append!(optimizer_state_events,
             _arc1_bfgs_trace_events(first_run.trace))
@@ -1073,15 +1310,20 @@ function _arc1_fa_bfgs(ctx::_Arc1FASpectralContext, params0, k;
                 curvature = NaN, reset_before_search = true,
                 update = :identity_metric_restart, reconstruction = :not_applicable))
         end
-        if recovery.continuation !== nothing && final_run.trace !== nothing
+        if recovery.continuation !== nothing && recovered_run.trace !== nothing
             offset = first_run.iterations + 1
-            continuation_events = _arc1_bfgs_trace_events(final_run.trace)
+            continuation_events = _arc1_bfgs_trace_events(recovered_run.trace)
             append!(optimizer_state_events, [merge(event, (; iteration = event.iteration + offset))
                 for event in continuation_events])
         end
+        if boundary_restart.trace !== nothing
+            append!(optimizer_state_events,
+                [merge(event, (; iteration = event.iteration + boundary_restart.trace_offset))
+                 for event in _arc1_bfgs_trace_events(boundary_restart.trace)])
+        end
     end
     line_search_success = final_run.line_search_success
-    raw = (; phat = final_run.minimizer,
+    raw = (; phat = scale .* Float64.(final_run.minimizer),
            optimizer_converged = final_run.converged,
            line_search_success,
            iterations = accepted_iterations,
@@ -1099,5 +1341,9 @@ function _arc1_fa_bfgs(ctx::_Arc1FASpectralContext, params0, k;
         :numerical_gradient_failure : assessed.final_status == :ok ? :not_converged : :failed
     return merge(assessed, (; status, algorithm = :bfgs_hager_zhang,
         line_search_stats = raw.line_search_stats,
-        line_search_recovery = recovery))
+        line_search_recovery = recovery,
+        boundary_restart = (; attempted = boundary_restart.attempted,
+            uniqueness = boundary_restart.uniqueness, origin = boundary_restart.origin,
+            start = boundary_restart.start, iterations = boundary_restart.iterations,
+            status = boundary_restart.status)))
 end

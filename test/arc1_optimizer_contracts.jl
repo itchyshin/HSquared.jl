@@ -600,15 +600,22 @@ end
         @test last(state_events).iteration == 3
         accepted_search = only(filter(event -> event.stage == :line_search_wolfe_check &&
             event.outcome == :accepted, observations))
-        origin_gradient = HSquared._arc1_fa_policy_objective_gradient(
-            ctx, accepted_search.origin, 1, "arc1_v1").gradient
+        # The optimizer now works in coordinates theta = x ./ cs, scaled by
+        # each trait's standard deviation, so the line-search and identity
+        # records are in theta and the identity metric is steepest descent in
+        # theta. The earlier assertions took the recorded units as the metric,
+        # which is the unit dependence the 2026-12-23 review reported; one
+        # trait of this fixture has scale 0.5.
+        cs = recovered.optimizer_coordinate_scale
+        theta_gradient(theta) = cs .* HSquared._arc1_fa_policy_objective_gradient(
+            ctx, cs .* theta, 1, "arc1_v1").gradient
+        origin_gradient = theta_gradient(accepted_search.origin)
         @test accepted_search.direction ≈ -origin_gradient
         @test accepted_search.requested_initial_step == 1.0
         recovery_identity = recovered.line_search_recovery.identity
-        @test recovered.phat != recovery_identity.endpoint
+        @test recovered.phat != cs .* recovery_identity.endpoint
         @test any(x -> x == recovered.phat, observed_callback_points)
-        endpoint_gradient = HSquared._arc1_fa_policy_objective_gradient(
-            ctx, recovery_identity.endpoint, 1, "arc1_v1").gradient
+        endpoint_gradient = theta_gradient(recovery_identity.endpoint)
         @test recovery_identity.origin_gradient ≈ origin_gradient
         @test recovery_identity.endpoint_gradient ≈ endpoint_gradient
         @test recovery_identity.endpoint - recovery_identity.origin ≈
@@ -667,7 +674,10 @@ end
         @test refused_calls[] == 1
         @test !failed.line_search_recovery.identity.accepted
         @test failed.phat == p
-        rejected_index = findlast(==(rejected_coordinates[]), callback_points)
+        # The identity search seam sees optimizer coordinates; the evaluation
+        # callback reports recorded units.
+        rejected_index = findlast(==(failed.optimizer_coordinate_scale .* rejected_coordinates[]),
+            callback_points)
         restored_index = findnext(==(p), callback_points, rejected_index + 1)
         @test rejected_index !== nothing
         @test restored_index !== nothing
@@ -775,8 +785,9 @@ end
             observation_events = integration_events)
         @test integrated_refusal.line_search_recovery.attempted
         @test !integrated_refusal.line_search_recovery.identity.accepted
-        @test integrated_refusal.line_search_recovery.identity.origin == valid_origin
-        @test integrated_refusal.line_search_recovery.identity.endpoint == valid_origin
+        # Identity records are in optimizer coordinates (recorded units ./ cs).
+        @test integrated_refusal.line_search_recovery.identity.origin == valid_origin ./ cs
+        @test integrated_refusal.line_search_recovery.identity.endpoint == valid_origin ./ cs
         @test integrated_refusal.phat == valid_origin
         @test !integrated_refusal.line_search_success
         @test length(integrated_refusal.line_search_stats.optimizer_runs) == 2
@@ -830,10 +841,10 @@ end
         @test moved_then_refused.line_search_terminal_reason == continuation_reason
         @test moved_then_refused.iterations == 3 # original refusal + identity + continuation refusal
         @test length(moved_then_refused.line_search_stats.optimizer_runs) == 3
-        @test moved_then_refused.phat == accepted_identity.endpoint
-        continuation_trial = trials_by_run[2]
+        @test moved_then_refused.phat == cs .* accepted_identity.endpoint
+        continuation_trial = cs .* trials_by_run[2]
         trial_index = findlast(==(continuation_trial), continuation_callbacks)
-        restored_index = findnext(==(accepted_identity.endpoint), continuation_callbacks,
+        restored_index = findnext(==(cs .* accepted_identity.endpoint), continuation_callbacks,
             trial_index + 1)
         @test trial_index !== nothing
         @test restored_index !== nothing
@@ -1084,28 +1095,28 @@ end
         @test value0 == 0.0
         @test gradient0 == [-1.0]
 
-        # A finite Hager-Zhang return that satisfies neither Wolfe condition
-        # must preserve the rejected trial witness and restore the origin.
+        # A finite Hager-Zhang return at a cap that a domain rejection imposed,
+        # with sufficient decrease and the slope still steep. This block used to
+        # require a refusal here ("satisfies neither Wolfe condition") and a
+        # restored origin; that refusal is the defect the 2026-12-23 review
+        # reported (usable progress thrown away), so the step is now accepted.
         finite_return_events = Any[]
         finite_return = _arc1_direct_linesearch(x -> x > 0.75 ? Inf : -x, x -> -1.0;
             observation_events = finite_return_events)
-        @test finite_return.error isa HSquared.Optim.LineSearches.LineSearchException
-        @test occursin("finite step that satisfies neither Wolfe condition",
-                       sprint(showerror, finite_return.error))
-        @test finite_return.xnew == [0.0]
-        # Inspect the raw OnceDifferentiable caches before a test-side refresh
-        # can hide a failed restoration. Both callbacks should have run at the
-        # origin after the rejected trial.
-        @test finite_return.df.x_f == [0.0]
-        @test finite_return.df.x_df == [0.0]
-        @test finite_return.df.F == 0.0
+        @test finite_return.error === nothing
+        @test finite_return.value == (0.5, -0.5)
+        @test finite_return.xnew == [0.5]
+        # The differentiated caches sit at the accepted point.
+        @test finite_return.df.x_f == [0.5]
+        @test finite_return.df.x_df == [0.5]
+        @test finite_return.df.F == -0.5
         @test finite_return.df.DF == [-1.0]
         wolfe_checks = filter(event -> event.stage == :line_search_wolfe_check,
                               finite_return_events)
         @test length(wolfe_checks) == 1
         if length(wolfe_checks) == 1
             check = only(wolfe_checks)
-            @test check.outcome == :rejected
+            @test check.outcome == :accepted
             @test check.origin == [0.0]
             @test check.direction == [1.0]
             @test check.requested_initial_step == 1.0
@@ -1541,7 +1552,12 @@ end
         @test unaccepted.status == :failed
         @test unaccepted.finite_objective === true
         @test unaccepted.finite_estimates === true
-        @test unaccepted.loglik > result.candidate_summary[1].loglik
+        # The row's likelihood is in `reevaluated_loglik`: this start now
+        # reaches the K0 optimum of the fixture, whose residual covariance is
+        # so close to singular that its rounded form fails `isposdef`, so the
+        # row is refused before `loglik` is set. The guard above reads the
+        # recomputed value.
+        @test unaccepted.reevaluated_loglik > result.candidate_summary[1].loglik
     end
 
     @testset "best later K0 start anchors all derived K1 starts" begin
