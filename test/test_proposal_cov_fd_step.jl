@@ -268,7 +268,7 @@ end
     ex = _exact_mv_se_t(Y, X, Z, A, G, R)
     se = multivariate_covariance_standard_errors(fit, Y, X, Z, Ainv)
     for (i, j) in [(2, 1), (3, 1), (3, 2)]
-        @test se.genetic_covariance[i, j] ≈ ex.g[i, j] rtol = 1e-3
+        @test se.genetic_covariance[i, j] ≈ ex.g[i, j] rtol = 1e-4
     end
-    @test se.heritability ≈ ex.h rtol = 1e-3
+    @test se.heritability ≈ ex.h rtol = 1e-4
 end
