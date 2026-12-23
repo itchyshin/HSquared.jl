@@ -105,6 +105,14 @@ function arc1_profile_repeatability(y::AbstractVector, X::AbstractMatrix,
     materialized = raw_candidate === nothing ?
         (; fit=nothing, candidate=nothing, status=:unavailable, reason=nothing) :
         _arc1_materialize_point_fit(y, X, Z, Ainv, raw_candidate)
+    return _arc1_interface_profile_result(result, materialized, method_version)
+end
+
+# Attach the interface fields to a raw profile result, given the outcome of
+# re-evaluating its point (`materialized`). Kept separate from the fit so the
+# failed re-evaluation path can be exercised without refitting.
+function _arc1_interface_profile_result(result, materialized, method_version)
+    status = result.point_fit_status
     reference = materialized.fit
     point_identity = hasproperty(result, :point_identity) ? result.point_identity : nothing
     if status in (:ok, :va_vpe_not_identified) && reference === nothing
