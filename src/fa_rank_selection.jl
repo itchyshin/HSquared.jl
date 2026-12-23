@@ -14,12 +14,32 @@ const _ARC1_FA_FLOOR_VARIANCE_RATIO_MAX = 1e-3
 # fraction of the trait's phenotypic variance (1e-6 squared units at unit variance).
 const _ARC1_FA_NEAR_FLOOR_FRACTION = 1e-6
 
-function _arc1_fa_unit_refusal(phen, traits)
-    ratios = FA_UNIQUENESS_FLOOR ./ phen
+# Sample variance of each trait in its recorded units, with no fallback: a
+# constant column gives exactly zero (or rounding dust far below the limit).
+function _arc1_fa_recorded_variances(Y)
+    n = size(Y, 1)
+    return [begin
+        column = @view Y[:, j]
+        sum(abs2, column .- sum(column) / n) / (n - 1)
+    end for j in axes(Y, 2)]
+end
+
+function _arc1_fa_unit_refusal(variances, traits)
+    # A constant trait has no variance to split: the likelihood can only put
+    # its genetic variance on the floor and its residual variance at zero,
+    # which reads as heritability 1. It is the limit of the small-unit case
+    # below (floor / variance = Inf) and is refused first, by name.
+    constant = findfirst(v -> !(isfinite(v) && v > 0), variances)
+    constant === nothing ||
+        return "trait $(repr(traits[constant])) is constant or has no finite variance " *
+            "(phenotypic variance $(variances[constant])); it carries no information about " *
+            "genetic or residual variance, so no heritability can be estimated for it. " *
+            "Remove the trait or correct the column before fitting"
+    ratios = FA_UNIQUENESS_FLOOR ./ variances
     j = argmax(ratios)
     ratios[j] > _ARC1_FA_FLOOR_VARIANCE_RATIO_MAX || return nothing
-    factor = 10.0^ceil(log10(1 / sqrt(phen[j])))
-    return "trait $(repr(traits[j])) has phenotypic variance $(phen[j]) in its recorded units squared; " *
+    factor = 10.0^ceil(log10(1 / sqrt(variances[j])))
+    return "trait $(repr(traits[j])) has phenotypic variance $(variances[j]) in its recorded units squared; " *
         "the fixed uniqueness floor $(FA_UNIQUENESS_FLOOR) is in the same squared units and is " *
         "$(round(ratios[j]; sigdigits = 3)) of that variance, above the limit $(_ARC1_FA_FLOOR_VARIANCE_RATIO_MAX), " *
         "so the floor would decide this trait's genetic variance and heritability. " *
@@ -882,14 +902,6 @@ function _arc1_select_fa_rank(Y, X, Z, pedigree::Pedigree;
         return _arc1_result_with_policy(base, attempts, fixed_rank, false;
             optimizer_policy, actual_policy = actual_policy[])
     end
-    unit_refusal = _arc1_fa_unit_refusal(ctx.phen, ctx.traits)
-    if unit_refusal !== nothing
-        candidates = NamedTuple[_fa_rank_candidate(k; status = :unsupported_input,
-            reason = unit_refusal) for k in 0:1]
-        base = publish(selection_status = :unsupported_input, reason = unit_refusal)
-        return _arc1_result_with_policy(base, attempts, fixed_rank, false;
-            optimizer_policy, actual_policy = actual_policy[])
-    end
     B = ctx.Z * ctx.A * transpose(ctx.Z)
     spectral = try
         _arc1_fa_spectral_context(ctx.Y, ctx.X, B)
@@ -949,6 +961,19 @@ function _arc1_select_fa_rank(Y, X, Z, pedigree::Pedigree;
             status = :unattempted, reason = "awaiting eligible K0 estimate"),
             (; attempted = false, schedule_index = offset + 2,
                k0_anchor_start_id = nothing)))
+    end
+    # The unit refusal is published with the design and relationship
+    # fingerprints and the full declared schedule (no start run), so a caller
+    # that checks provenance, such as the bootstrap, reads it as a refusal of
+    # this data and not as a result from a different design.
+    unit_refusal = _arc1_fa_unit_refusal(_arc1_fa_recorded_variances(ctx.Y), ctx.traits)
+    if unit_refusal !== nothing
+        candidates = NamedTuple[_fa_rank_candidate(k; status = :unsupported_input,
+            reason = unit_refusal) for k in 0:1]
+        optimizer_policy == "arc1_v2" && (actual_policy[] = optimizer_policy)
+        base = publish_context(selection_status = :unsupported_input, reason = unit_refusal)
+        return _arc1_result_with_policy(base, attempts, fixed_rank, false;
+            optimizer_policy, actual_policy = actual_policy[])
     end
     function runstart(k, name, params0; start_metadata = NamedTuple())
         rowidx = findfirst(a -> a.rank == k && a.start_id == name && !a.attempted, attempts)
