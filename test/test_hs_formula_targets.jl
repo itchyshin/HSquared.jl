@@ -1,7 +1,7 @@
 # The targets that test_hs_end_to_end.jl does not reach, from R's formula text to the result.
 # The data table is rebuilt from the payload R saved, so no answer here comes from Julia.
 using HSquared, JSON3, LinearAlgebra, SparseArrays, Test
-isdefined(@__MODULE__, :check_case) || include(joinpath(@__DIR__, "test_hs_route.jl"))
+include("hs_route_helpers.jl")
 
 const FORMULA_TARGETS = ("genomic", "snp_blup", "relmat", "precision", "single_step", "henderson_mme",
                          "metafounder", "single_step_construct", "metafounder_single_step")

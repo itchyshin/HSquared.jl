@@ -39,7 +39,7 @@ include("test_issue_275_mixedmodels_surface.jl")
 # The R-like API, each file in its own module so its helpers stay out of the tests below.
 for file in ("test_r_oracle_files", "test_parity_spec", "test_hs_formula", "test_hs_gwas",
              "test_hs_results", "test_hs_route", "test_hs_frontend",
-             "test_hs_end_to_end")
+             "test_hs_end_to_end", "test_hs_formula_targets")
     sandbox = Module(Symbol(file))
     Core.eval(sandbox, :(include(path) = Base.include($sandbox, path)))
     Core.eval(sandbox, :(using HSquared, Test, LinearAlgebra, SparseArrays, Random, Statistics))

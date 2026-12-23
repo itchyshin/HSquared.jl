@@ -13,7 +13,7 @@ const _VALIDATION_STATUS_DATA_RAW = (
         "R-like formula interface: hsquared(), result functions and gwas()",
         "Phase 1",
         "partial",
-        "`hsquared(@hs(...), data)` and `hs\"...\"` read R's formula grammar, build the model specification, choose the engine target and return R's result list. Saved R answers at hsquared commit 0df2ffd1 are compared in the tests: 62 model specifications, 31 fits from formula to results, and cases for each of R's 21 targets and its default route; a missing answer file fails. Deliberate faults (for example Z scaled by 1 + 1e-5) are caught.",
+        "`hsquared(@hs(...), data)` and `hs\"...\"` read R's formula grammar, build the model specification, choose the engine target and return R's result list. Saved R answers at hsquared commit 0df2ffd1 are compared in the tests: 62 model specifications, 30 fits and one refusal from formula to results, the other nine targets from formula to result, and engine-call cases for each of R's 21 targets and its default route; a missing answer file fails. Deliberate faults (for example Z scaled by 1 + 1e-5) are caught.",
         "a converged factor-analytic comparison (every compared fit stopped unconverged), use on real data sets by people other than the authors, and formula functions beyond the supported set",
         "Experimental user interface. R runs most of its models through this same engine, so agreement checks the interface and is not independent evidence for any estimator. Each model keeps the status of its own engine row; nothing is promoted and `public_covered_count` stays 7.",
     ),
