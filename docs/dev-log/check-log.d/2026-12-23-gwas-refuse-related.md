@@ -11,12 +11,14 @@ Targeted test files only, Julia 1.10.12, Linux (Totoro). The full suite was not 
 | Check | Command | Result |
 | :--- | :--- | :--- |
 | New tests on the old code | `test/test_hs_gwas.jl` | the refusal, message and printed-text tests failed; the allowed cases passed |
-| `test_hs_gwas.jl` on the new code | the same | 947 pass, 9 fail; the 9 compare with R answers not yet regenerated |
-| `test_hs_data_print.jl` | the same way | 804 pass, 14 fail; all are saved R printed text not yet regenerated |
+| `test_hs_gwas.jl` on the new code | the same | 1126 pass, with the regenerated R answers |
+| `test_hs_data_print.jl` | the same way | 822 pass, with the regenerated R answers |
+| `test_r_oracle_files.jl`, `test_issue_438_marker_scan_sigma_e2.jl`, `test_genomic_summary_contracts.jl`, `test_status_row_types.jl` | the same way | all pass |
+| The check in R and in Julia on 1,500 random small pedigrees | R's messages against Julia's | 0 differ (866 allowed, 90 refused for repeated records, 544 for relatives) |
 | `test_hs_end_to_end.jl`, `test_api_docstrings.jl`, `test_genomic_doc_bindings.jl` | the same way | all pass |
 | Time of the check, 100,000 to 150,000 animals | `@elapsed` on the check alone | 0.2 s or less on five pedigree shapes |
 
-`tools/r_oracle/gwas_cases.R` was edited and parses; it was not run. The outcomes of its new cases were checked in Julia from the saved inputs.
+`tools/r_oracle/gwas_cases.R` and then `tools/r_oracle/data_print.R` were run against R commit `9d756d48`. Compared with the files on `main`, 64 of the 77 old `gwas` cases are identical, 8 genome-wide cases changed as intended, and 5 differ only in the folder names, line numbers and compiler-made names of a Julia stack trace. All calibration, p-value adjustment, plot and table cases are identical. Seven cases are new.
 
 ## What was wrong
 

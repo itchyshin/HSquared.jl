@@ -15,6 +15,9 @@ See `docs/dev-log/check-log.d/2026-12-23-gwas-refuse-related.md`.
 ## Tests of the tests
 The new tests failed on the old code; the cases that must stay allowed passed there. Two existing tests used this option on related animals with repeated records. They now use 12 unrelated animals with one record each and check the same things.
 
+## Saved R answers
+`gwas_cases.json` and `data_print.json` were written again from R commit `9d756d48`. Apart from the genome-wide cases meant to change, every saved result and refusal is the same. Five saved Julia stack traces differ only in folder names, line numbers and compiler-made function names. `data_print.json` also gains the plain `single` table of the repeatability fit, which was already in `gwas_cases.json`. No file in `fit/`, `design/` or `route/` holds the changed text, so none was rewritten.
+
 ## Review
 None yet by a separate reviewer.
 
@@ -24,7 +27,6 @@ None added. One claim is narrowed.
 ## Known limitations
 - Relatives missing from the pedigree are not detected. There is still no genome-wide calibration for related animals or repeated records.
 - The message points to `method = "mixed"`. That method refuses a fit with a `permanent` or other extra variance, which is the usual model for repeated records, so such a user needs an animal-only fit first. The mixed scan was not run in the simulation on repeated records or at estimated variances.
-- The saved R answers (`gwas_cases.json`, `data_print.json`) have to be written again; until then the tests that read them fail.
 
 ## Next actions
-Regenerate `gwas_cases.json` with `tools/r_oracle/gwas_cases.R`, then `data_print.json` with `tools/r_oracle/data_print.R`, and run the full suite.
+Run the full suite, and merge together with the R half.
