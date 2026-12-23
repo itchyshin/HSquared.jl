@@ -72,9 +72,7 @@ end
 
 # ---- comparison -----------------------------------------------------------------------------
 function tol_for(path::String)
-    occursin("heritability_se", path) || occursin(r"variance_component_se", path) && return SE_LIMIT[]
-    occursin("permanent_proportion_se", path) && return SE_LIMIT[]
-    occursin("heritability_interval", path) && return SE_LIMIT[]
+    occursin(r"heritability_se|variance_component_se|permanent_proportion_se|heritability_interval", path) && return SE_LIMIT[]
     occursin("plot_data", path) && return TOL_SE
     occursin("loglik", path) && return TOL_LOGLIK
     occursin("heritability.estimate", path) && return TOL_H2
