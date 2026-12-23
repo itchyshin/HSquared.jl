@@ -1,0 +1,30 @@
+# After-task: Arc 1 engine and tests, split from HSquared.jl#498
+
+## Goal
+Make the engine part of HSquared.jl#498 readable and testable on its own. The owner approved opening it as a draft on 2026-12-23. Merging it is a separate decision.
+
+## Change
+- `select_fa_rank` compares no genetic factor with one genetic factor for four traits.
+- `arc1_profile_repeatability` gives profile intervals for five repeatability quantities.
+- `arc1_bootstrap` gives bootstrap intervals that repeat the whole selection.
+- Unit tests, small fixtures, design notes and experimental status rows come with them.
+
+## Left in #498
+Study runners, gate records, result bundles and session files.
+
+## Checks
+See `docs/dev-log/check-log.d/2026-12-23-arc1-engine-split.md`.
+
+## Review
+Reviews by separate AI agents removed gate-passed claims and R syntax that does not exist on the R main branch. A claims review on 2026-12-23 found that known failures from #498 had been left out; they are now stated. No reviewer has checked the numerics of all of the roughly 8,700 new source lines.
+
+## Public claims
+Experimental only. No capability moved and the covered count stays 7.
+
+## Known limitations
+- Without `optimizer_policy`, `select_fa_rank` returned no answer on 6 of 6 small simulated datasets.
+- One call at N=160 took 6 to 18 seconds. One earlier N=320 profile attempt reached its 30-minute limit.
+- Selection reliability and interval coverage are unknown.
+
+## Next actions
+The owner decides whether to merge. A numerical review of the new source is owed before that. A reliability study needs its own plan and approval.
