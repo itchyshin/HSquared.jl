@@ -247,7 +247,23 @@ end
         end
     end
     @test ncase_ok == 25    # results compared with R
-    @test ncase_err == 41   # refusals compared with R (the two scalar-marker-id cases are separate)
+    @test ncase_err == 48   # refusals compared with R (the two scalar-marker-id cases are separate)
+end
+
+@testset "gwas: a fit with a variance the scan would ignore is refused, with R's text" begin
+    byname = Dict(only(c["name"]) => c for c in O["gwas_cases"])
+    for (name, extra) in (("repeatability_fit", "`permanent`"), ("repeatability_fit_single", "`permanent`"),
+                          ("two_effect_fit", "`common_env`"), ("multi_effect_fit", "`g`"),
+                          ("two_extras_fit", "`permanent`, `common_env`"))
+        e = try call_gwas(byname[name]); nothing catch err; err end
+        @test e isa HSquaredError && e.message == only(byname[name]["error"])
+        @test occursin("This fit also has " * extra * ", which the scan would ignore", e.message)
+    end
+    for name in ("direct_maternal_fit", "random_regression_fit")     # no `animal` component: refused earlier
+        e = try call_gwas(byname[name]); nothing catch err; err end
+        @test e isa HSquaredError && e.message == only(byname[name]["error"])
+        @test occursin("needs a fit reporting `animal` and `residual`", e.message)
+    end
 end
 
 @testset "gwas: one marker (R's own mixed/genome-wide path fails on a scalar marker id)" begin

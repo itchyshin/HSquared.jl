@@ -60,7 +60,7 @@ make_fit <- function(
 ) {
   vc <- data.frame(
     component = components,
-    estimate = c(sigma_a2, sigma_e2)[seq_along(components)],
+    estimate = ifelse(components == "animal", sigma_a2, ifelse(components == "residual", sigma_e2, 0.3)),
     stringsAsFactors = FALSE
   )
   payload <- list(
@@ -88,6 +88,12 @@ fits <- list(
   notconv = make_fit(y, X_int, converged = FALSE, status = "not_converged"),
   notconv_status = make_fit(y, X_int, status = "not_converged"),
   novc = make_fit(y, X_int, components = "animal"),
+  repeatability = make_fit(y, X_int, components = c("animal", "permanent", "residual")),
+  two_effect = make_fit(y, X_int, components = c("animal", "common_env", "residual")),
+  multi_effect = make_fit(y, X_int, components = c("animal", "g", "residual")),
+  two_extras = make_fit(y, X_int, components = c("animal", "permanent", "common_env", "residual")),
+  direct_maternal = make_fit(y, X_int, components = c("direct", "maternal", "covariance", "residual")),
+  random_regression = make_fit(y, X_int, components = c("K_g_legendre0", "K_g_legendre1", "residual")),
   nopedigree = make_fit(y, X_int, payload_drop = "pedigree"),
   no_residual_df = local({  # 3 records, intercept + covariate + one marker: nothing left for the residual
     f <- make_fit(y[1:3], X_cov[1:3, ])
@@ -217,6 +223,13 @@ add(record_gwas("non_gaussian_fit", "nongauss", "m6"))
 add(record_gwas("not_converged_fit", "notconv", "m6"))
 add(record_gwas("not_converged_status", "notconv_status", "m6"))
 add(record_gwas("no_variance_components", "novc", "m6"))
+add(record_gwas("repeatability_fit", "repeatability", "m6"))
+add(record_gwas("repeatability_fit_single", "repeatability", "m6", method = "single"))
+add(record_gwas("two_effect_fit", "two_effect", "m6"))
+add(record_gwas("multi_effect_fit", "multi_effect", "m6"))
+add(record_gwas("two_extras_fit", "two_extras", "m6"))
+add(record_gwas("direct_maternal_fit", "direct_maternal", "m6"))
+add(record_gwas("random_regression_fit", "random_regression", "m6"))
 add(record_gwas("no_pedigree", "nopedigree", "m6"))
 add(record_gwas("no_Z", "noZ", "m6"))
 # the order of the checks: the genome-wide checks come before the fit checks

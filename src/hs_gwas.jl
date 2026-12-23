@@ -60,6 +60,13 @@ function _validate_gwas_fit(f)
             "`gwas()` needs a fit reporting `animal` and `residual` variance components; " *
             "multivariate, genomic, single-step, SNP-BLUP, and second-effect fits are not supported.")
     end
+    ignored = [c for c in f.components if !(c in ("animal", "residual"))]
+    isempty(ignored) || _gwas_stop(
+        "`gwas()` uses only the `animal` and `residual` variances. This fit also has " *
+        join(("`" * c * "`" for c in ignored), ", ") *
+        ", which the scan would ignore, so its standard errors and p-values could be too small. " *
+        "Use a fit with only the animal effect instead, for example `y ~ animal(1 | id, pedigree = ped)`; " *
+        "the animal variance then also holds the variance you left out.")
     return nothing
 end
 
@@ -366,6 +373,10 @@ const _GWAS_VALIDATION_REFERENCE =
 Post-fit marker scan of a fitted Gaussian animal model, as R's `gwas()`. `fit` is read through
 `gwas_inputs`. `markers` is an animals-by-markers dosage matrix whose rows are named by
 `rownames` (they must be the fit's pedigree ids; the rows are reordered to the pedigree).
+The scan uses only the `animal` and `residual` variances. A fit that also has another variance
+component (a `permanent` or `common_env` effect, a second random effect, or a direct-maternal or
+random-regression model) is refused, because the scan would ignore that variance and report standard
+errors that could be too small. Use a fit with only the animal effect.
 
 - `method = "mixed"`: relatedness-corrected GLS scan ([`mixed_model_marker_scan`](@ref)).
 - `"single"`: relatedness-uncorrected OLS scan, one marker at a time ([`single_marker_scan`](@ref)).
