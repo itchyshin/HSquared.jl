@@ -2334,6 +2334,24 @@ function _uncertainty_component_steps(theta::AbstractVector, fd_step::Real)
     return h
 end
 
+# Covariance parameters use `_COV_STEP_FACTOR * fd_step` on the own-trait scale,
+# so the default `fd_step = 1e-4` gives a relative step of 1e-3. Variances keep
+# the plain relative step.
+const _COV_STEP_FACTOR = 10.0
+
+# Direct-maternal steps. Variances and the residual use the shared rule. The
+# covariance sigma_dm (index 3) takes `_COV_STEP_FACTOR * fd_step` times the
+# own-trait scale sqrt(sigma_ad * sigma_am), so a covariance near zero is not
+# stepped by about 1e-7.
+function _direct_maternal_component_steps(theta::AbstractVector, fd_step::Real)
+    h = _uncertainty_component_steps(theta, fd_step)
+    scale = sqrt(theta[1] * theta[2])
+    h[3] = _COV_STEP_FACTOR * Float64(fd_step) * scale
+    all(x -> isfinite(x) && x > 0, h) ||
+        throw(ArgumentError("fd_step must produce finite positive component steps"))
+    return h
+end
+
 function _uncertainty_variance_vector(sigmas::AbstractVector, sigma_e2::Real, K::Integer)
     length(sigmas) == K || throw(ArgumentError("sigmas length must match number of effects"))
     all(s -> s isa Real && isfinite(s) && s > 0, sigmas) ||
@@ -4187,6 +4205,11 @@ only the finite-difference Hessian at `fit.variance_components` is computed. The
 first form repeats the whole dense fit (#411), which is the dominant cost. The fit
 must come from these inputs; this is not checked beyond the dense-size guard.
 
+`fd_step` is the relative step for the three variances. The covariance `σ_dm` uses
+ten times `fd_step` times `sqrt(σ²_ad σ²_am)` (the default `1e-4` gives `1e-3`), so
+a covariance near zero still gets a usable step. A fit with `|r_am|` very close to 1
+can fail at this larger step and is reported as undefined, as at a boundary.
+
 INTERVALS ARE ASYMPTOTIC / UNCALIBRATED (normal-`z` Wald / delta on the observed
 REML information; Fisher-`z` for `r_am`), NOT coverage-calibrated — the same house
 convention as every other interval helper. Variance-component Wald bounds are NOT
@@ -4257,7 +4280,7 @@ function _direct_maternal_interval_from_fit(fit, y, X, Zd, Zm, Ainv; level, fd_s
     end
 
     # observed information = −Hessian of the REML loglik (central finite differences)
-    h = _uncertainty_component_steps(theta, fd_step)
+    h = _direct_maternal_component_steps(theta, fd_step)
     H = _direct_maternal_fd_hessian(loglik, theta, h)
     all(isfinite, H) ||
         throw(ArgumentError("direct–maternal interval undefined: the REML surface is not " *
