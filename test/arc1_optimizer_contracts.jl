@@ -1319,6 +1319,17 @@ end
             optimizer_policy = "custom")
         @test bad_policy.selection_status == :unsupported_input
         @test occursin("unknown optimizer_policy", bad_policy.reason)
+        for (pol, nm) in (("arc1_v1", "arc1_v1"), (:arc1_v2, "arc1_v2"), ("arc1_v2", "arc1_v2"))
+            mres = HSquared.select_fa_rank(d.Y, d.X, d.Z, Matrix(d.Ainv); optimizer_policy = pol)
+            @test mres.selection_status == :unsupported_input
+            @test mres.reason == "$nm requires a validated Pedigree relationship; use Pedigree input"
+            @test mres.optimizer_policy == nm
+        end
+        mbogus = HSquared.select_fa_rank(d.Y, d.X, d.Z, Matrix(d.Ainv); optimizer_policy = "bogus")
+        @test mbogus.selection_status == :unsupported_input
+        @test occursin("unknown optimizer_policy", mbogus.reason)
+        @test occursin("\"arc1_v2\"", mbogus.reason)
+        @test !hasproperty(mbogus, :optimizer_policy) || mbogus.optimizer_policy === nothing
         matrix_policy = try
             HSquared.fit_multivariate_reml(d.Y, d.X, d.Z, d.Ainv;
                 genetic_structure = :factor_analytic, rank = 1,

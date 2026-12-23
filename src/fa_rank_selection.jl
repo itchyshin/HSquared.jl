@@ -1234,23 +1234,24 @@ end
 function select_fa_rank(Y, X, Z, relationship;
                         ids = nothing, traits = nothing, iterations = nothing,
                         ledger_sink = nothing, optimizer_policy = nothing)
-    optimizer_policy === nothing || return _fa_rank_publish!(ledger_sink,
-        NamedTuple[_fa_rank_candidate(k; status = :unsupported_input,
-            reason = optimizer_policy in ("arc1_v1", :arc1_v1) ?
-                "arc1_v1 requires a validated Pedigree relationship; use Pedigree input" :
-                optimizer_policy in ("arc1_v2", :arc1_v2) ?
-                "arc1_v2 requires a validated Pedigree relationship; use Pedigree input" :
-                "unknown optimizer_policy: $(repr(optimizer_policy))") for k in 0:1],
-        NamedTuple[]; selection_status = :unsupported_input,
-        optimizer_policy = optimizer_policy in ("arc1_v2", :arc1_v2) ? "arc1_v2" : "arc1_v1",
-        optimizer_policy_version = optimizer_policy in ("arc1_v2", :arc1_v2) ? 2 : 1,
-        source_identity = _ARC1_SOURCE_IDENTITY,
-        requested_optimizer_policy = optimizer_policy in ("arc1_v2", :arc1_v2) ? "arc1_v2" : nothing,
-        actual_optimizer_policy = nothing,
-        covariance_representation = optimizer_policy in ("arc1_v2", :arc1_v2) ? _ARC1_FA_V2_REPRESENTATION : nothing,
-        reason = optimizer_policy in ("arc1_v1", :arc1_v1) ?
-            "arc1_v1 requires a validated Pedigree relationship; use Pedigree input" :
-            "unknown optimizer_policy: $(repr(optimizer_policy))")
+    if optimizer_policy !== nothing
+        known = optimizer_policy in ("arc1_v1", :arc1_v1, "arc1_v2", :arc1_v2)
+        v2 = optimizer_policy in ("arc1_v2", :arc1_v2)
+        name = v2 ? "arc1_v2" : "arc1_v1"
+        why = known ? "$name requires a validated Pedigree relationship; use Pedigree input" :
+            "unknown optimizer_policy: $(repr(optimizer_policy)); supported values are \"arc1_v1\" and \"arc1_v2\""
+        candidates = NamedTuple[_fa_rank_candidate(k; status = :unsupported_input, reason = why) for k in 0:1]
+        known || return _fa_rank_publish!(ledger_sink, candidates, NamedTuple[];
+            selection_status = :unsupported_input, reason = why)
+        return _fa_rank_publish!(ledger_sink, candidates, NamedTuple[];
+            selection_status = :unsupported_input,
+            optimizer_policy = name, optimizer_policy_version = v2 ? 2 : 1,
+            source_identity = _ARC1_SOURCE_IDENTITY,
+            requested_optimizer_policy = v2 ? "arc1_v2" : nothing,
+            actual_optimizer_policy = nothing,
+            covariance_representation = v2 ? _ARC1_FA_V2_REPRESENTATION : nothing,
+            reason = why)
+    end
     why = "automatic FA rank selection requires a validated Pedigree; genomic and custom relationship providers are unsupported"
     candidates = NamedTuple[_fa_rank_candidate(k; reason = why) for k in 0:1]
     return _fa_rank_publish!(ledger_sink, candidates, NamedTuple[];
