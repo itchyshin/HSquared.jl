@@ -18,6 +18,16 @@ the fixed likelihood-ratio cutoff 3.841458820694124, the candidate nominal
 fit used for the profile intervals. Formation is a finite-search result, not
 a coverage or calibration claim; refused targets retain their failure status,
 and disconnected confidence-set segments are kept separately.
+
+`point_fit_status` is `:ok` only for a certified fit with all three variance
+components identified. Otherwise `point_fit` is `nothing` and the optimizer's
+best point is kept as `point_fit_candidate`, which is not an estimate.
+`:point_fit_unconverged` and `:residual_not_identified` give no estimates
+(`point_estimates === nothing`). `:va_vpe_not_identified` means the design
+cannot separate additive from permanent-environment variance (for example
+unrelated animals, or one full-sib family with an intercept); the estimates
+and intervals that depend on that split are `missing`, and only the
+quantities listed as identified in `identifiability.identified` are reported.
 """
 function arc1_profile_repeatability(y::AbstractVector, X::AbstractMatrix,
                                     Z::AbstractMatrix, pedigree::Pedigree;
@@ -85,32 +95,56 @@ function arc1_profile_repeatability(y::AbstractVector, X::AbstractMatrix,
         method_version, v3_evidence_sink)
     hasproperty(result, :method_version) && result.method_version === method_version ||
         throw(ArgumentError("Arc1 profile result method version does not match the requested method"))
-    point_candidate = result.point_fit
-    materialized = point_candidate === nothing ?
+    # `result.point_fit` is a certified maximiser with all three components
+    # identified, or nothing. In every other case the optimizer's best point
+    # is available only as `point_fit_candidate`, and nothing derived from it
+    # is reported as an estimate unless that quantity is identified.
+    status = result.point_fit_status
+    raw_candidate = result.point_fit !== nothing ? result.point_fit :
+        (hasproperty(result, :point_fit_candidate) ? result.point_fit_candidate : nothing)
+    materialized = raw_candidate === nothing ?
         (; fit=nothing, candidate=nothing, status=:unavailable, reason=nothing) :
-        _arc1_materialize_point_fit(y, X, Z, Ainv, point_candidate)
-    point = materialized.fit
-    result = merge(result, (; point_fit=point,
+        _arc1_materialize_point_fit(y, X, Z, Ainv, raw_candidate)
+    return _arc1_interface_profile_result(result, materialized, method_version)
+end
+
+# Attach the interface fields to a raw profile result, given the outcome of
+# re-evaluating its point (`materialized`). Kept separate from the fit so the
+# failed re-evaluation path can be exercised without refitting.
+function _arc1_interface_profile_result(result, materialized, method_version)
+    status = result.point_fit_status
+    reference = materialized.fit
+    point_identity = hasproperty(result, :point_identity) ? result.point_identity : nothing
+    if status in (:ok, :va_vpe_not_identified) && reference === nothing
+        # No point to report, so nothing computed against it is reported
+        # either: the interval, the estimate and the identity of the point
+        # are all cleared. Leaving the stored identity would make
+        # arc1_confint compare it with `nothing` and blame a mismatch.
+        failed_targets = Dict(target => merge(target_result,
+            (; confidence_set=nothing, formed=false, status=:point_fit_unconverged,
+               estimate=NaN, point_identity=nothing))
+            for (target, target_result) in result.targets)
+        status = :point_fit_unconverged
+        point_identity = nothing
+        result = merge(result, (; targets=failed_targets))
+    end
+    point = status === :ok ? reference : nothing
+    result = merge(result, (; point_fit=point, point_fit_status=status,
         point_fit_candidate=materialized.candidate,
         point_fit_materialization_status=materialized.status,
         point_fit_materialization_reason=materialized.reason))
-    if point_candidate !== nothing && point === nothing
-        failed_targets = Dict(target => merge(target_result,
-            (; confidence_set=nothing, formed=false, status=:point_fit_unconverged))
-            for (target, target_result) in result.targets)
-        result = merge(result, (; point_fit_status=:point_fit_unconverged,
-                                targets=failed_targets))
-    end
-    estimates = if point === nothing
-        nothing
+    estimates = if status in (:ok, :va_vpe_not_identified)
+        vc = reference.variance_components
+        components = [vc.sigma_a2, vc.sigma_pe2, vc.sigma_e2]
+        identified = hasproperty(result, :identifiability) ?
+            result.identifiability.identified : Dict(t => true for t in _ARC1_PROFILE_TARGETS)
+        # A quantity that the likelihood does not identify is missing: its
+        # value at the fitted point depends only on which start won.
+        NamedTuple{_ARC1_PROFILE_TARGETS}(Tuple(
+            identified[target] ? _arc1_target_estimate(components, target) : missing
+            for target in _ARC1_PROFILE_TARGETS))
     else
-        vc = point.variance_components
-        total = vc.sigma_a2 + vc.sigma_pe2 + vc.sigma_e2
-        (additive_variance = vc.sigma_a2,
-         permanent_environment_variance = vc.sigma_pe2,
-         residual_variance = vc.sigma_e2,
-         heritability = vc.sigma_a2 / total,
-         repeatability = (vc.sigma_a2 + vc.sigma_pe2) / total)
+        nothing
     end
     return merge(result, (method = String(method_version), method_version,
         point_estimates = estimates,
@@ -120,12 +154,24 @@ function arc1_profile_repeatability(y::AbstractVector, X::AbstractMatrix,
                                 result.point_fit_not_optimal : false,
         nuisance_statuses = hasproperty(result, :nuisance_statuses) ?
                             result.nuisance_statuses : Dict{Symbol,Any}(),
-        point_identity = point === nothing ? nothing : bytes2hex(sha256(repr((
-            point.loglik, point.variance_components,
-        )))),
-        reference_point_identity = point === nothing ? nothing : bytes2hex(sha256(repr((
-            point.loglik, point.variance_components,
-        ))))))
+        # `point_identity` was stored when the profiles were computed (each
+        # target carries the same value). `reference_point_identity` is
+        # recomputed here from the point the estimates are taken from, so the
+        # two agree only if intervals and estimates share one point fit.
+        point_identity = point_identity,
+        reference_point_identity = estimates === nothing ? nothing :
+            _arc1_interface_point_identity(reference)))
+end
+
+# Identity of a point fit as the interface holds it: a materialized fit keeps
+# its optimizer record under `optimizer_candidate`; a raw candidate is its own
+# record. Returns nothing when the object cannot be identified.
+function _arc1_interface_point_identity(point)
+    point === nothing && return nothing
+    candidate = hasproperty(point, :optimizer_candidate) ? point.optimizer_candidate : point
+    hasproperty(candidate, :loglik) && hasproperty(candidate, :components) || return nothing
+    candidate.loglik isa Real && candidate.components isa AbstractVector || return nothing
+    return _arc1_point_identity(candidate.loglik, candidate.components)
 end
 
 function _arc1_profile_method_version(method)
@@ -208,28 +254,61 @@ function arc1_confint(profile_result)
         throw(ArgumentError("profile and reference point source identities differ"))
     profile_result.point_identity == profile_result.reference_point_identity ||
         throw(ArgumentError("profile intervals and point estimates identify different point fits"))
+    # The point the estimates are taken from: the certified fit, or, when the
+    # fit is withheld, the candidate that still supplies identified estimates.
+    reference_point = hasproperty(profile_result, :point_fit) &&
+                      profile_result.point_fit !== nothing ? profile_result.point_fit :
+        (hasproperty(profile_result, :point_fit_candidate) ?
+         profile_result.point_fit_candidate : nothing)
+    reference_identity = _arc1_interface_point_identity(reference_point)
+    estimates = profile_result.point_estimates
+    if hasproperty(profile_result, :point_fit_status) &&
+       !(profile_result.point_fit_status in (:ok, :va_vpe_not_identified))
+        # A failed point fit has no estimates, whatever the object carries.
+        estimates = nothing
+        # Every interval is a likelihood-ratio set around the point fit, so a
+        # failed point fit cannot have one. Such an object is inconsistent.
+        for (target, result) in pairs(profile_result.targets)
+            result.formed && throw(ArgumentError(
+                "Arc1 interval for $(target) is formed although the point fit status is $(profile_result.point_fit_status)"))
+        end
+    end
     rows = NamedTuple[]
     for (target, result) in pairs(profile_result.targets)
-        if hasproperty(profile_result, :point_fit) && profile_result.point_fit !== nothing &&
-           profile_result.point_estimates !== nothing
-            vc = _arc1_interface_variance_components(profile_result.point_fit)
+        estimate = estimates === nothing ? missing : get(estimates, target, missing)
+        strict = hasproperty(profile_result, :point_fit) && profile_result.point_fit !== nothing
+        if estimates !== nothing && reference_point !== nothing &&
+           (strict || !ismissing(estimate))
+            vc = _arc1_interface_variance_components(reference_point)
             expected = _arc1_target_estimate(
                 [vc.sigma_a2, vc.sigma_pe2, vc.sigma_e2], target)
-            isequal(get(profile_result.point_estimates, target, missing), expected) ||
+            isequal(estimate, expected) ||
                 throw(ArgumentError("Arc1 point estimate for $(target) does not match its reference point fit"))
+        end
+        # Each target stores the identity of the point fit its profile was
+        # computed against. It must be the point fit this result reports.
+        if hasproperty(result, :point_identity) && result.point_identity !== nothing
+            result.point_identity == profile_result.point_identity ||
+                throw(ArgumentError("Arc1 interval for $(target) was computed against a different point fit"))
+            reference_identity === nothing || result.point_identity == reference_identity ||
+                throw(ArgumentError("Arc1 interval for $(target) does not match the reported point fit"))
         end
         segments = result.confidence_set === nothing ? Tuple{Float64,Float64}[] : result.confidence_set
         if !result.formed || isempty(segments)
             push!(rows, (estimand = String(target), trait = missing, segment = 1,
-                estimate = profile_result.point_estimates === nothing ? missing :
-                           get(profile_result.point_estimates, target, missing),
+                estimate = estimate,
                 lower = missing, upper = missing, formed = false,
                 status = String(result.formed && isempty(segments) ? :inconsistent_formed_state : result.status)))
         else
+            # The estimate maximises the likelihood, so its score is below the
+            # cutoff and it lies in the confidence set it belongs to.
+            if estimate isa Real && isfinite(estimate)
+                any(bounds -> bounds[1] <= estimate <= bounds[2], segments) ||
+                    throw(ArgumentError("Arc1 point estimate for $(target) lies outside its reported confidence set"))
+            end
             for (i, bounds) in pairs(segments)
                 push!(rows, (estimand = String(target), trait = missing, segment = i,
-                    estimate = profile_result.point_estimates === nothing ? missing :
-                               get(profile_result.point_estimates, target, missing),
+                    estimate = estimate,
                     lower = bounds[1], upper = bounds[2], formed = true,
                     status = String(result.status)))
             end
