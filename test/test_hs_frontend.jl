@@ -1,3 +1,4 @@
+using JSON3
 # What a user meets at the door: which families each target takes, the checks on settings,
 # and messages whose code runs in Julia. R's own answers are in the other test_hs_* files.
 using Test, HSquared, Logging
@@ -146,4 +147,22 @@ end
     s = @test_logs (:warn, r"response appeared on the right-hand side") match_mode = :any hsquared(
         @hs(y ~ y + z + animal(1 | id, pedigree = p6)), d6; control = only_check)
     @test s.fixed.colnames == ["(Intercept)", "z"]
+end
+
+@testset "a target whose term is missing is refused, with R's text" begin
+    saved = JSON3.read(read(joinpath(@__DIR__, "fixtures", "r_oracle", "target_terms.json"), String))
+    p4 = (id = ["a", "b", "c", "d"], sire = [missing, missing, "a", "a"], dam = [missing, missing, "b", "b"])
+    d4 = (id = p4.id, y = [1.0, 3.0, 2.0, 5.0])
+    @test length(saved.answers) == 15
+    for (target, text) in saved.answers
+        control = hs_control(; engine = "julia", engine_control = (target = String(target),))
+        e = try quietly(() -> hsquared(@hs(y ~ animal(1 | id, pedigree = p4)), d4; control)) catch err; err end
+        @test e isa HSquaredError && e.message == text
+    end
+end
+
+@testset "zeros and factor levels that print alike (as R)" begin
+    @test HSquared._as_character([0.0, -0.0, 1.5]) == ["0", "0", "1.5"]
+    f = HSquared._eval_factor([0.1 + 0.2, 0.3, 1.0, -0.0, 0.0])
+    @test f.levels == ["0", "0.3", "1"] && f.codes == [2, 2, 3, 1, 1]
 end

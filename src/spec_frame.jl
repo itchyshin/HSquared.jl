@@ -203,7 +203,7 @@ _as_character(col) = _column_text(_r_as_character, col)
 function _column_text(text, col)
     out = Union{Missing,String}[ismissing(v) ? missing : text(v) for v in col]
     if nonmissingtype(eltype(col)) <: AbstractFloat
-        length(unique(skipmissing(out))) == length(unique(skipmissing(col))) || _stop(
+        length(unique(skipmissing(out))) == length(unique(x + zero(x) for x in skipmissing(col))) || _stop(      # -0.0 is 0.0
             "Some different numbers in an ID or group column become the same text. Store the column as integers or text.")
     end
     return out
@@ -487,9 +487,10 @@ function _eval_factor(v)
     if k === :numeric || k === :integer
         lv = sort!(unique(Float64[e for e in v if !ismissing(e) && !isnan(e)]))
         labels = String[k === :integer ? string(Int(l)) : _r_as_character(l) for l in lv]
-        idx = Dict(l => i for (i, l) in enumerate(lv))
+        same = unique(labels)                       # values that print alike are one level, as in R (0.1 + 0.2 and 0.3)
+        idx = Dict(l => findfirst(==(labels[i]), same) for (i, l) in enumerate(lv))
         codes = Int[(ismissing(e) || isnan(e)) ? 0 : idx[Float64(e)] for e in v]
-        return HSFactor(codes, labels, false)
+        return HSFactor(codes, same, false)
     elseif k === :logical
         lv = sort!(unique(Bool[e for e in v if !ismissing(e)]))
         return HSFactor(Int[ismissing(e) ? 0 : findfirst(==(e), lv) for e in v], String[e ? "TRUE" : "FALSE" for e in lv], false)

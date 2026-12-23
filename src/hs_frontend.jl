@@ -191,6 +191,39 @@ function _julia_text(text::AbstractString)
     return s
 end
 
+# A target the user names must have its term in the formula. R: the checks in hsquared(), with its text.
+const _TARGET_TERM = Dict{Symbol,Tuple{Vector{Symbol},String,String}}(        # terms, `source` where it matters, text
+    :repeatability => ([:permanent], "", "a `permanent(1 | id)` term alongside `animal(1 | id, ...)` in the formula."),
+    :two_effect => ([:common_env, :maternal_genetic], "", "a `common_env(1 | group)` term, or a `maternal_genetic(1 | dam)` term, " *
+        "alongside `animal(1 | id, ...)` in the formula."),
+    :multi_effect => ([:iid_effects], "", "an `animal(1 | id, ...)` term plus one or more bare `(1 | group)` i.i.d. random effects in the formula."),
+    :direct_maternal => ([:maternal_genetic], "", "a `maternal_genetic(1 | dam)` term alongside `animal(1 | id, pedigree = ped)` in the formula. " *
+        "This is the opt-in correlated direct-maternal model (Phase 4). The INDEPENDENT two-effect maternal model uses `target = \"two_effect\"` instead."),
+    :snp_blup => ([:genomic], "markers", "a `genomic(1 | id, markers = M)` term (a raw marker matrix). SNP-BLUP estimates marker effects, " *
+        "so a precomputed `Ginv` cannot be used."),
+    :single_step_construct => ([:single_step], "construct", "a `single_step(1 | id, pedigree = ped, markers = M)` term in the formula."),
+    :metafounder_single_step => ([:single_step], "metafounder_construct",
+        "`single_step(1 | id, pedigree = ped, markers = M, group = mf_group, Gamma = Gamma)` in the formula."),
+    :metafounder => ([:metafounder], "", "`metafounder(1 | id, pedigree = ped, group = mf_group, Gamma = Gamma)` in the formula."),
+    :relmat => ([:relmat], "", "a `relmat(1 | id, K = K)` term in the formula."),
+    :precision => ([:precision], "", "a `precision(1 | id, Q = Q)` term in the formula."),
+    :genomic => ([:genomic], "", "a `genomic(1 | id, Ginv = Ginv)` term in the formula."),
+    :single_step => ([:single_step], "", "a `single_step(1 | id, Hinv = Hinv)` term in the formula."),
+)
+
+function _check_target_term(spec, target::Symbol)
+    haskey(_TARGET_TERM, target) || return nothing
+    terms, source, text = _TARGET_TERM[target]
+    found = findfirst(k -> haskey(spec.random, k), terms)
+    has(src) = found !== nothing && String(spec.random[terms[found]].source) == src
+    target === :single_step_construct && has("metafounder_construct") && _abort_unsupported(
+        "`single_step()` with `group` and `Gamma` is the planned `target = \"metafounder_single_step\"` contract, ",
+        "not the ordinary `target = \"single_step_construct\"` path.")
+    (found === nothing || !(isempty(source) || has(source))) &&
+        _abort_unsupported("`target = \"", target, "\"` requires ", text)
+    return nothing
+end
+
 function _hsquared(formula, data, family, REML, control)
     spec = build_model_spec(formula, data; family, REML, allow_families = _allowed_families(control))
     REML || control.engine in ("auto", "julia") || _abort_unsupported("ML estimation (`REML = FALSE`) is not implemented.\n\n",
@@ -203,6 +236,7 @@ function _hsquared(formula, data, family, REML, control)
     payload = build_payload(spec)
     warned = spec_checks(payload, chosen)
     target = resolve_target(summary, chosen)
+    _check_target_term(spec, target)
     # R asks for this target by name; here it may have been chosen for the user
     target === :random_regression && !haskey(control.engine_control, :target) &&
         append!(warned, _warn_rr_response_scale(payload))

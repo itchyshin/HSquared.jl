@@ -1,0 +1,20 @@
+{
+  "r_commit": "0df2ffd119b555d40222745453450be42aea9948",
+  "answers": {
+    "repeatability": "`target = \"repeatability\"` requires a `permanent(1 | id)` term alongside `animal(1 | id, ...)` in the formula.",
+    "two_effect": "`target = \"two_effect\"` requires a `common_env(1 | group)` term, or a `maternal_genetic(1 | dam)` term, alongside `animal(1 | id, ...)` in the formula.",
+    "multi_effect": "`target = \"multi_effect\"` requires an `animal(1 | id, ...)` term plus one or more bare `(1 | group)` i.i.d. random effects in the formula.",
+    "direct_maternal": "`target = \"direct_maternal\"` requires a `maternal_genetic(1 | dam)` term alongside `animal(1 | id, pedigree = ped)` in the formula. This is the opt-in correlated direct-maternal model (Phase 4). The INDEPENDENT two-effect maternal model uses `target = \"two_effect\"` instead.",
+    "snp_blup": "`target = \"snp_blup\"` requires a `genomic(1 | id, markers = M)` term (a raw marker matrix). SNP-BLUP estimates marker effects, so a precomputed `Ginv` cannot be used.",
+    "single_step_construct": "`target = \"single_step_construct\"` requires a `single_step(1 | id, pedigree = ped, markers = M)` term in the formula.",
+    "metafounder_single_step": "`target = \"metafounder_single_step\"` requires `single_step(1 | id, pedigree = ped, markers = M, group = mf_group, Gamma = Gamma)` in the formula.",
+    "relmat": "`target = \"relmat\"` requires a `relmat(1 | id, K = K)` term in the formula.",
+    "precision": "`target = \"precision\"` requires a `precision(1 | id, Q = Q)` term in the formula.",
+    "genomic": "`target = \"genomic\"` requires a `genomic(1 | id, Ginv = Ginv)` term in the formula.",
+    "single_step": "`target = \"single_step\"` requires a `single_step(1 | id, Hinv = Hinv)` term in the formula.",
+    "metafounder": "`target = \"metafounder\"` requires `metafounder(1 | id, pedigree = ped, group = mf_group, Gamma = Gamma)` in the formula.",
+    "random_regression": "`target = \"random_regression\"` requires an `animal(rr(covariate, order = k) | id, pedigree = ped)` term in the formula.",
+    "multivariate": "`target = \"multivariate\"` requires a `cbind(trait1, trait2, ...)` response with `animal(1 | id, pedigree = ped)`.",
+    "multivariate_repeatability": "`target = \"multivariate_repeatability\"` requires a `cbind(trait1, trait2, ...)` response with `animal(1 | id, pedigree = ped)`."
+  }
+}
