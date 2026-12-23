@@ -3,7 +3,8 @@
 HSquared.jl and `hsquared` are sibling packages with different jobs. The
 boundary is part of the public status contract:
 
-- **`hsquared` is the R-facing public package.** It owns formula syntax,
+- **`hsquared` is the R-facing public package.** It defines the formula grammar,
+  which Julia mirrors, and owns
   input validation, user-facing documentation, S3 methods, plotting, and the
   R-to-Julia bridge.
 - **HSquared.jl is the Julia computational engine.** It owns relationship

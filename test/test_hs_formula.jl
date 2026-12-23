@@ -377,7 +377,7 @@ end
         @test parse_err("y ~ f(a,)") isa HSFormulaError
         @test @hs(y ~ x #= note =# + z).rhs == Expr(:call, :+, :x, :z)             # Julia block comment
         # the docstrings sit in src/formula.jl; read the text there (the doc-lookup API differs between Julia versions)
-        src = read(joinpath(@__DIR__, "..", "src", "formula.jl"), String)
+        src = replace(read(joinpath(@__DIR__, "..", "src", "formula.jl"), String), "\r\n" => "\n")
         doctext(sym) = (m = match(Regex("\"\"\"\n((?:(?!\"\"\").)*?)\"\"\"\n(?:macro " * String(sym)[2:end] * "\\b)", "s"), src); m === nothing ? "" : m.captures[1])
         doc = doctext(Symbol("@hs"))
         @test occursin("#=", doc) && occursin("trailing comma", doc) && occursin("sign", doc)

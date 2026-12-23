@@ -19,6 +19,11 @@ const TOL_H2 = 4e-6
 const TOL_VC = 4e-6
 const TOL_LOGLIK = 1e-6
 const TOL_SE = 4e-6
+# `se_method = "observed"` takes finite differences, so its standard errors carry rounding noise that depends on the
+# processor. Measured on six OpenBLAS code paths (2026-12-22): up to 1.1e-5 for repeatability, below 6e-7 for every
+# other target. Only repeatability gets the wider limit: elsewhere the two methods differ by as little as 3e-5.
+const TOL_SE_FINITE_DIFFERENCE = 5e-5
+const SE_LIMIT = Ref(TOL_SE)
 const TOL_OTHER = 4e-6
 const ROUTE_GAPS = Dict{String,Float64}()
 const ROUTE_NOTES = String[]
@@ -68,8 +73,7 @@ end
 
 # ---- comparison -----------------------------------------------------------------------------
 function tol_for(path::String)
-    occursin("heritability_se", path) || occursin(r"variance_component_se", path) && return TOL_SE
-    occursin("heritability_interval", path) && return TOL_SE
+    occursin(r"heritability_se|variance_component_se|permanent_proportion_se|heritability_interval", path) && return SE_LIMIT[]
     occursin("plot_data", path) && return TOL_SE
     occursin("loglik", path) && return TOL_LOGLIK
     occursin("heritability.estimate", path) && return TOL_H2
@@ -208,7 +212,9 @@ function check_case(label, case, payloads, answer; fault = nothing)
     end
     err === nothing || return (["$label: Julia threw: $(_msg(err))"], gaps)
     fault === nothing || (out = fault(out))
-    b, g = compare_result(out.result, answer.result)
+    finite_difference = get(case.control, :se_method, "ai") == "observed" && get(case, :target, "") == "repeatability"
+    SE_LIMIT[] = finite_difference ? TOL_SE_FINITE_DIFFERENCE : TOL_SE
+    b, g = try compare_result(out.result, answer.result) finally SE_LIMIT[] = TOL_SE end
     append!(bad, ["$label: $x" for x in b]); append!(gaps, g)
     # spec and warnings
     sb = String[]; cmp!(sb, Float64[], "spec", out.spec, dec(answer.spec))

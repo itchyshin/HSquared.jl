@@ -135,7 +135,11 @@ const HS_E2E_ELSEWHERE = ("autoplot", "plot", "print", "summary")
             continue
         end
         if w.outcome == "error"
-            got isa Exception || push!(problems, "$name(): returned a value, R stops")
+            # R refused these two fits over a reliability of -2.2e-16. On another processor it is zero or above, and
+            # then both packages answer. The reliabilities themselves are compared above.
+            rounding = name === :accuracy && !(got isa Exception) && occursin("near_zero_genetic", case) &&
+                occursin("Reliability values must be between 0 and 1", w.error.message) && all(<(1e-6), got.value.value)
+            got isa Exception || rounding || push!(problems, "$name(): returned a value, R stops")
             got isa Union{MethodError,UndefVarError,KeyError} && push!(problems, "$name(): $(typeof(got)) instead of R's message")
         elseif got isa Exception
             push!(problems, "$name(): $(first(sprint(showerror, got), 160))")
