@@ -3,8 +3,9 @@
 This is the Julia engine's model-spec and planning-marker status page. It is
 not an implementation promise or an authoritative R formula grammar.
 
-The R package owns formula capture and user-facing syntax. `HSquared.jl` owns
-the validated engine payloads and numeric computations. Apart from the
+R defines the formula grammar; Julia mirrors it. In Julia, write the same formula
+with [`hsquared(@hs(...), dat)`](coming-from-r.md) (experimental). `HSquared.jl`
+owns the validated engine payloads and numeric computations. Apart from the
 explicitly named v0.1 bridge contract below, R-style spellings on this page are
 comparison notation for Julia-local reserved markers. Check
 [hsquared's formula status](https://itchyshin.github.io/hsquared/reference/formula_status.html)
