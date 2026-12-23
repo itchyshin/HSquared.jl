@@ -4613,7 +4613,9 @@ function _arc1_raw_nuisance(context, target::Symbol, fixed_value::Float64, s0::F
     end
 end
 
-function _arc1_ratio_nuisance(context, target::Symbol, ratio::Float64, s0::Float64)
+function _arc1_ratio_nuisance(context, target::Symbol, ratio::Float64, s0::Float64;
+        brent_runner = (objective, lower, upper; kwargs...) ->
+            _arc1_bounded_brent(objective, lower, upper; kwargs...))
     ratio == 1 && return (loglik = -Inf, status = :singular_proposal,
                           nuisance_statuses = Any[:ratio_one_residual_zero])
     if target === :repeatability && ratio == 0
@@ -4684,7 +4686,7 @@ function _arc1_ratio_nuisance(context, target::Symbol, ratio::Float64, s0::Float
                   for i in eachindex(grid) if isfinite(vals[i])]
     for i in 2:(length(grid) - 1)
         vals[i] >= vals[i - 1] && vals[i] >= vals[i + 1] || continue
-        search = _arc1_bounded_brent(u -> begin
+        search = brent_runner(u -> begin
                 ll = evaluate(u)
                 isfinite(ll) ? -ll : Inf
             end, grid[i - 1], grid[i + 1]; x_tolerance = 1e-7,
