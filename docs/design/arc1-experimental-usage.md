@@ -48,9 +48,15 @@ Limits for a variance (`Va`, `Vpe`, `Ve`) are now located to a relative width of
 
 `arc1_bootstrap_v1` targets the four trait heritabilities from the automatic K0/K1 selector. Every bootstrap sample reruns the complete selector. The user supplies a fixed bootstrap budget `B` and exactly `B` distinct UInt64 seeds; no seed schedule is chosen implicitly.
 
-The current formation rule requires at least 99% usable fits, so every attempt would have to succeed at `B=3`; that arithmetic threshold does not make three replicates adequate for estimating useful endpoints or assessing coverage. Use a study budget only after runtime is measured.
+No interval is formed when `B` is below 41. The status is then `:insufficient_bootstrap_count` and the bounds are missing. The refits still run and are kept, so check `B` before a long run. The number 41 is arithmetic: with fewer draws, the 2.5% and 97.5% points are interpolated from the most extreme draw. It does not make 41 draws adequate for estimating useful endpoints or assessing coverage. Use a study budget only after runtime is measured.
 
-The Julia entry point is `arc1_bootstrap(selection, Y, X, Z, pedigree; selector=:arc1_v1, B, seeds, ids=pedigree.ids, traits)`. Supply one explicit seed per requested bootstrap attempt. Failed inner fits remain part of the retained attempts and are not silently replaced. Refused targets remain as rows with missing bounds. Bootstrap intervals use fixed nominal 95% percentile bounds; coverage remains unvalidated.
+At `B=41` or more, at least 99% of the requested refits must be usable. Otherwise the status is `:insufficient_usable_bootstrap` and the bounds are missing. Below `B=100` this means that every refit must succeed.
+
+The bounds are computed from the successful refits only. A failed refit counts against the 99% rule but does not enter the bounds, so an interval with failed refits describes the cases in which the selector succeeded. Each interval row reports `usable_bootstrap_count` and `requested_bootstrap_count`.
+
+The lower bound can never be 0. Every fit holds each genetic variance at or above a fixed floor of 0.0001, in the squared units of the supplied responses, so every refit gives a heritability above 0. Do not read a lower bound above 0 as evidence of genetic variance, and do not use the interval as a test of zero heritability. Each interval row has a field `lower_at_uniqueness_floor`. It is `true` when the lower bound comes only from refits whose genetic variance for that trait is within 1% of the floor, `false` when it does not, and missing when no interval is formed or the fitted covariances were not stored. A value of `false` does not turn the interval into a test of zero heritability: the bound may still be interpolated between a refit at the floor and one above it.
+
+The Julia entry point is `arc1_bootstrap(selection, Y, X, Z, pedigree; selector=:arc1_v1, B, seeds, ids=pedigree.ids, traits)`. Supply one explicit seed per requested bootstrap attempt. Failed inner fits stay in the list of attempts and are not silently replaced. Refused targets remain as rows with missing bounds. Bootstrap intervals use fixed nominal 95% percentile bounds; coverage remains unvalidated.
 
 ## Interpretation boundary
 

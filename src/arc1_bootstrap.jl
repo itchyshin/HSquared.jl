@@ -1,11 +1,3 @@
-"""Return the fixed-B percentile bootstrap for the four ARC1 trait heritabilities.
-
-This is a candidate internal API. Formation records computation only; it does
-not establish interval calibration. `selector` is called once per seed with
-the complete response, fixed-effect design, incidence matrix and pedigree.
-It receives no starts or generating values, so each call runs the frozen
-automatic K0/K1 selection schedule.
-"""
 const _ARC1_BOOTSTRAP_METHOD = "arc1_bootstrap_v1"
 const _ARC1_BOOTSTRAP_METHOD_VERSION = 1
 const _ARC1_BOOTSTRAP_POLICY = "arc1_v1"
@@ -22,6 +14,15 @@ const _ARC1_BOOTSTRAP_V2_REPRESENTATION = "retained_factors_v1"
 const _ARC1_BOOTSTRAP_V2_GENERATOR = "arc1_factor_gaussian_v1"
 const _ARC1_BOOTSTRAP_SEED_VERSION = "explicit_uint64_v1"
 const _ARC1_BOOTSTRAP_QUANTILE = "type7"
+# Type 7 reads the 2.5% point at sorted position h = (n - 1)/40 + 1. Below
+# n = 41, h < 2 and the endpoint is interpolated from the most extreme draw;
+# the 97.5% point is symmetric. For B >= 41 the 99% rule already requires at
+# least 41 usable fits. This is arithmetic only, not a study-based minimum.
+const _ARC1_BOOTSTRAP_MINIMUM_COUNT = 41
+# A genetic variance within 1% of the floor counts as at the floor. The
+# optimizer works on the log of the excess, so it approaches the floor without
+# reaching it.
+const _ARC1_BOOTSTRAP_FLOOR_RTOL = 0.01
 
 function _arc1_bootstrap_v2_identity(; actual_optimizer_policy = nothing)
     return (; method = _ARC1_BOOTSTRAP_V2_METHOD,
@@ -250,16 +251,30 @@ function _arc1_bootstrap_outer_check(selection, Y, X, Z, pedigree, ids, traits;
              factor_state, genetic_factor)
 end
 
+function _arc1_bootstrap_type7_position(n::Integer, probability::Real)
+    h = (n - 1) * Float64(probability) + 1
+    return h, floor(Int, h), ceil(Int, h)
+end
+
 function _arc1_bootstrap_type7(values::AbstractVector{<:Real}, probability::Real)
     isempty(values) && return missing
     x = sort!(Float64.(collect(values)))
     all(isfinite, x) || throw(ArgumentError("type-7 quantiles require finite values"))
     0 <= probability <= 1 || throw(ArgumentError("quantile probability must be in [0, 1]"))
-    h = (length(x) - 1) * Float64(probability) + 1
-    lo = floor(Int, h)
-    hi = ceil(Int, h)
+    h, lo, hi = _arc1_bootstrap_type7_position(length(x), probability)
     lo == hi && return x[lo]
     return x[lo] + (h - lo) * (x[hi] - x[lo])
+end
+
+# Are all the draws that define trait i's lower endpoint at the uniqueness floor?
+# Missing when a stored attempt does not carry its fitted genetic covariance.
+function _arc1_bootstrap_lower_at_floor(usable, i)
+    _, lo, hi = _arc1_bootstrap_type7_position(length(usable), 0.025)
+    draws = sort(usable; by = a -> a.h2[i])[lo:hi]
+    all(a -> hasproperty(a, :selected_fit_summary) && a.selected_fit_summary !== nothing, draws) ||
+        return missing
+    limit = FA_UNIQUENESS_FLOOR * (1 + _ARC1_BOOTSTRAP_FLOOR_RTOL)
+    return all(a -> a.selected_fit_summary.genetic_covariance[i, i] <= limit, draws)
 end
 
 function _arc1_bootstrap_summary(result, n::Integer)
@@ -268,7 +283,9 @@ function _arc1_bootstrap_summary(result, n::Integer)
     attempts = result.attempts[1:n]
     usable = filter(a -> a.status == :ok && length(a.h2) == 4 && all(isfinite, a.h2), attempts)
     required = cld(99n, 100)
-    formed = length(usable) >= required
+    status = n < _ARC1_BOOTSTRAP_MINIMUM_COUNT ? :insufficient_bootstrap_count :
+             length(usable) < required ? :insufficient_usable_bootstrap : :formed
+    formed = status == :formed
     endpoints = ntuple(i -> formed ?
         (_arc1_bootstrap_type7([a.h2[i] for a in usable], 0.025),
          _arc1_bootstrap_type7([a.h2[i] for a in usable], 0.975)) : (missing, missing), 4)
@@ -284,10 +301,12 @@ function _arc1_bootstrap_summary(result, n::Integer)
     end
     intervals = [(estimand = :heritability, trait = result.traits[i], segment = 1,
         estimate = result.point_estimates[i], lower = endpoints[i][1], upper = endpoints[i][2],
-        formed, status = formed ? :formed : :insufficient_usable_bootstrap) for i in 1:4]
+        formed, status, usable_bootstrap_count = length(usable), requested_bootstrap_count = n,
+        lower_at_uniqueness_floor = formed ? _arc1_bootstrap_lower_at_floor(usable, i) : missing)
+        for i in 1:4]
     return merge(result, (; requested_bootstrap_count = n,
         usable_bootstrap_count = length(usable), required_usable_count = required,
-        formed, status = formed ? :formed : :insufficient_usable_bootstrap,
+        minimum_bootstrap_count = _ARC1_BOOTSTRAP_MINIMUM_COUNT, formed, status,
         prefix_size = n, retained_full_stream_count = length(result.attempts),
         intervals, rank_frequencies = ranks, failure_causes,
         counts = (; planned = n,
@@ -365,9 +384,24 @@ _arc1_bootstrap_prefix(result, n::Integer) = _arc1_bootstrap_summary(result, n)
 
 """Run fixed-B, selector-repeating percentile bootstrap for ARC1 trait h².
 
+This is a candidate internal API. Formation records computation only; it does
+not establish interval calibration. `selector` is called once per seed with
+the complete response, fixed-effect design, incidence matrix and pedigree.
+It receives no starts or generating values, so each call runs the frozen
+automatic K0/K1 selection schedule.
+
 `seeds` must be the exact, unique UInt64 vector allocated to this result. A
-failed or interrupted fit remains in the denominator; no retry or replacement
-is performed. The returned `calibration_status` is always `:unverified`.
+failed or interrupted fit remains in the denominator of the 99% rule; no retry
+or replacement is performed. The bounds are quantiles of the successful refits
+only. The returned `calibration_status` is always `:unverified`.
+
+No interval is formed for fewer than $(_ARC1_BOOTSTRAP_MINIMUM_COUNT) seeds; the
+status is then `:insufficient_bootstrap_count` and the bounds are missing.
+
+Every fit keeps each genetic variance at or above `FA_UNIQUENESS_FLOOR`, so a
+lower bound is always above 0 and is not a test of h² = 0. The row field
+`lower_at_uniqueness_floor` is `true` when the lower bound comes only from
+refits whose genetic variance for that trait is at the floor.
 """
 function _arc1_bootstrap(selection, Y, X, Z, pedigree; seeds::AbstractVector{UInt64},
                          ids, traits, selector = _arc1_select_fa_rank)
