@@ -710,6 +710,9 @@ const _ARC1_FA_LIKELIHOOD_CERTIFICATE_TOL = 1e-8
 const _ARC1_FA_BOUNDARY_TOL = 1e-5
 const _ARC1_FA_ZERO_LOADING_TOL = 1e-3
 const _ARC1_FA_BOUNDARY_RESTART_FRACTION = 0.1
+# Smallest uniqueness excess `arc1_v1` reports, as a fraction of the floor
+# (see the floor projection in `_arc1_fa_bfgs`).
+const _ARC1_FA_V1_MIN_EXCESS_FRACTION = 1e-12
 
 # Trait units for the optimizer. s_j is the phenotypic standard deviation of
 # trait j rounded to a power of two, so multiplying or dividing by it is exact
@@ -809,6 +812,37 @@ function _arc1_fa_boundary_check(ctx::_Arc1FASpectralContext, params, k, evaluat
         uniqueness_scores, violated_uniqueness = violated,
         residual_score_min_eigenvalue = residual_min, zero_loadings,
         genetic_score_min_eigenvalue = genetic_min)
+end
+
+"""
+Interior restart for a residual covariance stuck on a singular boundary
+(`_arc1_fa_boundary_check`, condition 2). With `R_std = S^-1 R S^-1` and
+`D = S SR S = df/dR_std`, every unit eigenvector `v` of `D` with eigenvalue
+below `-tolerance` gives `d/dc f(R_std + c v v') = v' D v < 0` at `c = 0`, and
+`v v'` is positive semidefinite, so `R_std + c sum(v v')` is a valid
+covariance on the side where the likelihood rises. `c` is the same tenth of
+a standardized variance the uniqueness restart uses. Returns the Cholesky
+parameters of the lifted `R`, or `nothing` when it cannot be factored.
+"""
+function _arc1_fa_residual_lift(trait_scale, cholesky_parameters, residual_score;
+                                tolerance = _ARC1_FA_BOUNDARY_TOL,
+                                fraction = _ARC1_FA_BOUNDARY_RESTART_FRACTION)
+    s = Float64.(trait_scale)
+    try
+        R_std = _chol_params_to_cov(Float64.(cholesky_parameters), 4) ./ (s .* transpose(s))
+        E = eigen(Symmetric(s .* Matrix{Float64}(residual_score) .* transpose(s)))
+        any(<(-tolerance), E.values) || return nothing
+        for (value, v) in zip(E.values, eachcol(E.vectors))
+            value < -tolerance && (R_std .+= fraction .* (v * transpose(v)))
+        end
+        lifted = _cov_to_chol_params(s .* R_std .* transpose(s), 4)
+        return all(isfinite, lifted) ? lifted : nothing
+    catch err
+        err isa InterruptException && rethrow()
+        (err isa PosDefException || err isa ArgumentError || err isa DomainError ||
+         err isa LinearAlgebra.LAPACKException) || rethrow()
+        return nothing
+    end
 end
 
 _arc1_fa_policy_objective_gradient(ctx, params, k, policy) =
@@ -1252,34 +1286,47 @@ function _arc1_fa_bfgs(ctx::_Arc1FASpectralContext, params0, k;
         end
     end
 
-    # A uniqueness can stop on its floor while the likelihood still rises when
-    # it is raised (`_arc1_fa_boundary_check`, condition 1): the gradient in
-    # eta is then zero for the wrong reason. Move each such uniqueness once to
-    # the interior, a tenth of the trait's variance scale above the floor, and
+    # A uniqueness can stop on its floor, or the residual factor on a singular
+    # boundary, while the likelihood still rises off it
+    # (`_arc1_fa_boundary_check`, conditions 1 and 2): the gradient in eta or
+    # in log L_jj is then zero for the wrong reason. Move the point once to
+    # the interior (each such uniqueness to a tenth of the trait's variance
+    # scale above the floor, the residual by `_arc1_fa_residual_lift`) and
     # continue with a fresh BFGS run inside the same iteration budget. The
-    # final assessment rejects the fit if the condition still fails.
+    # final assessment rejects the fit if a condition still fails.
     recovered_run = final_run
-    boundary_restart = (; attempted = false, uniqueness = Int[], origin = nothing,
-        start = nothing, iterations = 0, status = nothing, trace_offset = 0, trace = nothing)
+    boundary_restart = (; attempted = false, uniqueness = Int[], residual = false,
+        origin = nothing, start = nothing, iterations = 0, status = nothing,
+        trace_offset = 0, trace = nothing)
     if final_run.converged && final_run.line_search_success && accepted_iterations < iterations
         stuck_at = Float64.(final_run.minimizer)
         stuck_value = evaluate(stuck_at)
         # Only a point the gradient test would pass can be a false optimum.
-        stuck = stuck_value.status == :ok &&
+        stuck_check = stuck_value.status == :ok &&
                 norm(stuck_value.gradient, Inf) <= final_gradient_tol ?
-            _arc1_fa_boundary_check(ctx, scale .* stuck_at, k, stuck_value).violated_uniqueness : Int[]
-        if !isempty(stuck)
+            _arc1_fa_boundary_check(ctx, scale .* stuck_at, k, stuck_value) : nothing
+        stuck = stuck_check === nothing ? Int[] : stuck_check.violated_uniqueness
+        ng = k == 0 ? 4 : 8
+        lifted_residual = stuck_check === nothing ||
+            stuck_check.residual_score_min_eigenvalue === nothing ||
+            stuck_check.residual_score_min_eigenvalue >= -stuck_check.tolerance ? nothing :
+            _arc1_fa_residual_lift(coordinates.trait_scale,
+                scale[(ng + 1):end] .* stuck_at[(ng + 1):end], stuck_value.residual_score)
+        if !isempty(stuck) || lifted_residual !== nothing
             restart = copy(stuck_at)
             first_eta = k == 0 ? 0 : 4
             for j in stuck
                 restart[first_eta + j] = max(restart[first_eta + j],
                     log(_ARC1_FA_BOUNDARY_RESTART_FRACTION * coordinates.trait_scale[j]^2))
             end
+            lifted_residual === nothing ||
+                (restart[(ng + 1):end] .= lifted_residual ./ scale[(ng + 1):end])
             if evaluate(restart).status == :ok
                 line_search_stats.terminal_reason = nothing
                 remaining = iterations - accepted_iterations
                 rerun = run_bfgs(restart, remaining)
-                boundary_restart = (; attempted = true, uniqueness = stuck, origin = stuck_at,
+                boundary_restart = (; attempted = true, uniqueness = stuck,
+                    residual = lifted_residual !== nothing, origin = stuck_at,
                     start = restart, iterations = Int(rerun.iterations), status = rerun.status,
                     trace_offset = accepted_iterations, trace = rerun.trace)
                 accepted_iterations += Int(rerun.iterations)
@@ -1323,7 +1370,30 @@ function _arc1_fa_bfgs(ctx::_Arc1FASpectralContext, params0, k;
         end
     end
     line_search_success = final_run.line_search_success
-    raw = (; phat = scale .* Float64.(final_run.minimizer),
+    phat = scale .* Float64.(final_run.minimizer)
+    # `arc1_v1` needs fl(floor + exp(eta_j)) > floor, that is
+    # exp(eta_j) > ulp(floor) / 2 (about 7e-21, eta_j > -46.4). A uniqueness
+    # whose optimum is the floor has no finite eta: BFGS walks eta_j down to
+    # that edge, where the minus side of the central difference leaves the
+    # domain and a correct optimum fails its certificate. Such a point is
+    # reported at excess 1e-12 * floor = 1e-16 instead. That moves psi_j by
+    # less than 1e-16, so the scaled objective by less than 1e-16 * |SG_jj|,
+    # below what Float64 resolves in it, and it leaves room for both
+    # difference steps (at most about 1e-2 in eta). The moved point is the one
+    # assessed: gradient, both difference sweeps and the one-sided boundary
+    # conditions are all evaluated there.
+    floor_projection = Int[]
+    if optimizer_policy == "arc1_v1" && all(isfinite, phat)
+        first_eta = k == 0 ? 0 : 4
+        eta_min = log(_ARC1_FA_V1_MIN_EXCESS_FRACTION * FA_UNIQUENESS_FLOOR)
+        for j in 1:4
+            if phat[first_eta + j] < eta_min
+                phat[first_eta + j] = eta_min
+                push!(floor_projection, j)
+            end
+        end
+    end
+    raw = (; phat,
            optimizer_converged = final_run.converged,
            line_search_success,
            iterations = accepted_iterations,
@@ -1342,8 +1412,10 @@ function _arc1_fa_bfgs(ctx::_Arc1FASpectralContext, params0, k;
     return merge(assessed, (; status, algorithm = :bfgs_hager_zhang,
         line_search_stats = raw.line_search_stats,
         line_search_recovery = recovery,
+        floor_projection,
         boundary_restart = (; attempted = boundary_restart.attempted,
-            uniqueness = boundary_restart.uniqueness, origin = boundary_restart.origin,
+            uniqueness = boundary_restart.uniqueness, residual = boundary_restart.residual,
+            origin = boundary_restart.origin,
             start = boundary_restart.start, iterations = boundary_restart.iterations,
             status = boundary_restart.status)))
 end
