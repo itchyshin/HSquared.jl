@@ -105,6 +105,19 @@ end
 @testset "numeric ids are never merged by rounding (R: format(x, scientific = FALSE))" begin
     @test HSquared._id_character([12345678.0, 12345679.0, 20261234567.0, 12345678.5, 9999999.9, 1234567.25, 1.123456789, 3.0]) ==
         ["12345678", "12345679", "20261234567", "12345678", "10000000", "1234567", "1.123457", "3"]
+    @test HSquared._as_character([1234567890123401.0, 1234567890123402.0, 12345678901234567.0, 100000.0, 0.1 + 0.2, 1 / 3]) ==
+        ["1234567890123401", "1234567890123402", "12345678901234568", "1e+05", "0.3", "0.333333333333333"]   # as.character()
+    # numbers that would still share a label are refused, not merged
+    @test_throws HSquaredError HSquared._id_character([12345678.25, 12345678.5])
+    @test_throws HSquaredError HSquared._as_character([1.0e15, 1.0e15 + 1])
+    # ids of 16 digits against the row names of a relationship matrix, and a missing id
+    n16 = [1234567890123400 + i for i in 1:6]
+    K = HSMatrix([i == j ? 1.0 : 0.1 for i in 1:6, j in 1:6]; rownames = string.(n16), colnames = string.(n16))
+    only = hs_control(; engine = "validate")
+    r = hsquared(@hs(y ~ relmat(1 | id, K = K)), (; id = Float64.(n16), y = 1.0:6.0); control = only).random
+    @test r[first(keys(r))].values == string.(n16)
+    e = try hsquared(@hs(y ~ relmat(1 | id, K = K)), (; id = [missing; string.(n16[2:6])], y = 1.0:6.0); control = only) catch err; err end
+    @test e isa HSquaredError && occursin("cannot contain missing", e.message)
     # an integer id column with decimal parent columns, as other software writes them when parents are missing
     for off in (20190000, 20261230000)
         ids = collect(off .+ (1:6))

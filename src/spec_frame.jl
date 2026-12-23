@@ -118,7 +118,8 @@ function _sig_digits(x::Float64, digits::Int)
 end
 
 # R's as.character(<double>): up to 15 significant digits, scientific notation
-# only when it is strictly shorter than fixed notation.
+# only when it is strictly shorter than fixed notation. Fixed notation keeps every
+# digit before the decimal point, as R does.
 function _fmt_double(x::Float64, digits::Int = 15)
     isnan(x) && return "NaN"
     isinf(x) && return x > 0 ? "Inf" : "-Inf"
@@ -127,7 +128,7 @@ function _fmt_double(x::Float64, digits::Int = 15)
     r = round(x; sigdigits = d)
     sci = Base.Ryu.writeexp(r, d - 1)
     e = parse(Int, split(sci, 'e')[2])
-    fixed = Base.Ryu.writefixed(r, max(d - 1 - e, 0))
+    fixed = Base.Ryu.writefixed(x, max(d - 1 - e, 0))
     return length(fixed) <= length(sci) ? fixed : sci
 end
 
@@ -194,13 +195,19 @@ _r_as_character(x::Symbol) = String(x)
 _r_as_character(x) = string(x)
 
 # R's hs_as_id_character(): numbers print in fixed notation, everything else as.character.
-function _id_character(col)
-    return Union{Missing,String}[
-        ismissing(v) ? missing : (v isa Real && !(v isa Bool) ? _format_fixed(v) : _r_as_character(v)) for v in col
-    ]
-end
+_id_character(col) = _column_text(v -> v isa Real && !(v isa Bool) ? _format_fixed(v) : _r_as_character(v), col)
+_as_character(col) = _column_text(_r_as_character, col)
 
-_as_character(col) = Union{Missing,String}[ismissing(v) ? missing : _r_as_character(v) for v in col]
+# Different numbers must stay different labels. R merges them silently when they share their first digits
+# (12345678.25 and 12345678.5); here that is an error, because it would join different individuals.
+function _column_text(text, col)
+    out = Union{Missing,String}[ismissing(v) ? missing : text(v) for v in col]
+    if nonmissingtype(eltype(col)) <: AbstractFloat
+        length(unique(skipmissing(out))) == length(unique(skipmissing(col))) || _stop(
+            "Some different numbers in an ID or group column become the same text. Store the column as integers or text.")
+    end
+    return out
+end
 
 # ------------------------------------------------------------ data columns
 

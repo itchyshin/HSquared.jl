@@ -704,6 +704,12 @@ function _pedigree_column_picks(names)
     return picks
 end
 
+function _observed_ids(md::_ModelData, group::AbstractString)
+    ids = _as_character(md.cols[group])
+    any(ismissing, ids) && _stop("`data` column `", group, "` cannot contain missing, empty, or `0` IDs.")
+    return String[v for v in ids]
+end
+
 function _normalize_parent(col)
     ids = _id_character(col)
     return Union{Missing,String}[(ismissing(v) || v == "" || v == "0") ? missing : v for v in ids]
@@ -1304,7 +1310,7 @@ function _parse_supplied_relmat_call(call, md)
     mat = _validate_relmat_matrix(_eval_matrix_arg(_named_get(named, arg_used), md, arg_used), arg_used)
     relinv = arg_used == "K" ? HSMatrix(_dense(mat) \ Matrix{Float64}(I, size(mat, 1), size(mat, 1)); rownames = mat.rownames, colnames = mat.colnames) : mat
     relinv_ids = mat.rownames
-    observed = String[v for v in _as_character(md.cols[group])]
+    observed = _observed_ids(md, group)
     unknown = [o for o in unique(observed) if !(o in Set(relinv_ids))]
     isempty(unknown) || _stop(_unknown_ids_message(term, arg_used, unknown, "dimnames"))
     return (type = term, term = _deparse(call), design = "intercept", group = group, values = observed, ids = relinv_ids,
@@ -1349,7 +1355,7 @@ function _parse_relinv_primary_call(call, md)
     end
     length(supplied) > 1 && _stop("`genomic()` takes exactly one of `Ginv` or `markers`.")
     arg_used = supplied[1]
-    observed = String[v for v in _as_character(md.cols[group])]
+    observed = _observed_ids(md, group)
 
     if arg_used == "markers"
         markers = _validate_genomic_markers(_eval_matrix_arg(_named_get(named, "markers"), md, "markers"))
@@ -1427,7 +1433,7 @@ function _parse_single_step_construct(call, nms, vals, group, md)
             "`single_step(1 | id, Hinv = Hinv)`.")
     end
     markers = _validate_genomic_markers(markers)
-    observed = String[v for v in _as_character(md.cols[group])]
+    observed = _observed_ids(md, group)
     pedigree = _validate_pedigree(ped_df, md.cols[group], group)
     ped_ids = pedigree.ids
     geno_ids = _rownames(markers)

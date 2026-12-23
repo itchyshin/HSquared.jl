@@ -172,6 +172,8 @@ heritability(hsquared(hs"weight ~ sex + age:sex + animal(1 | id, pedigree = ped)
   lists the valid names.
 - **Text columns** are ordered as an English R session orders them (`a`, `A`, `b`,
   `B`). Use `HSFactor` to set the order.
+- **Decimal ids.** If different numbers in an id column would get the same label
+  (`12345678.25` and `12345678.5`), Julia stops. R joins them without a message.
 - **Functions inside a formula.** `factor()`, `poly()`, `I()` and common arithmetic
   work. For others, such as `round()`, compute the column first.
 - **The warning about experimental `cbind()` models** appears on every such fit. R
