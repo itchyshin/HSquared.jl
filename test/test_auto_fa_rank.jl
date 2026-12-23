@@ -61,6 +61,17 @@ function _auto_fa_fixture(; n = 12, seed = 20261001, informative = true)
     return (; Y, X = ones(n, 1), Z = Matrix{Float64}(I, n, n), ped, A, G, R, ids)
 end
 
+# Run the arc1_v1 selector with a controlled optimizer: `runner` gets the
+# selector's own objective for the rank being fitted.
+function _auto_fa_select(Y, X, Z, ped; attempt_runner, kwargs...)
+    runner = function (ctx, params0, rank, start_id)
+        objective = p -> HSquared._arc1_fa_exact_objective_gradient(ctx, p, rank).raw_objective
+        return attempt_runner(objective, params0, 2_000, rank, start_id)
+    end
+    return HSquared._arc1_select_fa_rank(Y, X, Z, ped; optimizer_policy = "arc1_v1",
+        attempt_runner = runner, kwargs...)
+end
+
 @testset "automatic FA independent ordering and confounding witnesses" begin
     d = _auto_fa_fixture()
     ell = _auto_fa_dense_reml(d.Y, d.X, d.A, d.G, d.R).loglik
@@ -114,7 +125,7 @@ end
         end
     end
     runner = runner_for(canonical_traits)
-    base = HSquared._select_fa_rank(d.Y, d.X, d.Z, d.ped; ids=d.ids,
+    base = _auto_fa_select(d.Y, d.X, d.Z, d.ped; ids=d.ids,
         traits=canonical_traits, attempt_runner=runner)
     @test base.selection_status == :selected
     @test base.selected_rank == 0
@@ -129,7 +140,7 @@ end
     # object. The independent dense REML oracle fixes the expected same G/R;
     # the returned ID-indexed BLUP matrix must agree after mapping by IDs.
     ap = [12, 3, 8, 1, 7, 2, 11, 4, 9, 6, 5, 10]
-    animal = HSquared._select_fa_rank(d.Y[ap, :], d.X[ap, :], d.Z[ap, :], d.ped;
+    animal = _auto_fa_select(d.Y[ap, :], d.X[ap, :], d.Z[ap, :], d.ped;
         ids=d.ids, traits=["a", "b", "c", "d"], attempt_runner=runner)
     @test animal.selection_status == :selected
     @test animal.selected_rank == base.selected_rank
@@ -145,7 +156,7 @@ end
     tp = [3, 1, 4, 2]
     permuted_traits = canonical_traits[tp]
     trait_runner = runner_for(permuted_traits)
-    trait = HSquared._select_fa_rank(d.Y[:, tp], d.X, d.Z, d.ped; ids=d.ids,
+    trait = _auto_fa_select(d.Y[:, tp], d.X, d.Z, d.ped; ids=d.ids,
         traits=permuted_traits, attempt_runner=trait_runner)
     @test trait.selection_status == :selected
     @test trait.selected_rank == base.selected_rank
@@ -162,7 +173,7 @@ end
     # Negative control: permuting responses but leaving Z in the old order is
     # a different model. Its independently evaluated likelihood must not pass
     # as an order-preserving transformation.
-    wrong = HSquared._select_fa_rank(d.Y[ap, :], d.X[ap, :], d.Z, d.ped;
+    wrong = _auto_fa_select(d.Y[ap, :], d.X[ap, :], d.Z, d.ped;
         ids=d.ids, traits=canonical_traits, attempt_runner=runner)
     @test wrong.selection_status == :selected
     @test abs(wrong.selected_fit.loglik - animal.selected_fit.loglik) > 1e-6
@@ -262,30 +273,22 @@ end
     @test isfinite(matched_dense_ll) && isfinite(unmatched_dense_ll)
     @test abs(matched_dense_ll - unmatched_dense_ll) > 1e-8
     small_p = vcat(small_theta, HSquared._cov_to_chol_params(small_R, 4))
-    matched_runner = function (objective, params0, iterations, rank, start_id)
-        rank == 0 || error("K1 is deliberately unavailable in O1 comparator control")
-        return (; phat=copy(small_p), objective=objective(small_p), converged=true,
-                iterations=1, optimizer_status="matched-floor comparator control")
-    end
-    matched_result = HSquared._select_fa_rank(small_y, d.X, d.Z, d.ped;
-        ids=d.ids, attempt_runner=matched_runner)
-    matched_k0 = only(filter(a -> a.rank == 0, matched_result.attempts))
+    # The selector refuses traits this small, so the receipt check is called on
+    # its own, with the selector's own context.
+    small_ctx = HSquared._fa_rank_context(small_y, d.X, d.Z, d.ped, nothing)
+    receipt(objective, status) = HSquared._fa_rank_evaluate_attempt(small_ctx, 0, :default, 0,
+        small_p, (; phat=copy(small_p), objective, converged=true, iterations=1,
+                  optimizer_status=status))
+    matched_k0 = receipt(HSquared._fa_rank_objective(small_p, small_ctx, 0),
+        "matched-floor comparator control")
     @test matched_k0.status == :completed
     @test isapprox(matched_k0.loglik, matched_dense_ll; atol=1e-8, rtol=0)
     @test matched_k0.eligible
 
-    unmatched_receipt_runner = function (objective, params0, iterations, rank, start_id)
-        rank == 0 || error("K1 is deliberately unavailable in O1 comparator control")
-        # The optimizer reports the independently evaluated no-floor score,
-        # despite returning parameters that encode the matched-floor G.
-        return (; phat=copy(small_p), objective=-unmatched_dense_ll,
-                converged=true, iterations=1,
-                optimizer_status="mismatched no-floor comparator control")
-    end
-    unmatched_result = HSquared._select_fa_rank(small_y, d.X, d.Z, d.ped;
-        ids=d.ids, attempt_runner=unmatched_receipt_runner)
-    unmatched_k0 = only(filter(a -> a.rank == 0, unmatched_result.attempts))
-    @test unmatched_result.selection_status == :unavailable
+    # The optimizer reports the independently evaluated no-floor score,
+    # despite returning parameters that encode the matched-floor G.
+    unmatched_k0 = receipt(-unmatched_dense_ll, "mismatched no-floor comparator control")
+    @test !unmatched_k0.eligible
     @test unmatched_k0.finite_objective === true
     @test unmatched_k0.status == :failed
     @test occursin("independent dense objective discrepancy", unmatched_k0.reason)
@@ -303,12 +306,12 @@ end
         return (; phat=p, objective=objective(p), converged=true,
                 iterations=1, optimizer_status="injected")
     end
-    result = HSquared._select_fa_rank(d.Y, d.X, d.Z, d.ped;
+    result = _auto_fa_select(d.Y, d.X, d.Z, d.ped;
         ids=d.ids, attempt_runner=runner)
     @test result.selection_status == :unavailable
     @test result.selected_rank === nothing
-    @test length(calls) == 4
-    @test length(result.attempts) == 4
+    @test length(calls) == 24
+    @test length(result.attempts) == 24
     @test all(a.rank == 0 || a.status == :failed for a in result.attempts)
     @test length(result.candidate_summary) == 2
     @test result.candidate_summary[1].eligible
@@ -349,7 +352,7 @@ end
             return (; phat=p, objective=reported, converged=true,
                     iterations=1, optimizer_status="injected")
         end
-        result = HSquared._select_fa_rank(d.Y, d.X, d.Z, d.ped;
+        result = _auto_fa_select(d.Y, d.X, d.Z, d.ped;
             ids=d.ids, attempt_runner=runner)
         @test result.selection_status == :unavailable
         @test result.selected_rank === nothing
@@ -366,14 +369,16 @@ end
     # Invalid optimizer minima cannot contaminate cross-start range or the
     # start-sensitivity flag. K0 is retained as an eligible ordinary winner;
     # every K1 receipt is independently rejected by the same +0.01 offset.
+    first_k0 = Ref{Any}(nothing)
     offset_runner = function (objective, params0, iterations, rank, start_id)
-        p = copy(params0)
+        rank == 0 && first_k0[] === nothing && (first_k0[] = copy(params0))
+        p = rank == 0 ? copy(first_k0[]) : copy(params0)
         value = objective(p)
         rank == 1 && (value += 0.01)
         return (; phat=p, objective=value, converged=true, iterations=1,
                 optimizer_status="offset negative control")
     end
-    offset = HSquared._select_fa_rank(d.Y, d.X, d.Z, d.ped;
+    offset = _auto_fa_select(d.Y, d.X, d.Z, d.ped;
         ids=d.ids, attempt_runner=offset_runner)
     @test offset.selection_status == :unavailable
     @test offset.candidate_summary[1].eligible
@@ -401,7 +406,7 @@ end
         return (; phat=p, objective=objective(p), converged=true, iterations=1,
                 optimizer_status="finite objective covariance control")
     end
-    finite_r = HSquared._select_fa_rank(d.Y, d.X, d.Z, d.ped;
+    finite_r = _auto_fa_select(d.Y, d.X, d.Z, d.ped;
         ids=d.ids, attempt_runner=finite_semidefinite_r)
     bad_finite_r = filter(a -> a.rank == 0, finite_r.attempts)
     @test !isempty(bad_finite_r)
@@ -428,7 +433,7 @@ end
         return (; phat=p, objective=objective(p), converged=true,
                 iterations=1, optimizer_status="injected known covariance")
     end
-    result = HSquared._select_fa_rank(Y, d.X, d.Z, d.ped; ids=d.ids,
+    result = _auto_fa_select(Y, d.X, d.Z, d.ped; ids=d.ids,
         traits=["t1", "t2", "t3", "t4"], attempt_runner=runner)
     @test result.selection_status == :selected
     @test result.selected_rank == 1
@@ -457,7 +462,6 @@ end
 
 @testset "automatic FA refuses non-PD covariance receipts and sole survivor" begin
     d = _auto_fa_fixture()
-    c = HSquared.FA_UNIQUENESS_FLOOR
     semidefinite_r = function (objective, params0, iterations, rank, start_id)
         p = copy(params0)
         if rank == 0
@@ -472,7 +476,7 @@ end
         return (; phat=p, objective=objective(p), converged=true,
                 iterations=1, optimizer_status="semidefinite residual control")
     end
-    rbad = HSquared._select_fa_rank(d.Y, d.X, d.Z, d.ped;
+    rbad = _auto_fa_select(d.Y, d.X, d.Z, d.ped;
         ids=d.ids, attempt_runner=semidefinite_r)
     @test rbad.selection_status == :unavailable
     badr = filter(a -> a.rank == 0, rbad.attempts)
@@ -496,7 +500,7 @@ end
         return (; phat=p, objective=objective(p), converged=true,
                 iterations=1, optimizer_status="finite ill-conditioned G control")
     end
-    gbig = HSquared._select_fa_rank(d.Y, d.X, d.Z, d.ped;
+    gbig = _auto_fa_select(d.Y, d.X, d.Z, d.ped;
         ids=d.ids, attempt_runner=huge_loading)
     badg = filter(a -> a.rank == 1, gbig.attempts)
     @test !isempty(badg)
@@ -509,7 +513,7 @@ end
     @test gbig.candidate_summary[2].reason !== nothing
 
     # A sole eligible K0 candidate is not a permitted automatic winner.
-    sole = HSquared._select_fa_rank(d.Y, d.X, d.Z, d.ped; ids=d.ids,
+    sole = _auto_fa_select(d.Y, d.X, d.Z, d.ped; ids=d.ids,
         attempt_runner=function (objective, params0, iterations, rank, start_id)
             rank == 1 && error("sole-survivor FA failure")
             p = copy(params0)
@@ -524,17 +528,10 @@ end
     @test sole.candidate_summary[2].reason !== nothing
     @test all(a -> a.rank == 1 ? a.status == :failed && a.reason !== nothing :
               a.status == :completed, sole.attempts)
-
-    # At the exact floor, the diagonal-derived FA initializer would have
-    # zero loading and is refused before an optimizer attempt is created.
-    fake = (; genetic_covariance=Diagonal(fill(c, 4)),
-            residual_covariance=Matrix{Float64}(I, 4, 4))
-    @test_throws ArgumentError HSquared._fa_rank_retry_params(fake)
 end
 
 @testset "automatic FA near-floor flags and persistent non-nesting refusal" begin
     d = _auto_fa_fixture()
-    c = HSquared.FA_UNIQUENESS_FLOOR
     delta = 5e-7
     rparams = HSquared._cov_to_chol_params(d.R, 4)
     p0 = vcat(log.(fill(delta, 4)), rparams)
@@ -544,7 +541,7 @@ end
         return (; phat=p, objective=objective(p), converged=true, iterations=1,
                 optimizer_status="eligible near-floor witness")
     end
-    near = HSquared._select_fa_rank(d.Y, d.X, d.Z, d.ped; ids=d.ids,
+    near = _auto_fa_select(d.Y, d.X, d.Z, d.ped; ids=d.ids,
         attempt_runner=near_floor_runner)
     @test near.selection_status == :selected
     @test near.selected_rank == 0
@@ -556,108 +553,39 @@ end
     @test all(a -> a.near_floor === true && a.status == :completed, near.attempts)
     @test all(a -> all(x -> 0 < x <= 1e-6, a.floor_distances), near.attempts)
 
-    # Reuse the finite better-unconverged construction with a deliberately bad
-    # but valid retry receipt. The selector must measure the L=0 witness and
-    # refuse persistent K1 non-nesting after spending its sole retry.
-    calls = Tuple{Int,Symbol}[]
-    diagonal_objective = Ref(NaN)
-    best_fa_params = function (objective, start)
-        candidates = Vector{Vector{Float64}}()
-        for loading_scale in (0.0, 0.25, 0.5, 1.0, 1.5),
-            uniqueness_shift in (-2.0, -1.0, 0.0, 1.0, 2.0),
-            residual_shift in (-1.0, 0.0, 1.0, 2.0)
-            p = copy(start)
-            p[1:4] .*= loading_scale
-            p[5:8] .+= uniqueness_shift
-            p[9:end] .+= residual_shift
-            push!(candidates, p)
-        end
-        scores = [objective(p) for p in candidates]
-        valid = findall(isfinite, scores)
-        i = valid[argmin(scores[valid])]
-        return candidates[i], scores[i]
-    end
+    # Every K1 start returns a valid, converged, deliberately worse fit. The
+    # selector must measure the L=0 witness and refuse K1 below the diagonal fit.
     nonnested_runner = function (objective, params0, iterations, rank, start_id)
-        push!(calls, (rank, start_id))
-        if rank == 0
-            p = copy(params0)
-            p[1:4] .-= 2.0
-            p[5:end] .+= 1.5
-            value = objective(p)
-            diagonal_objective[] = value
-            return (; phat=p, objective=value, converged=true,
-                    iterations=1, optimizer_status="weak diagonal for non-nesting control")
-        elseif rank == 1 && start_id in (:default, :balanced)
-            p, value = best_fa_params(objective, params0)
-            value < diagonal_objective[] - 1e-3 ||
-                error("failed to create a better unconverged FA control")
-            return (; phat=p, objective=value, converged=false, iterations=1,
-                    optimizer_status="better but unconverged non-nesting control")
-        end
         p = copy(params0)
-        # Inflate each residual Cholesky diagonal: valid R, deliberately worse
-        # likelihood than the matched diagonal fit, while retaining nonzero L.
-        for j in (9, 13, 16, 18)
-            p[j] += 3.0
-        end
+        # Inflate each residual Cholesky diagonal: valid R, worse likelihood,
+        # while retaining nonzero L.
+        rank == 1 && (p[[9, 13, 16, 18]] .+= 3.0)
         return (; phat=p, objective=objective(p), converged=true, iterations=1,
-                optimizer_status="persistent non-nesting retry control")
+                optimizer_status="persistent non-nesting control")
     end
-    nonnested = HSquared._select_fa_rank(d.Y, d.X, d.Z, d.ped; ids=d.ids,
+    nonnested = _auto_fa_select(d.Y, d.X, d.Z, d.ped; ids=d.ids,
         attempt_runner=nonnested_runner)
-    @test count(==((1, :diagonal_retry)), calls) == 1
-    @test length(nonnested.attempts) <= 4
     @test nonnested.nesting_witness_discrepancy !== nothing
     @test nonnested.nesting_witness_discrepancy <= 1e-8
     @test nonnested.selection_status == :unavailable
     @test nonnested.selected_rank === nothing
     @test occursin("FA likelihood remains non-nested below the diagonal fit", nonnested.reason)
     @test nonnested.candidate_summary[1].eligible && nonnested.candidate_summary[2].eligible
-    retry = only(filter(a -> a.rank == 1 && a.start_id == :diagonal_retry,
-        nonnested.attempts))
-    diagonal = only(filter(a -> a.rank == 0, nonnested.attempts))
-    better_unconverged = filter(a -> a.rank == 1 && a.status == :completed &&
-        a.converged === false, nonnested.attempts)
-    @test !isempty(better_unconverged)
-    @test all(a -> a.loglik !== nothing && isfinite(a.loglik) &&
-        a.loglik > nonnested.candidate_summary[1].loglik + 1e-3,
-        better_unconverged)
-    @test retry.loglik < diagonal.loglik - 1e-6
-    @test all(a -> a.status !== :unattempted, nonnested.attempts)
+    @test nonnested.candidate_summary[2].loglik < nonnested.candidate_summary[1].loglik - 1e-6
+    @test all(a -> a.status == :completed, nonnested.attempts)
 end
 
-@testset "automatic FA bounded retry and interrupt ledger" begin
+@testset "automatic FA interrupt ledger" begin
     d = _auto_fa_fixture()
-    calls = Tuple{Int,Symbol}[]
-    runner = function (objective, params0, iterations, rank, start_id)
-        push!(calls, (rank, start_id))
-        if rank == 1 && start_id == :default
-            p = copy(params0); p[1:4] .= 0.0; p[5:8] .-= 2.0
-            return (; phat=p, objective=objective(p), converged=true,
-                    iterations=1, optimizer_status="injected")
-        end
-        p = copy(params0)
-        return (; phat=p, objective=objective(p), converged=true,
-                iterations=1, optimizer_status="injected")
-    end
-    retried = HSquared._select_fa_rank(d.Y, d.X, d.Z, d.ped;
-        ids=d.ids, attempt_runner=runner)
-    @test count(x -> x == (1, :diagonal_retry), calls) == 1
-    @test length(retried.attempts) <= 4
-    @test length(retried.candidate_summary) == 2
-    retry_row = only(filter(a -> a.rank == 1 && a.start_id == :diagonal_retry,
-        retried.attempts))
-    @test all(!iszero, retry_row.initial_parameters[1:4])
-    @test all(isfinite, retry_row.initial_parameters[1:4])
-
+    started(ledger) = filter(a -> a.attempted, ledger.attempts)
     ledger = Ref{Any}(nothing)
     interrupting = (objective, params0, iterations, rank, start_id) ->
         throw(InterruptException())
-    @test_throws InterruptException HSquared._select_fa_rank(
+    @test_throws InterruptException _auto_fa_select(
         d.Y, d.X, d.Z, d.ped; ids=d.ids, ledger_sink=ledger,
         attempt_runner=interrupting)
     @test ledger[] !== nothing
-    @test length(ledger[].attempts) == 1
+    @test length(started(ledger[])) == 1
     @test ledger[].attempts[1].status == :interrupted
     @test ledger[].selection_status == :interrupted
 
@@ -669,15 +597,15 @@ end
         return (; phat=p, objective=objective(p), converged=true,
                 iterations=1, optimizer_status="injected")
     end
-    @test_throws InterruptException HSquared._select_fa_rank(
+    @test_throws InterruptException _auto_fa_select(
         d.Y, d.X, d.Z, d.ped; ids=d.ids, ledger_sink=ledger,
         attempt_runner=between)
-    @test length(ledger[].attempts) == 2
+    @test length(started(ledger[])) == 2
     @test ledger[].attempts[1].status != :interrupted
     @test ledger[].attempts[2].status == :interrupted
 
     between_candidates = Ref{Any}(nothing)
-    @test_throws InterruptException HSquared._select_fa_rank(
+    stopped = _auto_fa_select(
         d.Y, d.X, d.Z, d.ped; ids=d.ids, ledger_sink=between_candidates,
         checkpoint=() -> throw(InterruptException()),
         attempt_runner=(objective, params0, iterations, rank, start_id) -> begin
@@ -685,118 +613,46 @@ end
             (; phat=p, objective=objective(p), converged=true,
                iterations=1, optimizer_status="injected")
         end)
+    @test stopped.selection_status == :interrupted
     @test between_candidates[].selection_status == :interrupted
-    @test length(between_candidates[].attempts) == 1
+    @test length(started(between_candidates[])) == 1
     @test between_candidates[].candidate_summary[1].status == :completed
     @test between_candidates[].candidate_summary[2].status == :unattempted
 end
 
-@testset "automatic FA better-unconverged retry trigger and bounded refusal" begin
+@testset "automatic FA interruption at each kind of start" begin
     d = _auto_fa_fixture()
-    calls = Tuple{Int,Symbol}[]
-    diagonal_params = Ref{Any}(nothing)
-    diagonal_objective = Ref(NaN)
-    best_fa_params = function (objective, start)
-        candidates = Vector{Vector{Float64}}()
-        for loading_scale in (0.0, 0.25, 0.5, 1.0, 1.5),
-            uniqueness_shift in (-2.0, -1.0, 0.0, 1.0, 2.0),
-            residual_shift in (-1.0, 0.0, 1.0, 2.0)
-            p = copy(start)
-            p[1:4] .*= loading_scale
-            p[5:8] .+= uniqueness_shift
-            p[9:end] .+= residual_shift
-            push!(candidates, p)
-        end
-        scores = [objective(p) for p in candidates]
-        eligible = findall(i -> isfinite(scores[i]), eachindex(scores))
-        isempty(eligible) && error("test could not construct a finite FA receipt")
-        i = eligible[argmin(scores[eligible])]
-        return candidates[i], scores[i]
-    end
-    runner = function (objective, params0, iterations, rank, start_id)
-        push!(calls, (rank, start_id))
-        if rank == 0
-            # Make the sole eligible K0 receipt deliberately poor. The FA
-            # starts and retry still use the same observed data.
-            p = copy(params0)
-            p[1:4] .-= 2.0
-            p[5:end] .+= 1.5
-            diagonal_params[] = copy(p)
-            value = objective(p)
-            diagonal_objective[] = value
-            return (; phat=p, objective=value, converged=true,
-                    iterations=1, optimizer_status="injected weak diagonal")
-        elseif rank == 1 && start_id == :default
-            p, value = best_fa_params(objective, params0)
-            value < diagonal_objective[] - 1e-3 ||
-                error("test failed to make the unconverged FA receipt better than K0")
-            return (; phat=p, objective=value, converged=false,
-                    iterations=1, optimizer_status="injected better unconverged")
-        elseif rank == 1 && start_id == :balanced
-            # Use the same K0 parameters and zero loadings. This avoids
-            # covariance round trips and keeps the nested start reproducible.
-            p = vcat(zeros(4), diagonal_params[])
-            return (; phat=p, objective=objective(p), converged=true,
-                    iterations=1, optimizer_status="injected nested diagonal")
-        end
-        p = copy(params0)
-        return (; phat=p, objective=objective(p), converged=true,
-                iterations=1, optimizer_status="injected diagonal retry")
-    end
-    result = HSquared._select_fa_rank(d.Y, d.X, d.Z, d.ped;
-        ids=d.ids, attempt_runner=runner)
-    @test count(x -> x == (1, :diagonal_retry), calls) == 1
-    @test length(result.attempts) == 4
-    @test result.selection_status == :unavailable
-    @test occursin("better finite unconverged FA attempt", result.reason)
-    @test result.start_sensitive
-    better_unconverged = filter(a -> a.rank == 1 && a.status == :completed &&
-        a.converged === false, result.attempts)
-    @test !isempty(better_unconverged)
-    @test all(a -> a.loglik !== nothing && isfinite(a.loglik) &&
-        a.loglik > result.candidate_summary[1].loglik + 1e-3,
-        better_unconverged)
-end
-
-@testset "automatic FA interruption at each initial and retry start" begin
-    d = _auto_fa_fixture()
-    targets = ((0, :default), (1, :default), (1, :balanced), (1, :diagonal_retry))
+    targets = ((0, Symbol("split_0.05")), (0, :default), (1, :default), (1, :balanced),
+        (1, Symbol("derived_a0.1_s0")))
     for target in targets
         ledger = Ref{Any}(nothing)
         runner = function (objective, params0, iterations, rank, start_id)
             (rank, start_id) == target && throw(InterruptException())
             p = copy(params0)
-            if rank == 1 && start_id != :diagonal_retry
-                p[1:4] .= 0.0
-                p[5:8] .-= 2.0
-            elseif rank == 1 && start_id == :diagonal_retry
-                # Reaching this target means both initial FA starts completed
-                # and the contract's single retry was authorized.
-                p[1:4] .= 0.0
-                p[5:8] .-= 2.0
-            end
             return (; phat=p, objective=objective(p), converged=true,
                     iterations=1, optimizer_status="injected interruption witness")
         end
-        @test_throws InterruptException HSquared._select_fa_rank(
+        @test_throws InterruptException _auto_fa_select(
             d.Y, d.X, d.Z, d.ped; ids=d.ids, ledger_sink=ledger,
             attempt_runner=runner)
         @test ledger[] !== nothing
         @test ledger[].selection_status == :interrupted
-        @test !isempty(ledger[].attempts)
-        @test ledger[].attempts[end].status == :interrupted
-        @test (ledger[].attempts[end].rank, ledger[].attempts[end].start_id) == target
-        @test all(a -> a.attempted, ledger[].attempts)
+        stopped = only(filter(a -> a.status == :interrupted, ledger[].attempts))
+        @test (stopped.rank, stopped.start_id) == target
+        @test stopped.attempted
+        at = findfirst(a -> a.status == :interrupted, ledger[].attempts)
+        @test all(a -> a.attempted, ledger[].attempts[1:at])
+        @test all(a -> !a.attempted && a.status == :unattempted, ledger[].attempts[(at + 1):end])
     end
 end
 
-@testset "automatic FA rejects forbidden data and confounded pedigree designs" begin
+@testset "automatic FA rejects forbidden data and confounded pedigree designs ($policy)" for policy in ("arc1_v1", "arc1_v2")
     d = _auto_fa_fixture()
     unsupported = select_fa_rank(d.Y, hcat(d.X, collect(1.0:size(d.Y, 1))), d.Z, d.ped;
-        ids=d.ids)
+        ids=d.ids, optimizer_policy=policy)
     @test unsupported.selection_status == :unsupported_input
     @test isempty(unsupported.attempts)
-    @test all(row.status == :unattempted for row in unsupported.candidate_summary)
+    @test all(row.status == :unsupported_input for row in unsupported.candidate_summary)
 
     missing = copy(d.Y); missing[1, 2] = NaN
     bad_cases = (
@@ -807,18 +663,20 @@ end
             ["a", "b", "c", "d"]),
     )
     for (Y, X, Z, ped, ids, traits) in bad_cases
-        refused = select_fa_rank(Y, X, Z, ped; ids=ids, traits=traits)
+        refused = select_fa_rank(Y, X, Z, ped; ids=ids, traits=traits,
+            optimizer_policy=policy)
         @test refused.selection_status == :unsupported_input
         @test isempty(refused.attempts)
-        @test all(row.status == :unattempted for row in refused.candidate_summary)
+        @test all(row.status == :unsupported_input for row in refused.candidate_summary)
     end
     too_few = select_fa_rank(d.Y[1:2, :], d.X[1:2, :], d.Z[1:2, :], d.ped;
-        ids=d.ids)
+        ids=d.ids, optimizer_policy=policy)
     @test too_few.selection_status == :unsupported_input
     @test isempty(too_few.attempts)
 
     unrelated = normalize_pedigree(collect(1:12), zeros(Int, 12), zeros(Int, 12))
-    identity = select_fa_rank(d.Y, d.X, d.Z, unrelated; ids=unrelated.ids)
+    identity = select_fa_rank(d.Y, d.X, d.Z, unrelated; ids=unrelated.ids,
+        optimizer_policy=policy)
     @test identity.selection_status == :unsupported_input
     @test isempty(identity.attempts)
     @test occursin("unresolved on REML contrasts", identity.reason)
@@ -832,17 +690,17 @@ end
         Zhalf[i, 5 + i] = 1.0
     end
     half = select_fa_rank(reshape(collect(1.0:16.0), 4, 4), ones(4, 1), Zhalf,
-        halfped; ids=halfped.ids)
+        halfped; ids=halfped.ids, optimizer_policy=policy)
     @test half.selection_status == :unsupported_input
     @test isempty(half.attempts)
     @test occursin("unresolved on REML contrasts", half.reason)
 end
 
-@testset "automatic FA selector public shape and refusal contract" begin
+@testset "automatic FA selector public shape and refusal contract ($policy)" for policy in ("arc1_v1", "arc1_v2")
     d = _auto_fa_fixture()
     @test isdefined(HSquared, :select_fa_rank)
     if isdefined(HSquared, :select_fa_rank)
-        refused = select_fa_rank(d.Y[:, 1:3], d.X, d.Z, d.ped; ids=d.ids)
+        refused = select_fa_rank(d.Y[:, 1:3], d.X, d.Z, d.ped; ids=d.ids, optimizer_policy=policy)
         @test refused.selection_status == :unsupported_input
         @test refused.selected_rank === nothing
         @test isempty(refused.attempts)
@@ -852,8 +710,38 @@ end
         repeated_Z = vcat(d.Z[1:5, :], d.Z[1:5, :])
         repeated_Y = vcat(d.Y[1:5, :], d.Y[1:5, :])
         repeated = select_fa_rank(repeated_Y, ones(10, 1), repeated_Z, d.ped;
-            ids=vcat(d.ids[1:5], d.ids[1:5]))
+            ids=vcat(d.ids[1:5], d.ids[1:5]), optimizer_policy=policy)
         @test repeated.selection_status == :unsupported_input
         @test isempty(repeated.attempts)
     end
+end
+
+@testset "automatic FA selector refuses a call without a policy" begin
+    d = _auto_fa_fixture()
+    ledger = Ref{Any}(nothing)
+    refused = select_fa_rank(d.Y, d.X, d.Z, d.ped; ids=d.ids, ledger_sink=ledger)
+    unknown = select_fa_rank(d.Y, d.X, d.Z, d.ped; ids=d.ids, optimizer_policy="arc1_v3")
+    @test keys(refused) == keys(unknown)
+    for result in (refused, unknown, ledger[])
+        @test result.selection_status == :unsupported_input
+        @test result.selected_rank === nothing
+        @test result.selected_fit === nothing
+        @test isempty(result.attempts)
+        @test all(row -> row.status == :unsupported_input && row.reason == result.reason,
+            result.candidate_summary)
+        @test occursin("\"arc1_v1\"", result.reason) && occursin("\"arc1_v2\"", result.reason)
+    end
+    @test occursin("optimizer_policy is required", refused.reason)
+    @test occursin("unknown optimizer_policy", unknown.reason)
+    # Explicit nothing is the same as leaving it out, and `iterations` does not rescue it.
+    @test select_fa_rank(d.Y, d.X, d.Z, d.ped; ids=d.ids, iterations=50,
+        optimizer_policy=nothing).reason == refused.reason
+
+    # Without a pedigree the call still names both things that are missing.
+    matrix = select_fa_rank(d.Y, d.X, d.Z, pedigree_inverse(d.ped))
+    @test matrix.selection_status == :unsupported_input
+    @test isempty(matrix.attempts)
+    @test occursin("optimizer_policy is required", matrix.reason)
+    @test occursin("validated Pedigree", matrix.reason)
+    @test occursin("genomic and custom relationship providers are unsupported", matrix.reason)
 end

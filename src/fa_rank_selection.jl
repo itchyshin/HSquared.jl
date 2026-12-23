@@ -379,27 +379,6 @@ function _arc1_k0_start_schedule(ctx, default_params)
     return starts
 end
 
-function _fa_rank_retry_params(diagonal_attempt)
-    g = diag(diagonal_attempt.genetic_covariance)
-    c = FA_UNIQUENESS_FLOOR
-    all(x -> isfinite(x) && x > c, g) ||
-        throw(ArgumentError("diagonal estimate cannot initialize an interior FA retry"))
-    L = reshape([0.1 * (-1.0)^(i - 1) * sqrt(g[i] - c) for i in 1:4], 4, 1)
-    ψ = g .- vec(L).^2
-    all(isfinite, L) && all(!iszero, L) && all(x -> isfinite(x) && x > c, ψ) ||
-        throw(ArgumentError("FA retry loading or uniqueness is not finite and strictly floor-admissible"))
-    G = L * transpose(L) + Diagonal(ψ)
-    isapprox(diag(G), g; atol = 1e-12, rtol = 1e-12) ||
-        throw(ArgumentError("FA retry changed the diagonal covariance"))
-    for i in 1:4, j in 1:4
-        i == j && continue
-        isapprox(G[i, j], L[i, 1] * L[j, 1]; atol = 1e-12, rtol = 1e-12) ||
-            throw(ArgumentError("FA retry off-diagonal perturbation is inconsistent"))
-    end
-    return vcat(vec(L), _fa_uniqueness_to_unconstrained(ψ),
-                _cov_to_chol_params(diagonal_attempt.residual_covariance, 4))
-end
-
 function _fa_rank_nesting_discrepancy(ctx, diagonal_attempt)
     if hasproperty(diagonal_attempt, :factor_state) && diagonal_attempt.factor_state !== nothing
         state = diagonal_attempt.factor_state
@@ -412,14 +391,6 @@ function _fa_rank_nesting_discrepancy(ctx, diagonal_attempt)
              _cov_to_chol_params(diagonal_attempt.residual_covariance, 4))
     nested = _fa_rank_objective(p, ctx, 1)
     return abs(nested + diagonal_attempt.loglik)
-end
-
-# Inject only this seam in policy/interruption tests. Ordinary calls use Optim.
-function _fa_rank_optimize(objective, params0, iterations, rank, start_id)
-    result = optimize(objective, params0, NelderMead(), Optim.Options(iterations = iterations))
-    return (; phat = Optim.minimizer(result), objective = Optim.minimum(result),
-            converged = Optim.converged(result), iterations = Optim.iterations(result),
-            optimizer_status = Optim.converged(result) ? "converged" : "not_converged")
 end
 
 function _fa_rank_read_or(f, fallback)
@@ -513,12 +484,9 @@ function _arc1_fa_v2_certify_observations(observations, spectral, Y, X, B, rank,
 end
 
 function _fa_rank_evaluate_attempt(ctx, k, start_id, retry_index, params0, out;
-                                   optimizer_policy = "arc1_v1",
-                                   relative_near_floor = false)
-    # ARC1 routes measure "near the floor" against each trait's phenotypic
-    # variance; the earlier route keeps its absolute 1e-6.
-    near_limit = relative_near_floor && hasproperty(ctx, :phen) ?
-        _ARC1_FA_NEAR_FLOOR_FRACTION .* ctx.phen : fill(1e-6, 4)
+                                   optimizer_policy = "arc1_v1")
+    # "Near the floor" is measured against each trait's phenotypic variance.
+    near_limit = _ARC1_FA_NEAR_FLOOR_FRACTION .* ctx.phen
     base = _fa_rank_attempt(k, start_id, retry_index;
                             initial_parameters = copy(params0))
     if optimizer_policy == "arc1_v2"
@@ -926,7 +894,7 @@ function _arc1_select_fa_rank(Y, X, Z, pedigree::Pedigree;
     if !isfinite(ratio) || ratio <= 1e-8
         why = "genetic and residual kernels are unresolved on REML contrasts (ratio=$(ratio))"
         candidates = NamedTuple[_fa_rank_candidate(k; status = :unsupported_input, reason = why) for k in 0:1]
-        base = publish(
+        base = publish(;
             selection_status = :unsupported_input, reason = why,
             records, design_fingerprint = design_fp, relationship_fingerprint = rel_fp,
             kernel_ratio = ratio)
@@ -1034,8 +1002,7 @@ function _arc1_select_fa_rank(Y, X, Z, pedigree::Pedigree;
                 end
                 out = merge(out, (; optimizer_observations = observations))
             end
-            row = _fa_rank_evaluate_attempt(ctx, k, name, 0, params0, out; optimizer_policy,
-                relative_near_floor = true)
+            row = _fa_rank_evaluate_attempt(ctx, k, name, 0, params0, out; optimizer_policy)
             if hasproperty(out, :line_search_success) && !out.line_search_success
                 row = merge(row, (; status = :failed,
                     eligible = false, reason = "Hager-Zhang line search failed"))
@@ -1290,9 +1257,14 @@ function _arc1_select_fa_rank(Y, X, Z, pedigree::Pedigree;
         optimizer_policy, actual_policy = actual_policy[])
 end
 
+# Why a call that names neither policy is refused. There is no default policy.
+_fa_rank_policy_refusal(optimizer_policy) = optimizer_policy === nothing ?
+    "optimizer_policy is required: give \"arc1_v1\" or \"arc1_v2\"" :
+    "unknown optimizer_policy: $(repr(optimizer_policy)); supported values are \"arc1_v1\" and \"arc1_v2\""
+
 """
     select_fa_rank(Y, X, Z, pedigree::Pedigree; ids=nothing, traits=nothing,
-                   iterations=2000, ledger_sink=nothing, optimizer_policy=nothing)
+                   iterations=2000, ledger_sink=nothing, optimizer_policy)
 
 Experimental explicit Gaussian four-trait pedigree comparison of matched-floor
 diagonal genetic covariance (K=0) and one-factor FA covariance (K=1). Return a
@@ -1300,12 +1272,9 @@ selection ledger and an ordinary `selected_fit` only if both ranks are eligible.
 `ledger_sink` is an optional request-local `Ref` updated around every start;
 on interruption its last snapshot retains the interrupted attempt.
 
-Without `optimizer_policy` the earlier bounded route runs. In a check of 6
-small simulated datasets (a one-off check; its script and data are not in this
-tree, and it is not a study), the call without `optimizer_policy` returned
-`:unavailable` every time, while `optimizer_policy="arc1_v1"` and
-`"arc1_v2"` returned a selection. Do not read the default call as a working
-selector on small data. `"arc1_v1"` and `"arc1_v2"` fix the per-start
+`optimizer_policy` must be given: name `"arc1_v1"` or `"arc1_v2"`. There is no
+default. A call without it, or with any other name, returns
+`:unsupported_input` and fits nothing. Both policies fix the per-start
 iteration budget at 2,000, so do not also supply `iterations`.
 """
 function select_fa_rank(Y, X, Z,
@@ -1313,9 +1282,7 @@ function select_fa_rank(Y, X, Z,
                         iterations = nothing, ledger_sink = nothing,
                         optimizer_policy = nothing)
     niter = iterations === nothing ? 2_000 : iterations
-    if optimizer_policy === nothing
-        return _select_fa_rank(Y, X, Z, pedigree; ids, traits, iterations = niter, ledger_sink)
-    elseif optimizer_policy in ("arc1_v1", :arc1_v1)
+    if optimizer_policy in ("arc1_v1", :arc1_v1)
         iterations === nothing || iterations == 2_000 || return _fa_rank_publish!(ledger_sink,
             NamedTuple[_fa_rank_candidate(k; status = :unsupported_input,
                 reason = "arc1_v1 fixes iterations at 2,000 per start") for k in 0:1], NamedTuple[];
@@ -1341,7 +1308,7 @@ function select_fa_rank(Y, X, Z,
         return _arc1_select_fa_rank(Y, X, Z, pedigree; ids, traits,
             iterations = 2_000, ledger_sink, optimizer_policy = "arc1_v2")
     end
-    why = "unknown optimizer_policy: $(repr(optimizer_policy)); supported values are \"arc1_v1\" and \"arc1_v2\""
+    why = _fa_rank_policy_refusal(optimizer_policy)
     return _fa_rank_publish!(ledger_sink,
         NamedTuple[_fa_rank_candidate(k; status = :unsupported_input, reason = why) for k in 0:1],
         NamedTuple[]; selection_status = :unsupported_input, reason = why)
@@ -1350,191 +1317,22 @@ end
 function select_fa_rank(Y, X, Z, relationship;
                         ids = nothing, traits = nothing, iterations = nothing,
                         ledger_sink = nothing, optimizer_policy = nothing)
-    if optimizer_policy !== nothing
-        known = optimizer_policy in ("arc1_v1", :arc1_v1, "arc1_v2", :arc1_v2)
-        v2 = optimizer_policy in ("arc1_v2", :arc1_v2)
-        name = v2 ? "arc1_v2" : "arc1_v1"
-        why = known ? "$name requires a validated Pedigree relationship; use Pedigree input" :
-            "unknown optimizer_policy: $(repr(optimizer_policy)); supported values are \"arc1_v1\" and \"arc1_v2\""
-        candidates = NamedTuple[_fa_rank_candidate(k; status = :unsupported_input, reason = why) for k in 0:1]
-        known || return _fa_rank_publish!(ledger_sink, candidates, NamedTuple[];
-            selection_status = :unsupported_input, reason = why)
-        return _fa_rank_publish!(ledger_sink, candidates, NamedTuple[];
-            selection_status = :unsupported_input,
-            optimizer_policy = name, optimizer_policy_version = v2 ? 2 : 1,
-            source_identity = _ARC1_SOURCE_IDENTITY,
-            requested_optimizer_policy = v2 ? "arc1_v2" : nothing,
-            actual_optimizer_policy = nothing,
-            covariance_representation = v2 ? _ARC1_FA_V2_REPRESENTATION : nothing,
-            reason = why)
-    end
-    why = "automatic FA rank selection requires a validated Pedigree; genomic and custom relationship providers are unsupported"
-    candidates = NamedTuple[_fa_rank_candidate(k; reason = why) for k in 0:1]
-    return _fa_rank_publish!(ledger_sink, candidates, NamedTuple[];
+    known = optimizer_policy in ("arc1_v1", :arc1_v1, "arc1_v2", :arc1_v2)
+    v2 = optimizer_policy in ("arc1_v2", :arc1_v2)
+    name = v2 ? "arc1_v2" : "arc1_v1"
+    why = known ? "$name requires a validated Pedigree relationship; use Pedigree input" :
+        _fa_rank_policy_refusal(optimizer_policy)
+    optimizer_policy === nothing && (why *= "; the relationship must also be a validated Pedigree, " *
+        "because genomic and custom relationship providers are unsupported")
+    candidates = NamedTuple[_fa_rank_candidate(k; status = :unsupported_input, reason = why) for k in 0:1]
+    known || return _fa_rank_publish!(ledger_sink, candidates, NamedTuple[];
         selection_status = :unsupported_input, reason = why)
-end
-
-function _select_fa_rank(Y, X, Z,
-                         pedigree::Pedigree; ids = nothing, traits = nothing,
-                         iterations = 2_000, ledger_sink = nothing,
-                         attempt_runner = _fa_rank_optimize,
-                         checkpoint = () -> nothing)
-    candidates = NamedTuple[_fa_rank_candidate(0), _fa_rank_candidate(1)]
-    attempts = NamedTuple[]
-    invalid = _fa_rank_preflight(Y, X, Z, pedigree, ids, traits, iterations)
-    if invalid !== nothing
-        candidates = NamedTuple[_fa_rank_candidate(k; reason = invalid) for k in 0:1]
-        return _fa_rank_publish!(ledger_sink, candidates, attempts;
-            selection_status = :unsupported_input, reason = invalid)
-    end
-    local ctx
-    try
-        ctx = _fa_rank_context(Y, X, Z, pedigree, traits)
-    catch err
-        err isa InterruptException && rethrow()
-        why = "pedigree/model construction failed: $(sprint(showerror, err))"
-        candidates = NamedTuple[_fa_rank_candidate(k; reason = why) for k in 0:1]
-        return _fa_rank_publish!(ledger_sink, candidates, attempts;
-            selection_status = :unsupported_input, reason = why)
-    end
-    records = size(Y, 1)
-    design_fp = bytes2hex(sha256(repr((ctx.Y, ctx.X, ctx.Z, ctx.traits, ctx.ids))))
-    rel_fp = bytes2hex(sha256(repr(ctx.A)))
-    ratio = _fa_rank_kernel_ratio(ctx.A, ctx.Z)
-    if !isfinite(ratio) || ratio <= 1e-8
-        why = "genetic and residual kernels are unresolved on REML contrasts (ratio=$(ratio))"
-        candidates = NamedTuple[_fa_rank_candidate(k; reason = why) for k in 0:1]
-        return _fa_rank_publish!(ledger_sink, candidates, attempts;
-            selection_status = :unsupported_input, reason = why,
-            records, design_fingerprint = design_fp, relationship_fingerprint = rel_fp,
-            kernel_ratio = ratio)
-    end
-    function publish(; kwargs...)
-        _fa_rank_publish!(ledger_sink, candidates, attempts;
-            records, design_fingerprint = design_fp, relationship_fingerprint = rel_fp,
-            kernel_ratio = ratio,
-            kwargs...)
-    end
-    function runstart(k, name, index, params0)
-        push!(attempts, _fa_rank_attempt(k, name, index;
-                                         initial_parameters = copy(params0)))
-        candidates[k + 1] = merge(candidates[k + 1],
-            (; status = :running, attempts_count = count(a -> a.rank == k, attempts)))
-        publish()
-        objective = p -> _fa_rank_objective(p, ctx, k)
-        try
-            out = attempt_runner(objective, params0, iterations, k, name)
-            attempts[end] = _fa_rank_evaluate_attempt(ctx, k, name, index, params0, out)
-        catch err
-            if err isa InterruptException
-                attempts[end] = merge(attempts[end], (; status = :interrupted,
-                    reason = "interrupted during optimizer start"))
-                candidates[k + 1] = merge(_fa_rank_candidate_from_attempts(k, attempts),
-                    (; status = :interrupted, reason = "interrupted during optimizer start"))
-                publish(; selection_status = :interrupted,
-                    reason = "interrupted during optimizer start")
-                rethrow()
-            end
-            attempts[end] = merge(attempts[end], (; status = :failed,
-                reason = "optimizer start failed: $(sprint(showerror, err))"))
-        end
-        candidates[k + 1] = _fa_rank_candidate_from_attempts(k, attempts)
-        publish()
-        return attempts[end]
-    end
-    local p0, f0, f1
-    try
-        p0, f0, f1 = _fa_rank_starts(ctx)
-    catch err
-        err isa InterruptException && rethrow()
-        why = "selector start construction failed: $(sprint(showerror, err))"
-        candidates = NamedTuple[_fa_rank_candidate(k; reason = why) for k in 0:1]
-        return publish(; selection_status = :unavailable, reason = why)
-    end
-    runstart(0, :default, 0, p0)
-    try
-        checkpoint()
-    catch err
-        if err isa InterruptException
-            publish(; selection_status = :interrupted,
-                reason = "interrupted between rank candidates")
-        end
-        rethrow()
-    end
-    runstart(1, :default, 0, f0)
-    runstart(1, :balanced, 0, f1)
-    c0, c1 = candidates
-    fa_rows = filter(a -> a.rank == 1, attempts)
-    better_unconverged = c1.eligible && any(a -> a.status == :completed && a.converged === false &&
-        a.loglik !== nothing && a.loglik > c1.loglik + _FA_RANK_TAU / 2, fa_rows)
-    nonnested = c0.eligible && c1.eligible && c1.loglik < c0.loglik - _FA_RANK_TAU / 2
-    retry_needed = !c1.eligible || nonnested || better_unconverged
-    if retry_needed
-        diagonal = findfirst(a -> a.rank == 0 && a.eligible, attempts)
-        retry_failure = nothing
-        if diagonal === nothing
-            # A retry cannot be floor-safe without an eligible K0 covariance.
-            retry_failure = "eligible diagonal covariance unavailable for retry"
-        else
-            local retry
-            try
-                retry = _fa_rank_retry_params(attempts[diagonal])
-                runstart(1, :diagonal_retry, 1, retry)
-            catch err
-                err isa InterruptException && rethrow()
-                retry_failure = "FA retry initializer failed: $(sprint(showerror, err))"
-            end
-        end
-        candidates[2] = _fa_rank_candidate_from_attempts(1, attempts)
-        retry_failure === nothing || (candidates[2] = merge(candidates[2], (; reason = retry_failure)))
-        publish()
-    end
-    for k in 0:1
-        c = candidates[k + 1]
-        if c.eligible
-            j = findfirst(a -> a.rank == k && a.start_id == c.selected_start && a.eligible, attempts)
-            attempts[j] = merge(attempts[j], (; selected_within_rank = true))
-        end
-    end
-    c0, c1 = candidates
-    start_sensitive = begin
-        fa_finite = [a.loglik for a in attempts if a.rank == 1 && a.status == :completed &&
-                     a.loglik !== nothing && isfinite(a.loglik)]
-        length(fa_finite) > 1 && maximum(fa_finite) - minimum(fa_finite) > _FA_RANK_TAU / 2 ||
-            (c1.eligible && any(a -> a.rank == 1 && a.status == :completed && a.converged === false &&
-                a.loglik !== nothing && a.loglik > c1.loglik, attempts))
-    end
-    boundary = (c0.near_floor === true) || (c1.near_floor === true)
-    diagonal = findfirst(a -> a.rank == 0 && a.selected_within_rank, attempts)
-    nesting_discrepancy = diagonal === nothing ? nothing :
-        _fa_rank_nesting_discrepancy(ctx, attempts[diagonal])
-    score = c0.eligible && c1.eligible ? _fa_rank_score(c0.loglik, c1.loglik) : nothing
-    why = if nesting_discrepancy !== nothing &&
-             (!isfinite(nesting_discrepancy) || nesting_discrepancy > _FA_RANK_RECHECK_TOL)
-        "matched-floor L=0 nesting witness differs from the diagonal objective"
-    elseif !c0.eligible || !c1.eligible
-        "both ranks require an eligible converged start"
-    elseif c1.loglik < c0.loglik - _FA_RANK_TAU / 2
-        "FA likelihood remains non-nested below the diagonal fit"
-    elseif any(a -> a.rank == 1 && a.status == :completed && a.converged === false && a.loglik !== nothing &&
-                      a.loglik > c1.loglik + _FA_RANK_TAU / 2, attempts)
-        "a better finite unconverged FA attempt remains after the retry budget"
-    else
-        nothing
-    end
-    if why !== nothing
-        return publish(; selection_status = :unavailable, reason = why,
-            criterion_difference = score === nothing ? nothing : score.criterion_difference,
-            near_tie = score === nothing ? nothing : score.near_tie,
-            boundary_sensitive = boundary, start_sensitive,
-            nesting_witness_discrepancy = nesting_discrepancy)
-    end
-    D, tie, winner = score.criterion_difference, score.near_tie, score.selected_rank
-    chosen = findfirst(a -> a.rank == winner && a.selected_within_rank, attempts)
-    attempts[chosen] = merge(attempts[chosen], (; selected = true))
-    fit = _fa_rank_fit(ctx, attempts[chosen], candidates, attempts)
-    return publish(; selection_status = :selected, selected_rank = winner,
-        criterion_difference = D, near_tie = tie, boundary_sensitive = boundary,
-        start_sensitive, selected_fit = fit,
-        nesting_witness_discrepancy = nesting_discrepancy)
+    return _fa_rank_publish!(ledger_sink, candidates, NamedTuple[];
+        selection_status = :unsupported_input,
+        optimizer_policy = name, optimizer_policy_version = v2 ? 2 : 1,
+        source_identity = _ARC1_SOURCE_IDENTITY,
+        requested_optimizer_policy = v2 ? "arc1_v2" : nothing,
+        actual_optimizer_policy = nothing,
+        covariance_representation = v2 ? _ARC1_FA_V2_REPRESENTATION : nothing,
+        reason = why)
 end
