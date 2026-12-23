@@ -318,15 +318,18 @@ end
 # residual variance, (sst - ssr) / (n - 2) for an intercept-only design, so the same `ssr` gives
 # chi-square ssr * (n - 2) / (sst - ssr). That rises with `ssr`, so the markers keep their order. When
 # only an exact fit reaches the threshold it has no finite value there, and the largest number stands
-# for it. `chisq` is the engine's column and `lod` the reported one. The last two lines keep
+# for it. `chisq` is the engine's column and `lod` the reported one. The last lines keep
 # `lod >= threshold` equal to `chisq >= threshold` at ties, where the two calculations can round
-# differently. Tied markers that the engine's rounding put on both sides all reach the new threshold.
+# differently. Markers tied to within 1e-12 that the engine's rounding put on both sides all reach the
+# new threshold.
 function _gwas_lod_threshold(threshold, chisq, lod, y, sigma_e2)
     ssr = threshold * sigma_e2
     sst = sum(abs2, y .- sum(y) / length(y))
     moved = sst - ssr > 1e-10 * sst ? ssr * (length(y) - 2) / (sst - ssr) / (2 * log(10)) :
             floatmax(Float64)
     reached = chisq .>= threshold
+    tied = abs.(chisq .- threshold) .<= 1e-12 * threshold
+    any(reached .& tied) && (reached = reached .| tied)
     moved = maximum(lod[.!reached] .* (1 + eps()); init = moved)
     return minimum(lod[reached]; init = moved)
 end

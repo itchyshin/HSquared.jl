@@ -705,6 +705,13 @@ end
         @test (lod .>= HSquared._gwas_lod_threshold(9.0, c, lod, y, 0.5)) == [false, true, true]
         @test (lod .>= HSquared._gwas_lod_threshold(nextfloat(9.0), c, lod, y, 0.5)) == [false, false, true]
     end
+    # equally associated markers that rounding splits all reach it, also next to an exact fit, where their
+    # LOD scores are rounding noise. No marker reaches it when only rounding puts them just below.
+    noisy = [1e60, 3e60, 0.2, 5e60]
+    @test (noisy .>= HSquared._gwas_lod_threshold(9.0, [prevfloat(9.0), 9.0, 7.0, prevfloat(9.0)], noisy, y, 0.5)) ==
+          [true, true, false, true]
+    near = new_lod.([prevfloat(9.0), 7.0])
+    @test !any(near .>= HSquared._gwas_lod_threshold(9.0, [prevfloat(9.0), 7.0], near, y, 0.5))
     # a threshold that only an exact fit reaches is finite and above every marker
     @test all(new_lod.(c) .< HSquared._gwas_lod_threshold(sst / 0.5, c, new_lod.(c), y, 0.5) .<= floatmax())
 end
