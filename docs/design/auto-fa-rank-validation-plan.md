@@ -1,6 +1,6 @@
 # Automatic genetic FA-rank validation plan
 
-Status: predeclared plan for later implementation and validation, 2026-10-01. An experimental implementation with unit tests now exists; the validation below has not been run. This design arc executes no fits, simulations, benchmark or campaign. [Contract](auto-fa-rank-contract.md) defines the proposed T4 complete-response pedigree Gaussian comparison. The frozen fixed-rank 200-seed campaign remains untouched.
+Status: predeclared plan for later implementation and validation, 2026-10-01. An experimental implementation now exists. Unit tests cover some of the deterministic checks below; no stage has been signed off, and the pre-run and replicated studies have not been run. This design arc executes no fits, simulations, benchmark or campaign. [Contract](auto-fa-rank-contract.md) defines the proposed T4 complete-response pedigree Gaussian comparison. The frozen fixed-rank 200-seed campaign remains untouched.
 
 ## Acceptance ladder
 
@@ -40,7 +40,7 @@ After a separate implementation approval and V1 pass, propose four ordinary-star
 
 Pre-run output is one manifest plus full candidate/start rows, selected/unavailable outcome, score difference, covariance error, floor/start flags, objective reevaluation, elapsed time and peak memory per dataset. The first file must be inspected immediately. All failed fits remain visible; blank/NA-only outputs stop the probe. The weak-factor dataset has no promised rank winner; it tests whether the system reports ambiguity rather than whether a noisy selector gets truth right.
 
-Cost is not yet measured for the new selector. Earlier fixed-rank full-suite runs of around eight minutes (not recorded in this tree) are not a per-dataset runtime estimate. Before launching, use the new implementation's first single dataset with a ten-minute owned timeout to measure fit cost; state this ten-minute cap, one Julia and one BLAS thread, and stop/re-report if it overruns. Only then estimate the remaining three datasets from observed elapsed time and memory. This is a future measurement proposal, not a run authorized by this design arc.
+Cost has not been measured for this pre-run design. A few one-off N=160 calls are recorded in the [Arc 1 usage note](arc1-experimental-usage.md); they are not a benchmark. Earlier fixed-rank full-suite runs of around eight minutes (not recorded in this tree) are not a per-dataset runtime estimate. Before launching, use the new implementation's first single dataset with a ten-minute owned timeout to measure fit cost; state this ten-minute cap, one Julia and one BLAS thread, and stop/re-report if it overruns. Only then estimate the remaining three datasets from observed elapsed time and memory. This is a future measurement proposal, not a run authorized by this design arc.
 
 A few bounded fixtures may run locally. Serious replicated recovery belongs on Totoro, capped at 150 cores and normally one Julia/BLAS thread per replicate; DRAC is an alternative if queue/array needs justify it. Never compute on a DRAC login node, trigger Duo or run a campaign on GitHub Actions. For a projected run over three hours, show the pre-run result and complete simulation plan to Shinichi before full execution. No remote run is approved here.
 
