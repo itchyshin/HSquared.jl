@@ -64,7 +64,7 @@ Rscript tools/r_oracle/manifest.R             # lists the files that must exist
 Rscript tools/r_oracle/ledger.R               # needs Julia only to read names(HSquared)
 ```
 
-`HSQUARED_R_REPO` sets the R checkout (required). The `fit/` and `design/` files must come from one R commit; `manifest.R` stops if they do not. Some other files (`route/`, `case_*`) record `cb3168f0`, or `c6a31bbb`, whose files are identical to those at `0df2ffd1`. Against `0df2ffd1`, `cb3168f0` changes only the `gwas()` refusal, the iteration-limit message and their help text. `gwas_cases.json` and `data_print.json` record `c244889e`, where `gwas(genome_wide = TRUE)` refuses related animals and repeated records.
+`HSQUARED_R_REPO` sets the R checkout (required). The `fit/` and `design/` files must come from one R commit; `manifest.R` stops if they do not. Some other files (`route/`, `case_*`) record `cb3168f0`, or `c6a31bbb`, whose files are identical to those at `0df2ffd1`. Against `0df2ffd1`, `cb3168f0` changes only the `gwas()` refusal, the iteration-limit message and their help text. `gwas_cases.json` and `data_print.json` record `03b7c546`, where `gwas(genome_wide = TRUE)` refuses related animals and repeated records and reports the plain `method = "single"` scan's nominal columns.
 
 ## Things to know before using the answers
 
