@@ -374,12 +374,12 @@ Post-fit marker scan of a fitted Gaussian animal model, as R's `gwas()`. `fit` i
 `gwas_inputs`. `markers` is an animals-by-markers dosage matrix whose rows are named by
 `rownames` (they must be the fit's pedigree ids; the rows are reordered to the pedigree).
 The scan uses only the `animal` and `residual` variances. A fit that also has another variance
-component (a `permanent` or `common_env` effect, a second random effect, or a direct-maternal or
-random-regression model) is refused by `method = "mixed"`, `"loco"` and `genome_wide = true`, because the
+component (a `permanent` or `common_env` effect, or a second random effect) is refused by `method = "mixed"`, `"loco"` and `genome_wide = true`, because the
 scan would ignore that variance and report standard errors that could be too small. Use a fit with only
 the animal effect; the variance you leave out then goes into the animal variance, the residual, or both,
 so do not read heritability from that fit. `method = "single"` without `genome_wide` reads neither
 variance, so it works on such a fit and gives the same scan as the animal-only fit.
+Direct-maternal and random-regression fits are refused by every method.
 
 - `method = "mixed"`: relatedness-corrected GLS scan ([`mixed_model_marker_scan`](@ref)).
 - `"single"`: relatedness-uncorrected OLS scan, one marker at a time ([`single_marker_scan`](@ref)).

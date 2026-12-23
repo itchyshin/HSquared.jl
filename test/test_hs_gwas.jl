@@ -280,6 +280,11 @@ end
     one = gwas(build_fit("base"), M; rownames = rn, colnames = cn, method = "single")
     @test rep isa HSGwas && rep.columns == one.columns
     @test_throws HSquaredError gwas(build_fit("repeatability"), M; rownames = rn, colnames = cn, method = "mixed")
+    # fits without an `animal` component are refused by `single` too
+    for name in ("direct_maternal_fit", "random_regression_fit")
+        e = try gwas(build_fit(only(byname[name]["fit"])), M; rownames = rn, colnames = cn, method = "single"); nothing catch err; err end
+        @test e isa HSquaredError && occursin("needs a fit reporting `animal` and `residual`", e.message)
+    end
 end
 
 @testset "gwas: one marker (R's own mixed/genome-wide path fails on a scalar marker id)" begin
