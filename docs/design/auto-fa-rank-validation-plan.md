@@ -30,7 +30,7 @@ No rung automatically changes covered count or public defaults. Public activatio
 | O10 interruption | Controlled interruption during each start and between candidates. | Prompt cancellation; partial ledger retained, remaining rows unattempted; never an apparently completed winner. |
 | O11 transport | Plain-data serialization fixtures in both twins, including missing criterion/reason fields. | Same selected rank, covariances, score difference, labels, complete table and warnings; no row dropped during data-frame conversion. |
 
-Pure score/policy tests are independent of Julia fitting. Engine integration tests must require the real bridge rather than silently pass after skips. The earlier fixed-covariance base-R reference and FA unit/order harness are scaffolding; their truth-informed optimizer start and fixed-rank scope do not constitute selector recovery evidence. Existing files are cited in the engine receipt (record kept on the Arc 1 hold branch, not in this tree).
+Pure score/policy tests are independent of Julia fitting. Engine integration tests must require the real bridge rather than silently pass after skips. The earlier fixed-covariance base-R reference and FA unit/order harness are scaffolding; their truth-informed optimizer start and fixed-rank scope do not constitute selector recovery evidence.
 
 A test of the score does not prove the optimizer finds its maximum. Retain within-rank default/balanced attempts and objective/covariance disagreement separately from cross-rank choice.
 
@@ -40,7 +40,7 @@ After a separate implementation approval and V1 pass, propose four ordinary-star
 
 Pre-run output is one manifest plus full candidate/start rows, selected/unavailable outcome, score difference, covariance error, floor/start flags, objective reevaluation, elapsed time and peak memory per dataset. The first file must be inspected immediately. All failed fits remain visible; blank/NA-only outputs stop the probe. The weak-factor dataset has no promised rank winner; it tests whether the system reports ambiguity rather than whether a noisy selector gets truth right.
 
-Cost is not yet measured for the new selector. Prior fixed-rank full-suite receipts around eight minutes are not a per-dataset runtime estimate. Before launching, use the new implementation's first single dataset with a ten-minute owned timeout to measure fit cost; state this ten-minute cap, one Julia and one BLAS thread, and stop/re-report if it overruns. Only then estimate the remaining three datasets from observed elapsed time and memory. This is a future measurement proposal, not a run authorized by this design arc.
+Cost is not yet measured for the new selector. Earlier fixed-rank full-suite runs of around eight minutes (not recorded in this tree) are not a per-dataset runtime estimate. Before launching, use the new implementation's first single dataset with a ten-minute owned timeout to measure fit cost; state this ten-minute cap, one Julia and one BLAS thread, and stop/re-report if it overruns. Only then estimate the remaining three datasets from observed elapsed time and memory. This is a future measurement proposal, not a run authorized by this design arc.
 
 A few bounded fixtures may run locally. Serious replicated recovery belongs on Totoro, capped at 150 cores and normally one Julia/BLAS thread per replicate; DRAC is an alternative if queue/array needs justify it. Never compute on a DRAC login node, trigger Duo or run a campaign on GitHub Actions. For a projected run over three hours, show the pre-run result and complete simulation plan to Shinichi before full execution. No remote run is approved here.
 
@@ -68,4 +68,4 @@ Implementation proposal: exact narrow source/test changes, new internal floor-ma
 
 Diagnostic proposal: retained JSON/CSV truth/attempt manifests, per-cell tables and failed logs, explicit fixed-rank compatibility, source/runtime freeze, independent review and after-task report. R grammar remains reserved until a separate parity and public-contract decision. Protected GLLVM/gllvmTMB lanes and release/submission/GPU work are excluded.
 
-V0 design closure is the present task's only acceptance claim. No V1-V4 implementation or performance evidence is produced here.
+No V1-V4 evidence is produced by this plan.

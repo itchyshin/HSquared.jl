@@ -1,6 +1,6 @@
 # Bounded automatic genetic FA-rank contract
 
-Status: design frozen for future implementation review, 2026-10-01. No automatic selector is implemented or validated by this document. The current fixed-rank Gaussian FA route remains experimental, and public covered count stays seven. Approved scope and execution record: [design arc](auto-fa-rank-design-plan-20261001.md).
+Status: design proposal, 2026-10-01. This document does not validate any selector. An experimental implementation exists in this tree (see the [usage note](auto-fa-rank-experimental-usage.md)); it has unit tests only. The current fixed-rank Gaussian FA route remains experimental, and public covered count stays seven.
 
 ## Model and candidates
 

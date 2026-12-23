@@ -17,7 +17,7 @@ selection = select_fa_rank(Y, X, Z, pedigree;
     optimizer_policy="arc1_v1")
 ```
 
-Without `optimizer_policy`, the existing selector behavior applies. The `arc1_v1` policy uses a frozen 2,000-iteration budget per start, retains attempted and unfinished starts, and reports optimizer diagnostics. Supplying a different iteration count is refused. A completed eligible fit or a selected rank is not evidence that selection will be reliable across datasets.
+Without `optimizer_policy`, the existing selector behavior applies. In a check of 6 small simulated datasets (a one-off check, not a study; its script and data are not in this tree), the call without `optimizer_policy` returned `:unavailable` every time, while `arc1_v1` and `arc1_v2` returned a selection. The `arc1_v1` policy uses a frozen 2,000-iteration budget per start, retains attempted and unfinished starts, and reports optimizer diagnostics. Supplying a different iteration count is refused. A completed eligible fit or a selected rank is not evidence that selection will be reliable across datasets.
 
 Automatic selection remains distinct from a fixed-rank call. It does not open `cov = fa()` formula syntax, other ranks, or default activation. The earlier [automatic-rank note](auto-fa-rank-experimental-usage.md) documents a separate bounded selector route.
 

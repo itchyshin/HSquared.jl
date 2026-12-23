@@ -21,6 +21,10 @@ The experimental `reml_aic_covariance` score is minus twice the restricted log l
 
 Both candidates need an eligible converged fit. If either lacks one after the bounded start budget, selection is unavailable and there is no selected fit. Genetic and residual covariance must also be distinguishable after removing the trait intercepts. An identity relationship matrix and the stated all-half-sib design are refusal cases.
 
+## What was seen on small data
+
+In a check of 6 small simulated datasets, the call above (no `optimizer_policy`) returned `:unavailable` every time, while `optimizer_policy="arc1_v1"` and `optimizer_policy="arc1_v2"` each returned a selection. This was a one-off check, not a study. Its script and data are not in this tree. Do not read the default call as a working selector on small data.
+
 ## Iteration budget
 
 The default iteration budget is 2000. In the retained eight-animal execution witness, both ranks were unavailable at that budget because all three starts were unconverged. The same ordinary starts converged at 10000 iterations and selected K0. Increasing the budget can help a particular fit; it does not guarantee convergence or reliable rank selection. Use `iterations = 10000` in Julia when inspecting that retained fixture.

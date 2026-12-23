@@ -16,13 +16,12 @@ Before the public route chooses rank for users, freeze and document:
 
 The selected-rank distribution and recovery diagnostics are the primary validation outputs. The single successful fit or an optimizer's chosen rank alone is insufficient.
 
-## GLLVM.jl reference checked 2026-09-30
+## GLLVM.jl reference
 
-The GLLVM.jl project reports automatic rank selection as merged on its main
-branch. I checked `origin/main` at `dbd229a02166b650341ba4f90743b03a8158abec`,
-including `src/model_selection.jl` and `src/families/fit_gllvm.jl`; PR #629 is
-the recorded integration. This is a design reference, not HSquared validation
-or code copied into this package.
+The GLLVM.jl project reports automatic rank selection in its default fitting
+route. This was read from that project's source in a separate checkout and is not
+verified from this tree. It is a design reference, not HSquared validation or
+code copied into this package.
 
 In that Julia API, omitting `K` from the default `fit_gllvm` route runs a guarded
 sweep over `K = 1:Kmax`; the default upper bound is `min(5, p - 1)`. The default
@@ -59,24 +58,4 @@ explicitly and add these checks to its own follow-on acceptance set.
 
 ## Status
 
-V0 design complete as a separate usability follow-on; implementation and selection validation remain queued. No automatic-rank implementation, validation result, R-Julia parity evidence, capability-status row, or release claim is accepted by this note. No GPU work is part of the follow-on.
-
-
-## Read-only refresh, 2026-10-01
-
-Live GitHub main for GLLVModels.jl is `7b2f155439f2e63eec251eca7a420b2e147e6d8b`,
-matching the inspected cached source. The selector contract above still holds.
-Direct `select_lv` defaults to `Kmax=3`; the omitted-K fitting route uses
-`min(5, p-1)`. Exceptions remain in the attempt table and do not receive the
-warm-start retry described for returned rejected fits. The single-trial
-Binomial loading ridge belongs to its Laplace route. These details are
-recorded in `docs/dev-log/check-log.d/2026-10-01-v3-live-refresh/gllvm-contract-refresh.md`.
-
-Live gllvmTMB PR #1337 merged at `0039fe737` into the protected
-`claude/lane-auto-d-r-20260926` branch, with no hosted checks on that PR.
-Live main is still `0cf373d55`; the feature is not landed there. The recovery
-and implementation worktrees are separate and remain protected. Its scoped
-simulation verdict does not validate HSquared genetic FA selection. See the
-paired protected-lane receipt in that directory.
-
-V3 technical landing is verified. The approved [design arc](auto-fa-rank-design-plan-20261001.md) is complete at V0 only. The [contract](auto-fa-rank-contract.md) and [validation plan](auto-fa-rank-validation-plan.md) have independent acceptance. No automatic-rank implementation or measured selection claim is added.
+An experimental Julia implementation of the K0/K1 selector exists in this tree (`select_fa_rank`; see [usage](auto-fa-rank-experimental-usage.md)). It is not validated: no selection-reliability study exists. No validation result, R-Julia parity evidence, capability-status promotion, or release claim is made by this note. No GPU work is part of the follow-on.

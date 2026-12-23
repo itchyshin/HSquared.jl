@@ -1176,13 +1176,21 @@ end
 
 """
     select_fa_rank(Y, X, Z, pedigree::Pedigree; ids=nothing, traits=nothing,
-                   iterations=2000, ledger_sink=nothing)
+                   iterations=2000, ledger_sink=nothing, optimizer_policy=nothing)
 
 Experimental explicit Gaussian four-trait pedigree comparison of matched-floor
 diagonal genetic covariance (K=0) and one-factor FA covariance (K=1). Return a
 selection ledger and an ordinary `selected_fit` only if both ranks are eligible.
 `ledger_sink` is an optional request-local `Ref` updated around every start;
 on interruption its last snapshot retains the interrupted attempt.
+
+Without `optimizer_policy` the earlier bounded route runs. In a check of 6
+small simulated datasets (a one-off check; its script and data are not in this
+tree, and it is not a study), the call without `optimizer_policy` returned
+`:unavailable` every time, while `optimizer_policy="arc1_v1"` and
+`"arc1_v2"` returned a selection. Do not read the default call as a working
+selector on small data. `"arc1_v1"` and `"arc1_v2"` fix the per-start
+iteration budget at 2,000, so do not also supply `iterations`.
 """
 function select_fa_rank(Y, X, Z,
                         pedigree::Pedigree; ids = nothing, traits = nothing,

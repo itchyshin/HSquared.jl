@@ -1133,9 +1133,9 @@ function fit_multivariate_reml(
     max_dense_cells::Integer = DEFAULT_MAX_DENSE_CELLS,
 )
     if optimizer_policy !== nothing
-        optimizer_policy in ("arc1_v1", :arc1_v1) && throw(ArgumentError(
-            "arc1_v1 requires a validated Pedigree; call fit_multivariate_reml(Y, X, Z, pedigree::Pedigree; ...)"))
-        throw(ArgumentError("unknown optimizer_policy: $(repr(optimizer_policy)); supported value is \"arc1_v1\""))
+        optimizer_policy in ("arc1_v1", :arc1_v1, "arc1_v2", :arc1_v2) && throw(ArgumentError(
+            "$(optimizer_policy) requires a validated Pedigree; call fit_multivariate_reml(Y, X, Z, pedigree::Pedigree; ...)"))
+        throw(ArgumentError("unknown optimizer_policy: $(repr(optimizer_policy)); with a validated Pedigree the supported values are \"arc1_v1\" and \"arc1_v2\"; this matrix-Ainv method accepts none"))
     end
     n = size(Y, 1)
     t = size(Y, 2)
