@@ -18,7 +18,7 @@ Julia 1.10.10, Linux, a cluster node (Fir). "Old" is `1c3a82d51`, run from an ar
 | Old against new, 4 `arc1_bootstrap` runs with `B = 41`, two for each policy (one formed, one refused) | identical to the bit |
 | `bash tools/preamble_cap.sh` | OK |
 
-The comparison covers every returned field except two groups: identities made from the source files (`source_identity`, `reference_source_identity`, `observation_id`), which change with any edit; and eight fields that only described the removed methods, which were empty, zero or false in every old `arc1_profile_v1` result. The full suite and the docs build are run separately on the final code and are not part of this entry.
+The comparison covers every returned field except two groups: identities made from the source files (`source_identity`, `reference_source_identity`, `observation_id`), which change with any edit; and eight fields that only described the removed methods, which were empty, zero or false in every old `arc1_profile_v1` result. The full suite is reported below.
 
 One difference is intended and is not in the comparison: for a pedigree in which genetic and residual covariance cannot be told apart, both policies stopped with a `MethodError` in the old code and now return the documented `:unsupported_input`. `test/test_auto_fa_rank.jl` checks this.
 
@@ -33,6 +33,12 @@ The check led to a longer refusal reason for a confounded pedigree, an internal 
 | Each guard removed alone in a copy of the source | the new tests fail for six of seven |
 | `face_centering_tag_mismatch` removed alone | the tests pass, because `invalid_centering_tag_indices` always covers it; they fail when both are removed |
 | The old reason text put back | 4 fail in `test/test_auto_fa_rank.jl` |
+
+## The full suite
+
+The first full run of the joined code, `1c3a82d51`, failed in the Arc 1 tests: 2 failures and 1 error on Julia 1.10.10, and 3 failures and 1 error on 1.12.5. The causes were in the tests. `Pkg.test` checks array bounds, which changes rounding: one start in larger units stopped short and was rightly refused, and a matrix that fails only through rounding was not found. On 1.12 a fixed seed gives other data, so a fixed test point was no longer at the sign change. The three tests were corrected, and a separate AI agent confirmed that they still fail on the code before the original fixes.
+
+With these corrections the full suite passed on the code of this change, before the last merge of main and the new guard tests (`771097a71`): 25,420 checks on Julia 1.10.10 and 25,424 on 1.12.5, with 0 failures, 0 errors and 6 tests already marked broken. The result for the final commit is in the text of HSquared.jl#519.
 
 ## Claim boundary
 

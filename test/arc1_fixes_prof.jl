@@ -397,7 +397,7 @@ const AFP = Arc1FixesProf
         # just beside the crossing, where the failure was first seen, and at it
         for multiple in ((1 - 9.8e-7) * lo, lo)
             fixed = multiple * s0
-            @test abs(derivative(multiple)) < 5e-5
+            @test abs(derivative(multiple)) < 5e-6
             near = HSquared._arc1_raw_nuisance(c, :residual_variance, fixed, s0)
             @test near.status === :ok
             gap = AFP.oracle_gap(d, s0, fixed, near)

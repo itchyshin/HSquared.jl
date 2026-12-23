@@ -161,7 +161,7 @@ _arc1_fixfa_select(Y, ped, policy; kwargs...) = HSquared._arc1_select_fa_rank(
         @test mixed.guard_results.better_unaccepted === false
         # The certificate does not depend on the units. Before the fix, units
         # 1000 times larger left 2 or 3 of the 6 K0 starts certified and they
-        # disagreed by up to 1.5 loglik units.
+        # disagreed by up to 1.5 loglik units (with bounds checking on: the same counts, no disagreement).
         for scale in (8.0, 1000.0)
             scaled = _arc1_fixfa_context(scale .* Y, ped)
             scaled_p0 = HSquared._fa_rank_starts(scaled)[1]
@@ -171,7 +171,7 @@ _arc1_fixfa_select(Y, ped, policy; kwargs...) = HSquared._arc1_select_fa_rank(
                 accepted = filter(f -> f.accepted, fits)
                 # `Pkg.test` checks array bounds, which changes the rounding. In that mode one start
                 # at scale 1000 stops 2.3 loglik units short and is rightly refused.
-                @test length(accepted) >= count(f -> f.accepted, k0_fits[policy]) - 1
+                @test length(accepted) >= count(f -> f.accepted, k0_fits[policy]) - (scale == 1000.0)
                 @test all(f -> f.accepted || f.loglik <= maximum(g.loglik for g in accepted) + 1e-6, fits)
                 @test maximum(f.loglik for f in accepted) - minimum(f.loglik for f in accepted) <= 1e-6
                 @test all(f -> maximum(f.numerical_gradient_discrepancies) <= 5e-6, accepted)
