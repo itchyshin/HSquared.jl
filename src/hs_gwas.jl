@@ -418,7 +418,7 @@ const _GWAS_VALIDATION_REFERENCE =
     "HSquared.jl production REBUILD gate " *
     "(https://github.com/itchyshin/HSquared.jl/blob/main/sim/phase5_qtl_rebuild_production_gate.jl): " *
     "per-dataset add-one permutation type-I 0.0504/0.0542 at alpha=0.05 (fixed-effect, " *
-    "intercept-only); the (1-alpha) quantile rule is anti-conservative (#202)."
+    "intercept-only, unrelated animals with one record each); the (1-alpha) quantile rule is anti-conservative (#202)."
 
 """
     gwas(fit, markers; rownames, colnames = nothing, marker_ids = nothing, method = "mixed",
@@ -465,6 +465,25 @@ For related animals or repeated records, use `method = "mixed"` and read `bonfer
 not a calibrated genome-wide test either. The simulation ran it only with one record each and only
 at the true variances (0.035 to 0.055 for the family designs at heritability 0.3 and 0.6), not at
 estimated ones.
+
+With unrelated animals and one record each, a default fit is usually refused. REML cannot separate the animal and residual variances, so `gwas()` usually stops because the fit did not
+converge. Supply the two variances when you fit the model:
+
+```julia
+hsquared(@hs(y ~ animal(1 | id, pedigree = ped)), dat;
+         control = hs_control(engine_control = (target = "henderson_mme",
+             variance_components = (sigma_a2 = 0.5, sigma_e2 = 0.5))))
+```
+
+`genome_wide_p` does not depend on the values you supply.
+
+With `genome_wide = true`, read significance from `genome_wide_p` only. The `se`, `z`, `chisq`,
+`lod`, `p_value`, `bonferroni_p` and `bh_qvalue` columns of that scan use the fit's residual variance
+alone and leave out the animal variance, so their p-values can be far too small. In a simulation of
+1,000 datasets (300 unrelated animals, 20 markers with no effect, a true variance of 1 split in the
+fit as 0.5 animal and 0.5 residual), 0.480 of datasets had a `bonferroni_p` of 0.05 or less. For the
+nominal columns run `method = "single"` without `genome_wide`, which uses each marker regression's
+own residual variance (0.052 on the same datasets).
 
 The nominal `p_value`, `bonferroni_p` and `bh_qvalue` columns are not genome-wide calibrated.
 Returns an [`HSGwas`](@ref); throws R's messages for every refusal R makes.
@@ -640,7 +659,8 @@ function gwas_banner(x::HSGwas)
         else
             append!(lines, ["  p-values are NOT genome-wide calibrated (nominal Wald + Bonferroni/BH",
                 "  only). Pass `genome_wide = TRUE` for a calibrated `genome_wide_p`",
-                "  column. Do not report genome-wide significance from the nominal p's."])
+                "  column, for unrelated animals with one record each. Do not report",
+                "  genome-wide significance from the nominal p's."])
         end
         return lines
     elseif x.scan_method == "loco"

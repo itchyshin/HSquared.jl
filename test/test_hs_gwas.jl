@@ -622,4 +622,20 @@ end
     @test occursin("Significant when genome_wide_p <= 0.05.", text)
     @test occursin("columns remain NOT genome-wide calibrated.", text)
     @test all(l -> length(l) <= 78, lines)
+    # the plain single scan points to genome_wide = TRUE with the same limit
+    plain = HSquared.gwas_banner(gwas(f, gw_markers(f); rownames = f.ids, method = "single"))
+    @test occursin("`genome_wide_p` column, for unrelated animals with one record each.", join(strip.(plain), " "))
+    @test all(l -> length(l) <= 78, plain)
+end
+
+@testset "gwas genome_wide: the residual variance moves the nominal columns, not genome_wide_p" begin
+    f = gw_fit(founders((string("a", i) for i in 1:12)...), [string("a", i) for i in 1:12])
+    M = Float64[(i^2 * (j + 3) + 5i * j) % 11 % 3 for i in 1:12, j in 1:3]
+    half, most = merge(f, (estimates = [0.5, 0.5],)), merge(f, (estimates = [0.1, 0.9],))
+    a, b = gw_scan(half; markers = M), gw_scan(most; markers = M)
+    @test a.columns.genome_wide_p == b.columns.genome_wide_p
+    @test a.columns.chisq .* 0.5 ≈ b.columns.chisq .* 0.9
+    plain(fit) = gwas(fit, M; rownames = f.ids, method = "single").columns
+    @test plain(half) == plain(most)      # plain single does not read it
+    @test occursin("unrelated animals with one record each", a.calibration.validation_reference)
 end
