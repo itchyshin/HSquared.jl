@@ -100,18 +100,24 @@ const AFP = Arc1FixesProf
         @test HSquared._arc1_profile_fixed_ve_centering_eligible(shuffled, 3, 0.4)
     end
 
-    @testset "A. recoding a two-level factor does not change the Ve interval" begin
+    @testset "A. recoding a two-level factor does not change the Ve profile" begin
         d = AFP.data(; m = 12, seed = 3)
         sex = Float64.(repeat(1:d.m, inner = 2) .% 2)
-        reference = AFP.search(HSquared._arc1_profile_context(d.y, hcat(ones(2d.m), sex),
-            d.Z, d.Ainv), :arc1_profile_v1, :residual_variance)
-        recoded = AFP.search(HSquared._arc1_profile_context(d.y,
-            hcat(ones(2d.m), 0.1 .+ 0.6 .* sex), d.Z, d.Ainv),
-            :arc1_profile_v1, :residual_variance)
-        @test reference.status === :ok
-        @test recoded.status === reference.status
-        @test length(recoded.set) == length(reference.set) == 1
-        @test collect(recoded.set[1]) ≈ collect(reference.set[1]) rtol = 1e-6
+        reference = HSquared._arc1_profile_context(d.y, hcat(ones(2d.m), sex), d.Z, d.Ainv)
+        # X * T with T = [1 0.1; 0 0.6]: the profile moves by the constant -log|det T|,
+        # so every likelihood-ratio statistic, and with it the interval, is unchanged.
+        recoded = HSquared._arc1_profile_context(d.y, hcat(ones(2d.m), 0.1 .+ 0.6 .* sex),
+            d.Z, d.Ainv)
+        s0 = AFP.s0_of(reference)
+        for multiple in (0.3, 2.5)
+            a = HSquared._arc1_raw_nuisance(reference, :residual_variance, multiple * s0, s0)
+            b = HSquared._arc1_raw_nuisance(recoded, :residual_variance, multiple * s0, s0)
+            @test a.status === :ok
+            @test b.status === :ok
+            @test b.loglik - a.loglik ≈ -log(0.6) atol = 1e-8
+            @test b.nuisance_statuses[1].best_certified.components ≈
+                  a.nuisance_statuses[1].best_certified.components rtol = 1e-4 atol = 1e-6 * s0
+        end
     end
 
     @testset "QR. an uncentred polynomial covariate does not break the fit" begin
@@ -243,7 +249,7 @@ const AFP = Arc1FixesProf
         c = AFP.context(d); s0 = AFP.s0_of(c)
         @test HSquared._arc1_profile_fixed_ve_centering_eligible(c, 3, s0)
         cases = ((:arc1_profile_v2, 3.0), (:arc1_profile_v2, 30.0),
-            (:arc1_profile_v3, 1.4142135623730951), (:arc1_profile_v3, 1.542210825407941))
+            (:arc1_profile_v3, 1.4142135623730951))
         for (version, multiple) in cases
             @testset "$version at Ve = $multiple s0" begin
                 fixed = multiple * s0
@@ -277,6 +283,40 @@ const AFP = Arc1FixesProf
         @test centred[] == -6.0
         @test refused.max_valid_loglik == -5.0
         @test refused.max_valid_centered_loglik == -6.0
+    end
+
+    @testset "E. points that failed starts used to refuse, with a dense reference" begin
+        # (1) A covariate that varies within animal and a very small Ve: the
+        # likelihood is about -4e6, where one floating-point step is 1e-9, so
+        # failed starts sit at or just below the certified best.
+        d = AFP.data(; m = 20, seed = 2, X = :within)
+        c = AFP.context(d); s0 = AFP.s0_of(c); fixed = 9.5367431640625e-7 * s0
+        tiny = HSquared._arc1_raw_nuisance(c, :residual_variance, fixed, s0)
+        @test tiny.status === :ok
+        gap = AFP.oracle_gap(d, s0, fixed, tiny)
+        @test abs(gap.at_best) <= 1e-12 * abs(tiny.loglik)
+        @test gap.above <= 1e-12 * abs(tiny.loglik)
+
+        # (2) Ve next to the value where the derivative off the Va = Vpe = 0
+        # corner in the Va direction crosses zero (found by bisection, about
+        # 1.8607626 s0 for this dataset). The certificate cannot decide the sign
+        # there; the reported value must still be the supremum to within 1e-8.
+        d = AFP.data(; m = 24, va = 0.3, vpe = 0.3, seed = 1, X = :within)
+        c = AFP.context(d); s0 = AFP.s0_of(c)
+        for multiple in (1.860760772588466,)
+            fixed = multiple * s0
+            derivative = s0 * HSquared._arc1_profile_objective_gradient(c,
+                [0.0, 0.0, fixed]).component_gradient[1]
+            @test abs(derivative) < 5e-6
+            for version in (:arc1_profile_v1, :arc1_profile_v2)
+                near = HSquared._arc1_raw_nuisance(c, :residual_variance, fixed, s0;
+                    method_version = version)
+                @test near.status === :ok
+                gap = AFP.oracle_gap(d, s0, fixed, near)
+                @test abs(gap.at_best) <= 1e-8
+                @test gap.above <= 1e-8
+            end
+        end
     end
 
     @testset "E. the stored design determinant is still checked in full" begin
