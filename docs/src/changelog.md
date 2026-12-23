@@ -11,12 +11,11 @@
   not detected. The printed result says so. `genome_wide_marker_scan()` receives no pedigree and
   cannot check; its help now warns. With unrelated animals and one record each a default fit is
   usually refused because it did not converge, since REML cannot separate the two variances; the help
-  for `gwas` shows how to supply them.
-  The help now also says to read significance from `genome_wide_p` only in that scan: its nominal
-  columns leave out the animal variance and can be far too small. That is not new, and the numbers are
-  not changed. The scans of `gwas()` without `genome_wide` are unchanged; the text printed for
-  `method = "single"` now names the limit. The status row
-  keeps its status with a narrower scope, and `public_covered_count` stays 7.
+  for `gwas` shows how to supply them. The help now also says to read significance from
+  `genome_wide_p` only in that scan: its nominal columns leave out the animal variance and can be
+  far too small. That is not new, and the numbers are not changed. The scans of `gwas()` without
+  `genome_wide` are unchanged; the text printed for `method = "single"` now names the limit. The
+  status row keeps its status with a narrower scope, and `public_covered_count` stays 7.
 
 - New: the provenance of a genomic fit from markers has a `construction_fingerprint`, a digest of
   the individuals and their order, the marker values and names, the method, the allele-frequency

@@ -466,8 +466,9 @@ not a calibrated genome-wide test either. The simulation ran it only with one re
 at the true variances (0.035 to 0.055 for the family designs at heritability 0.3 and 0.6), not at
 estimated ones.
 
-With unrelated animals and one record each, a default fit is usually refused. REML cannot separate the animal and residual variances, so `gwas()` usually stops because the fit did not
-converge. Supply the two variances when you fit the model:
+With unrelated animals and one record each, a default fit is usually refused. REML cannot separate
+the animal and residual variances, so `gwas()` usually stops because the fit did not converge.
+Supply the two variances when you fit the model:
 
 ```julia
 hsquared(@hs(y ~ animal(1 | id, pedigree = ped)), dat;

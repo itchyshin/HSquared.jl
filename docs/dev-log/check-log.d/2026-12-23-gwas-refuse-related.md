@@ -19,6 +19,7 @@ Targeted test files only, Julia 1.10.12, Linux (Totoro). The full suite was not 
 | After the review: `test_hs_gwas.jl` with the new tests on the code before the repair | the same way | 1130 pass, 2 fail |
 | `test_hs_gwas.jl`, `test_hs_data_print.jl`, `test_hs_end_to_end.jl` after the repair, with the R answers from `c244889e` | the same way | 1132, 822 and 111 pass |
 | `test_r_oracle_files.jl`, `test_api_docstrings.jl`, `test_genomic_doc_bindings.jl`, `test_issue_418_changelog_claims.jl` after the repair | the same way | all pass |
+| After the second review (the R commit named in the API parity page, and line wrapping in the `gwas` help and changelog): `test_hs_gwas.jl`, `test_api_docstrings.jl`, `test_issue_418_changelog_claims.jl`, `test_r_oracle_files.jl`, `test_issue_417_api_reference_docs.jl`, `test_hs_ledger_rows.jl` | the same way | 1132, 8, 8, 75, 6 and 1523 pass |
 | Time of the check, 100,000 to 150,000 animals | `@elapsed` on the check alone | 0.2 s or less on five pedigree shapes |
 
 `tools/r_oracle/gwas_cases.R` and then `tools/r_oracle/data_print.R` were run against R commit `9d756d48`. Compared with the files on `main`, 64 of the 77 old `gwas` cases are identical, 8 genome-wide cases changed as intended, and 5 differ only in the folder names, line numbers and compiler-made names of a Julia stack trace. All calibration, p-value adjustment, plot and table cases are identical. Seven cases are new.
