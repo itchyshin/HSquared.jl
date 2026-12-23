@@ -1,0 +1,27 @@
+# 2026-12-23: Arc 1, one profile method and no default selection policy
+
+## Goal
+
+Carry out two decisions the owner made on 2026-12-23 for draft HSquared.jl#519: keep `arc1_profile_v1` as the only profile method, and refuse `select_fa_rank` without a policy.
+
+## Commands and results
+
+Julia 1.10.10, Linux, a cluster node (Fir). "Old" is `1c3a82d51`, run from an archived copy. "New" is this change.
+
+| Check | Result |
+| :--- | :--- |
+| 13 Arc 1 and rank-selection test files, plus `test/auto_fa_rank_acceptance.jl` | 3,456 pass, 0 fail, 0 error (`test/test_auto_fa_rank.jl` runs twice in this count) |
+| Old against new, 690 profile points on 15 designs, all five targets | identical to the bit |
+| Old against new, 72 profile points with one start replaced by a failed one | identical to the bit |
+| Old against new, 16 whole `arc1_profile_repeatability` calls, 80 target rows (74 with an interval, 6 withheld) | identical to the bit |
+| Old against new, 12 `select_fa_rank` calls for each of `arc1_v1` and `arc1_v2` (8 selected, 4 refused) | identical to the bit |
+| Old against new, 4 `arc1_bootstrap` runs with `B = 41`, two for each policy (one formed, one refused) | identical to the bit |
+| `bash tools/preamble_cap.sh` | OK |
+
+The comparison covers every returned field except two groups: identities made from the source files (`source_identity`, `reference_source_identity`, `observation_id`), which change with any edit; and eight fields that only described the removed methods, which were empty, zero or false in every old `arc1_profile_v1` result. The full suite and the docs build are run separately on the final code and are not part of this entry.
+
+One difference is intended and is not in the comparison: for a pedigree in which genetic and residual covariance cannot be told apart, both policies stopped with a `MethodError` in the old code and now return the documented `:unsupported_input`. `test/test_auto_fa_rank.jl` checks this.
+
+## Claim boundary
+
+This shows that removing code did not move any result of the kept methods on small simulated data. It says nothing about coverage or about how often the selector is right. Arc 1 stays experimental and opt-in. No status word changed and the covered count stays 7.
