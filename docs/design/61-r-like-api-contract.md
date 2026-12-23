@@ -1,6 +1,6 @@
 # R-like user API: internal contract
 
-Status: in development. Nothing described here is available to users yet.
+Status: implemented, experimental (`V0-FORMULA-API`). Written before the code; where they differ, the code and `docs/src/coming-from-r.md` are right.
 
 HSquared.jl will accept the hsquared R formula spelling, for example
 `hsquared(@hs(y ~ sex + animal(1 | id, pedigree = ped)), dat)`, and return R's

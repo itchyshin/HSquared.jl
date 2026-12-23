@@ -96,10 +96,11 @@ Implemented now:
   `qtl_scan()`, `permanent()`, `common_env()`, `maternal_genetic()`,
   `maternal_env()`, `paternal_genetic()`, `paternal_env()`, `cytoplasmic()`,
   `imprinting()`, `dominance()`, `epistasis()`, `relmat()`, and
-  `HSquared.precision()`; these names error honestly and do not construct
-  model specs yet;
-- `formula_status()` Julia-local engine-term diagnostics. The R package owns
-  public formula parsing and has a broader status table; bounded FA and
+  `HSquared.precision()`. Called on their own they give an error. Inside a
+  formula, `genomic()`, `single_step()`, `permanent()`, `common_env()`,
+  `maternal_genetic()`, `relmat()` and `precision()` work; the rest are refused;
+- `formula_status()`, which lists the terms a formula can use. R defines the
+  grammar and has a broader status table; bounded FA and
   genetic GLLVM expert-control fits are documented as separate routes;
 - `validation_status()` diagnostics for the validation evidence ladder,
   including covered, external, partial, and planned rows;
@@ -251,9 +252,9 @@ Ainv = pedigree_inverse(ped)
 It is no longer unconnected: this `Ainv` is what an `animal_model_spec` is
 built from, and so what the covered AI-REML fitter (`fit_ai_reml`) and the
 sparse MME path consume. What it is not is a *public* fitting entry point —
-the generic Julia `hsquared()` entry point remains a placeholder that throws,
-while supported user-facing fits run through the R package and its Julia bridge
-(see below).
+the formula interface is `hsquared(@hs(...), data)`, which is experimental
+([Coming from R](docs/src/coming-from-r.md)). Supported user-facing fits run
+through the R package and its Julia bridge (see below).
 
 The first Julia data container mirrors the R `hs_data()` input contract:
 
@@ -454,7 +455,7 @@ mme = fit_animal_model(
 )
 ```
 
-`hsquared()` currently throws a Phase 0 not-implemented error. `fit_animal_model`
+`hsquared()` takes a formula and a table; it is experimental. `fit_animal_model`
 works for a validated `AnimalModelSpec` or the direct `y, X, Z, Ainv` payload;
 other calls remain placeholders.
 

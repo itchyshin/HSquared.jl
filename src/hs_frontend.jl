@@ -29,8 +29,9 @@ Settings for [`hsquared`](@ref), with the argument names of R's `hs_control()`.
 
 - `engine`: `"auto"` (default) picks the fitting method from the formula;
   `"fit"` allows only R's default route; `"julia"` uses `engine_control.target`;
-  `"validate"` checks the model and returns its specification without fitting.
-  R has no `"auto"`: it asks for a `target` for every model beyond the basic one.
+  `"validate"` checks the formula and data and returns the model specification
+  without fitting. As in R, it does not check that the chosen `target` fits.
+  R has no `"auto"`: it asks for a `target` for most models beyond the basic one.
 - `engine_control`: a named tuple, for example
   `(target = "sparse_reml", iterations = 500)`. An unknown name is an error.
 - `se_method`: `"ai"` or `"observed"`, the information matrix behind the
@@ -56,12 +57,17 @@ function hs_control(; engine = "auto", backend = "auto", accelerator = "auto",
         "`engine_control` must be a named tuple, for example `(target = \"sparse_reml\",)`."))
     controls = _control_dict(engine_control)
     type = _match_choice(precision, ("float64", "float32"), "precision") == "float64" ? Float64 : Float32
+    compute = try
+        HSControl(backend = Symbol(backend), accelerator = Symbol(accelerator), precision = type, save = Symbol(save))
+    catch err
+        err isa ArgumentError || rethrow()
+        throw(HSquaredError(:error, string("`hs_control()`: ", err.msg)))
+    end
     return HSFitControl(
         _match_choice(engine, ("auto", "fit", "validate", "julia"), "engine"),
         (; controls...),
         _match_choice(se_method, ("ai", "observed"), "se_method"),
-        HSControl(backend = Symbol(backend), accelerator = Symbol(accelerator),
-            precision = type, save = Symbol(save)),
+        compute,
     )
 end
 
@@ -136,6 +142,8 @@ function hsquared(formula::HSFormula, data; family = :gaussian, REML = true,
         control = hs_control(), kwargs...)
     control isa HSFitControl ||
         throw(HSquaredError(:error, "`control` must be created by `hs_control()`."))
+    haskey(kwargs, :pedigree) && throw(HSquaredError(:error,
+        "`pedigree` goes inside the formula: `@hs(y ~ animal(1 | id, pedigree = ped))`."))
     isempty(kwargs) || throw(HSquaredError(:error, string("`hsquared()` does not accept ",
         join(string.('`', keys(kwargs), '`'), ", "), ". Those arguments would be ignored. ",
         "Engine options belong in `control = hs_control(engine_control = (...,))`.")))
@@ -175,6 +183,8 @@ function _julia_text(text::AbstractString)
         inner = replace(s[nextind(s, open_):prevind(s, close_)], r"\b(\d+)L\b" => s"\1")
         s = string(s[1:prevind(s, first(at))], '(', inner, commas == 0 ? ",)" : ")", s[nextind(s, close_):end])
     end
+    occursin("no fixed predictors", s) &&
+        (s *= " Keep only the intercept and the random effect, for example `count ~ 1 + animal(1 | id, pedigree = ped)`.")
     occursin(r"row(/column)? names matching", s) &&
         (s *= " In Julia, attach them with `HSMatrix(M; rownames = ids, colnames = names)`.")
     return s
@@ -199,12 +209,13 @@ function _hsquared(formula, data, family, REML, control)
     end
     warned = _julia_text.(vcat(warned, fitted.warnings))
     foreach(text -> @warn(text), warned)
-    return HSquaredFit(; formula, spec = fitted.spec, payload,
+    return HSquaredFit(; formula, spec = merge(fitted.spec, (target = String(target),)), payload,
         native = fitted.native, result = _wrap_result(fitted.result), warnings = warned,
         bridge_errors = get(fitted, :bridge_errors, Dict{String,String}()))
 end
 
-hsquared(::HSFormula; kwargs...) = throw(HSquaredError(:error, "`data` is required."))
+hsquared(::HSFormula; kwargs...) = throw(HSquaredError(:error, haskey(kwargs, :data) ?
+    "Give the data as the second argument, without a name: `hsquared(formula, dat)`." : "`data` is required."))
 hsquared(; kwargs...) = throw(HSquaredError(:error, "`formula` is required."))
 hsquared(::Any, args...; kwargs...) = throw(HSquaredError(:error,
     "Write the formula as `@hs(y ~ sex + animal(1 | id, pedigree = ped))` or as text, " *

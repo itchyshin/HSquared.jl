@@ -15,8 +15,8 @@ Julia engine, not whether that number is right.
 | `docs/design/60-r-julia-api-parity-ledger.csv` | One row per exported R name (97) and per registered S3 method (157). |
 | `docs/design/60-r-julia-api-parity-targets.csv` | One row per `engine_control$target` (21), plus the default `engine = "fit"` path. |
 | `test/fixtures/r_oracle/design/<case>.json` | Design-matrix answers: R's y, X, Z, ids and pedigree order for one small input. 62 cases. |
-| `test/fixtures/r_oracle/fit/<case>.json` | Fit answers: every result function called on one fit. 18 cases. |
-| `test/fixtures/r_oracle/fit/_data/*.json` | The three fixed data sets the fit cases use (200 animals each). |
+| `test/fixtures/r_oracle/fit/<case>.json` | Fit answers: every result function called on one fit. 31 cases (30 fits, one refusal). |
+| `test/fixtures/r_oracle/fit/_data/*.json` | The six fixed data sets the fit cases use. |
 | `test/fixtures/r_oracle/manifest.json` | The list of files that must exist, with hashes. |
 | `test/test_r_oracle_files.jl`, `test/r_oracle_utils.jl` | The test that checks the files, and the loader. |
 | `tools/r_oracle/*.R` | The scripts that write all of the above. |

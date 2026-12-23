@@ -59,12 +59,14 @@ heritability(fit)
 Result functions return tables. Turn one into a `DataFrame` to sort or save it:
 
 ```@example fromr
-first(sort(DataFrame(breeding_values(fit)), :value; rev = true), 3)
+bv = DataFrame(breeding_values(fit))
+CSV.write("breeding_values.csv", bv)
+first(sort(bv, :value; rev = true), 3)
 ```
 
 ## Add a second effect
 
-R asks you to name a fitting method (a `target`) for every model beyond the basic
+R asks you to name a fitting method (a `target`) for most models beyond the basic
 one. Julia picks the target when only one can fit the formula, and tells you
 which one it used.
 
@@ -72,6 +74,13 @@ which one it used.
 fit2 = hsquared(@hs(weight ~ sex + age + animal(1 | id, pedigree = ped) +
                     common_env(1 | litter)), dat)
 variance_components(fit2)
+```
+
+`heritability(fit2)` divides the animal variance by the sum of all three
+components, litter included:
+
+```@example fromr
+heritability(fit2)
 ```
 
 When more than one target fits the formula, Julia stops and lists them. Name one
@@ -88,7 +97,8 @@ hsquared(formula, dat; control = hs_control(engine_control = (target = "direct_m
 | `y ~ sex + animal(1 \| id, pedigree = ped)` | `@hs(y ~ sex + animal(1 \| id, pedigree = ped))` |
 | `y ~ sex + sex:age + animal(1 \| id)` | `hs"y ~ sex + sex:age + animal(1 \| id)"` |
 | `cbind(t1, t2) ~ sex + animal(1 \| id, pedigree = ped)` | `@hs(cbind(t1, t2) ~ sex + animal(1 \| id, pedigree = ped))` |
-| `family = poisson()` | `family = :poisson` |
+| `family = poisson()` | `family = :poisson` (as in R, the only fixed effect allowed is the intercept) |
+| `hsquared(formula, data = dat)` | `hsquared(formula, dat)` |
 | `hs_control(engine_control = list(iterations = 500))` | `hs_control(engine_control = (iterations = 500,))` |
 | `rownames(K) <- ids` | `HSMatrix(K; rownames = ids, colnames = ids)` |
 | `factor(x, levels = c("low", "high"))` | `HSFactor(x; levels = ["low", "high"])` |
@@ -111,13 +121,22 @@ heritability(hsquared(hs"weight ~ sex + age:sex + animal(1 | id, pedigree = ped)
 
 `hs"..."` always follows R's rules, so it is safe for any formula.
 
+## First errors you may see
+
+| Message | What to do |
+| :--- | :--- |
+| ``UndefVarError: `weight` not defined`` (a column name) | Put the formula inside `@hs(...)`. |
+| ``UndefVarError: `list` not defined`` | Write `(name = value,)`, with the comma. |
+| ``UndefVarError: `poisson` not defined`` | Write `family = :poisson`. |
+
 ## What differs from R
 
 - **Target.** Julia may pick it for you, as above. It is stored in `fit.spec.target`.
 - **`BIC()`.** Julia refuses it for the fits where R's own `AIC()` refuses. R
   still returns a `BIC()` for some of those.
 - **`logLik()`** returns a plain number. Use `dof(fit)` and `nobs(fit)` for the rest.
-- **Unknown settings and arguments** are errors that name the valid ones.
+- **Unknown settings and arguments** are errors. For `engine_control`, the message
+  lists the valid names.
 - **Text columns** are ordered as an English R session orders them (`a`, `A`, `b`,
   `B`). Use `HSFactor` to set the order.
 - **Functions inside a formula.** `factor()`, `poly()`, `I()` and common arithmetic
@@ -127,5 +146,6 @@ heritability(hsquared(hs"weight ~ sex + age:sex + animal(1 | id, pedigree = ped)
 - **Several packages at once.** `fixef`, `ranef` and `profile` are also exported by
   MixedModels.jl. If both are loaded, write `HSquared.fixef(fit)`.
 
-Where R refuses, Julia refuses too, with the same advice. For example, `confint()`
+Apart from choosing the target, Julia refuses the models and results that R
+refuses, with the same advice. For example, `confint()`
 and `vcov()` are not available, and `dominance()` is planned but not fitted.
