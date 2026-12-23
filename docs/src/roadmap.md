@@ -20,7 +20,7 @@ Implemented:
 - control/backend markers for the shared planned `auto`, `cpu`, `threads`,
   `cuda`, `amdgpu`, `metal`, and `oneapi` vocabulary;
 - `backend_info()` status diagnostics for the planned backend vocabulary;
-- Julia-local `formula_status()` engine-term diagnostics for engine-bridge,
+- Julia-local `formula_status()` engine-term diagnostics for parsed,
   reserved, and planned rows; R defines the grammar and has a broader status table;
 - `validation_status()` diagnostics for covered, external, partial, and
   planned validation rows;

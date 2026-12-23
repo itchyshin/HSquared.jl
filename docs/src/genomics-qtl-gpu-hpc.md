@@ -186,15 +186,10 @@ Candidate marker names:
 - `imprinting()` for parent-of-origin effects.
 - `sex_linked()` for sex-linked inheritance structures.
 
-Julia direct syntax should stay close where possible:
+Julia syntax stays close where possible (experimental):
 
 ```julia
-fit = hsquared(
-    @formula(y ~ sex + age + animal(1 | id, pedigree = ped));
-    data = pheno,
-    family = Gaussian(),
-    REML = true,
-)
+fit = hsquared(@hs(y ~ sex + age + animal(1 | id, pedigree = ped)), pheno)
 ```
 
 Allowed Julia discrepancies are language-level differences such as `true`

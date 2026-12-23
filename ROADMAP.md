@@ -221,11 +221,11 @@ high-level genomic fitting remains unimplemented.
   supplied-precision R candidate does not establish production genomic fitting,
   APY activation, calibrated intervals, or broad recovery.
 - Paternal effects, cytoplasmic inheritance, imprinting, dominance, epistasis,
-  sire models, random regression, unknown-parent groups, and custom
-  relationship/precision kernels are not implemented. Permanent environment,
-  common environment, and maternal-genetic effects exist only as the
-  experimental engine utilities above, not as a public model-spec.
-- Most public model syntax remains planned. The R twin has an executable narrow
+  sire models, and unknown-parent groups are not implemented. Permanent
+  environment, common environment, maternal-genetic effects, random regression
+  and custom relationship/precision matrices can be fitted from a formula,
+  experimentally (`V0-FORMULA-API`).
+- Other reserved model syntax remains planned. The R twin has an executable narrow
   genomic candidate whose closed-boundary holdout resolved all 240 datasets and
   improved 30 classifications with 0 losses, but the conjunctive gate failed
   because one cell was 5.99x slower at p95 than the frozen 3x cap. It is not an
