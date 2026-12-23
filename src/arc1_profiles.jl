@@ -2069,7 +2069,48 @@ function _arc1_raw_competitor_is_competitive(candidate, best_loglik::Real;
     # the face certificate that had just failed compared the terminal value,
     # so a start 1.4e-8 below at its end and 0.98e-8 below at its best was both
     # "not the face" and "a tie", and one such start discarded the interval.
+    # What this rule cannot see is a winner that is not a maximum although
+    # nothing higher was evaluated: starts that all stop on a zero face tie
+    # with that face. The gradient at the winner is the evidence there, and
+    # _arc1_winning_zero_face_rises checks it.
     return evaluated > best_loglik + 1e-8
+end
+
+# First-order condition for a winning exact zero face (or the exact zero
+# intersection). Write q = -loglik / residual_df. On the face theta_j = 0 the
+# point is a constrained maximum of the likelihood only if
+# d loglik / d theta_j <= 0 there, that is s0 * dq/dtheta_j >= 0. If
+# s0 * dq/dtheta_j < -5e-6 then loglik(t) > loglik(0) for small t > 0, so the
+# supremum over the nuisance is above the face value and the face value is not
+# the profile likelihood. An exact face enters the certified set on the status
+# of its own one-dimensional search alone, so without this check a face could
+# win while its own derivative says the likelihood still rises off it. That
+# happens when no start reaches the interior optimum (for example every start
+# stops on that face). The one-sided veto rule above cannot see it, because
+# those starts tie with the face and show no higher value.
+#
+# 5e-6 is the tolerance at which the face certificate decides the sign of the
+# same derivative (it certifies above +5e-6). Inside [-5e-6, 5e-6] the sign is
+# not decidable at that accuracy and the face value is kept. A derivative that
+# is not finite cannot be checked and counts as a failure.
+function _arc1_winning_zero_face_rises(best, exact_zero_faces, exact_zero_intersection,
+                                       nuisance, s0::Real)
+    derivatives = if hasproperty(best, :producer_zero_index)
+        matches = [face for face in exact_zero_faces
+                   if hasproperty(face, :zero_index) &&
+                      face.zero_index == best.producer_zero_index]
+        length(matches) == 1 || return true
+        Any[only(matches).one_sided_objective_gradient]
+    elseif hasproperty(best, :optimizer_status) &&
+           best.optimizer_status == "exact_zero_intersection"
+        gradient = exact_zero_intersection.one_sided_objective_gradient
+        gradient isa AbstractVector && length(gradient) == 3 || return true
+        Any[gradient[index] for index in nuisance]
+    else
+        return false
+    end
+    return any(derivative -> !(derivative isa Real) || derivative isa Bool ||
+        !isfinite(derivative) || s0 * derivative < -5e-6, derivatives)
 end
 
 function _arc1_zero_bound_face_certificate(candidate, target_index::Int, s0::Float64,
@@ -4187,6 +4228,9 @@ function _arc1_raw_nuisance(context, target::Symbol, fixed_value::Float64, s0::F
                 centering_ve = centered_active ? fixed_value : nothing),
             eachindex(comparison_candidates))
     end
+    winner_zero_face_not_stationary = _arc1_winning_zero_face_rises(
+        best, exact_zero_faces, exact_zero_intersection, nuisance, s0)
+    unresolved_competitor |= winner_zero_face_not_stationary
     v4_shared_history = Any[]
     v4_shared_history_summary = nothing
     v4_candidate_histories = Any[]
@@ -4429,6 +4473,7 @@ function _arc1_raw_nuisance(context, target::Symbol, fixed_value::Float64, s0::F
                 winner_hit_bound = best.hit_bound,
                 winner_gradient_norm = best.gradient_norm,
                 unresolved_competitor = unresolved_competitor,
+                winner_zero_face_not_stationary = winner_zero_face_not_stationary,
                 v4_shared_history = v4_shared_history,
                 v4_shared_history_summary = v4_shared_history_summary,
                 v4_candidate_histories = v4_candidate_histories,
