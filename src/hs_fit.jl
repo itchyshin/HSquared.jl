@@ -136,6 +136,14 @@ end
 Base.size(m::HSMatrix) = size(m.values)
 Base.getindex(m::HSMatrix, i::Int, j::Int) = m.values[i, j]
 Base.IndexStyle(::Type{<:HSMatrix}) = IndexCartesian()
+# Print the row and column names, as R does; without names, print as any matrix.
+function Base.show(io::IO, mime::MIME"text/plain", m::HSMatrix)
+    m.rownames === nothing && m.colnames === nothing && return show(io, mime, m.values)
+    nr, nc = size(m)
+    rows = m.rownames === nothing ? ["[$i,]" for i in 1:nr] : m.rownames
+    cols = m.colnames === nothing ? ["[,$j]" for j in 1:nc] : m.colnames
+    print_table(io, HSTable([Symbol(cols[j]) => m.values[:, j] for j in 1:nc]; rownames = rows))
+end
 
 # ---------------------------------------------------------------------------
 # HSTable: R data.frame
@@ -448,6 +456,7 @@ function Base.summary(fit::HSquaredFit)
     r = fit.result
     gated(name) = reportable ? get(r, name, nothing) : nothing
     HSquaredFitSummary(HSList(
+        :formula => fit.formula,
         :engine => fit.engine,
         :method => _fit_field(fit.spec, :method),
         :target => _fit_field(fit.spec, :target),

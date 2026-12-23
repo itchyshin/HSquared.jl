@@ -174,7 +174,7 @@ const RNG_COLUMNS = ("genome_wide_p",)
 # R's error text for an engine error is "Error happens in Julia.\nArgumentError: <message>\nStacktrace..."
 function same_error(e, rmsg)
     e isa Exception || return false
-    jm = e isa ArgumentError ? e.msg : sprint(showerror, e)
+    jm = e isa HSquaredError ? e.message : e isa ArgumentError ? e.msg : sprint(showerror, e)
     startswith(rmsg, "Error happens in Julia") ? occursin(jm, rmsg) : jm == rmsg
 end
 
@@ -208,7 +208,7 @@ end
                 ncase_ok += 1
                 if name == "perfect_fit_single" && val isa Exception
                     # R's residual mean square is rounding noise above zero; where it is exactly zero R stops too
-                    @test val isa ArgumentError && val.msg == "The single-marker OLS residual mean square must be positive and finite."
+                    @test val isa HSquaredError && val.message == "The single-marker OLS residual mean square must be positive and finite."
                     continue
                 end
                 @test val isa HSGwas
@@ -300,7 +300,7 @@ end
         @test same_num(HSquared.p_adjust(p, "bonferroni"), c["bonferroni"]) || (@show name; false)
         @test same_num(HSquared.p_adjust(p, "BH"), c["bh"]) || (@show name; false)
     end
-    @test_throws ArgumentError HSquared.p_adjust([0.1], "holm")
+    @test_throws HSquaredError HSquared.p_adjust([0.1], "holm")
 end
 
 function hs_gwas_from_p(p, method)
@@ -347,7 +347,7 @@ end
     e, _ = run_logged(() -> gwas_plot_data(nop))
     @test same_error(e, only(O["plot_no_p_value"]["error"]))
     e, _ = run_logged(() -> gwas_plot_data(hs_gwas_from_p([0.1], "mixed"); type = "bogus"))
-    @test e isa ArgumentError && occursin("should be one of", e.msg)
+    @test e isa HSquaredError && occursin("should be one of", e.message)
 end
 
 @testset "gwas_table and lod_scores on a scan" begin
@@ -362,19 +362,19 @@ end
         @testset "$name" begin
             t = gwas_table(obj)
             exp = c["gwas_table"]
-            @test collect(keys(t.columns)) == Symbol.(exp["names"])
-            @test t.scan_method == only(exp["scan_method"])
-            @test (t.calibration === nothing) == !haskey(exp, "calibration")
+            @test t isa HSTable && first.(t.columns) == Symbol.(exp["names"])
+            @test t.attrs[:scan_method] == only(exp["scan_method"])
+            @test (t.attrs[:calibration] === nothing) == !haskey(exp, "calibration")
             val, _ = run_logged(() -> lod_scores(obj))
             lx = c["lod_scores"]
             if haskey(lx, "error")
                 @test val isa Exception && same_error(val, only(lx["error"]))
             else
-                @test collect(keys(val.columns)) == Symbol.(lx["names"]) == [:marker, :lod]
-                @test val.columns.marker == _str(lx["columns"]["marker"])
-                @test same_num(val.columns.lod, lx["columns"]["lod"])
-                @test val.scan_method == only(lx["scan_method"])
-                @test (val.calibration === nothing) == !haskey(lx, "calibration")
+                @test first.(val.columns) == Symbol.(lx["names"]) == [:marker, :lod]
+                @test val.marker == _str(lx["columns"]["marker"])
+                @test same_num(val.lod, lx["columns"]["lod"])
+                @test val.attrs[:scan_method] == only(lx["scan_method"])
+                @test (val.attrs[:calibration] === nothing) == !haskey(lx, "calibration")
             end
         end
     end

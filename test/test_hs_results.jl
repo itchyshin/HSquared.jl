@@ -609,3 +609,16 @@ end
 end # tests
 
 end # module
+
+@testset "found by the results review: refusals and labels as in R" begin
+    G(m; names = ["t2", "t1"]) = HSquaredFit(; result = HSList(:genetic_covariance => HSMatrix(m, names, names), :converged => true))
+    refused(g) = try g(); false catch e; e isa HSquaredError end
+    # R's all.equal() rule, checked against R: relative, so scale matters in both directions
+    @test refused(() -> evolvability(G([1e-3 5e-4; 5e-4+1e-9 1e-3]), [1, 0]))
+    @test variance_along_gradient(G([100.0 50; 50+1e-5 100]), [1, 0]) == 100
+    @test refused(() -> accuracy(HSquaredFit(; result = HSList(:reliability => HSTable(:id => ["a", "b"], :value => [0.5, NaN]), :converged => true))))
+    @test evolvability(G([2.0 1; 1 3]), HSNamed(["t2", "t1"], [1.0, 0.0])) == evolvability(G([2.0 1; 1 3]), [1, 0])
+    shown = split(sprint(show, MIME("text/plain"), HSMatrix([2.0 1; 1 3], ["t2", "t1"], ["t2", "t1"])), '\n')
+    @test split(shown[1]) == ["t2", "t1"] && first.(split.(shown[2:3])) == ["t2", "t1"]
+    @test HSquared._r_signif(-1, 4) == "-1" && HSquared._r_signif(-0.98764, 4) == "-0.9876"
+end

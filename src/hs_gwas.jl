@@ -2,15 +2,8 @@
 # marker plot data compute themselves, around the engine scans that already exist in genomic.jl.
 # R's code (R/gwas.R, R/extractors.R, R/autoplot.R) is the authority for every default, order,
 # check and message here; the engine functions are called with the arguments R passes.
-#
-# Joins to other files, to be connected by the coordinator:
-#   * `gwas_inputs(fit)` below accepts a plain NamedTuple; a method for `HSquaredFit` goes next to it.
-#   * Errors are plain `ArgumentError`s through `_gwas_stop`; swap that one function for
-#     `HSquaredError(:error, msg)` once src/hs_fit.jl is merged.
-#   * `HSGwas.columns` is a NamedTuple of columns in R's order; wrap it as an `HSTable` once that exists.
-#     The R attributes (`scan_method`, `calibration`) stay on `HSGwas`.
 
-_gwas_stop(msg::AbstractString) = throw(ArgumentError(String(msg)))
+_gwas_stop(msg::AbstractString) = throw(HSquaredError(:error, String(msg)))
 
 """
     HSGwas
@@ -480,25 +473,27 @@ _parents_for_engine(p) = String[_isna(v) ? "0" : _r_character(v) for v in p]
     lod_scores(scan::HSGwas)
 
 The `marker` and `lod` columns of a marker scan, with its `scan_method` and `calibration`, as R's
-`lod_scores()`. Returns `(columns, scan_method, calibration)`; `columns` is a NamedTuple.
+`lod_scores()`. Returns an `HSTable`; `scan_method` and `calibration` are in its `attrs`.
 """
 function lod_scores end
 
 function lod_scores(x::HSGwas)
     (haskey(x.columns, :marker) && haskey(x.columns, :lod)) || _gwas_stop(
         "`lod_scores()` requires an `hs_gwas` object with `marker` and `lod` columns.")
-    return (columns = (marker = x.columns.marker, lod = x.columns.lod),
-            scan_method = x.scan_method, calibration = x.calibration)
+    return _scan_table(x, (:marker, :lod))
 end
 
 """
     gwas_table(scan::HSGwas)
 
 The scan's columns with its `scan_method` and `calibration`, as R's `gwas_table()` on an `hs_gwas`
-object. Returns `(columns, scan_method, calibration)`. (Existing `gwas_table` methods for raw
+object: an `HSTable` with those two in its `attrs`. (Existing `gwas_table` methods for raw
 engine scans are unchanged.)
 """
-gwas_table(x::HSGwas) = (columns = x.columns, scan_method = x.scan_method, calibration = x.calibration)
+gwas_table(x::HSGwas) = _scan_table(x, keys(x.columns))
+
+_scan_table(x::HSGwas, names_) = HSTable([k => x.columns[k] for k in names_];
+    attrs = Dict{Symbol,Any}(:scan_method => x.scan_method, :calibration => x.calibration))
 
 """
     marker_extractor_default_message(name)

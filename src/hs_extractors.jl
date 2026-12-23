@@ -234,7 +234,7 @@ function accuracy(fit::HSquaredFit)
     rel = reliability(fit)
     rel isa HSTable && haskey(rel, :value) || _fit_stop("Reliability results must be a data frame with a `value` column to compute accuracy.")
     v = rel.value
-    (any(ismissing, v) || any(<(0), v) || any(>(1), v)) &&
+    (any(x -> ismissing(x) || isnan(x), v) || any(<(0), v) || any(>(1), v)) &&
         _fit_stop("Reliability values must be between 0 and 1 to compute accuracy.")
     cols = Pair{Symbol,AbstractVector}[k => (k === :value ? sqrt.(x) : x) for (k, x) in rel.columns]
     HSTable(cols; rownames = rel.rownames, attrs = rel.attrs)
@@ -293,7 +293,7 @@ function genetic_correlation(fit::HSquaredFit)
     out
 end
 # R's `round(x, 4)` as pasted into a message.
-_r_signif(x, d) = string(round(Float64(x); digits = d))
+_r_signif(x, d) = replace(string(round(Float64(x); digits = d)), r"\.0$" => "")
 
 function gamma_matrix(fit::HSquaredFit)
     g = _fit_field(fit.payload, :Gamma)
@@ -349,6 +349,15 @@ function specific_variance(fit::HSquaredFit; effect = "animal")
     _factor_g_planned("specific_variance", "factor-analytic G-matrix uniqueness / specific variance", effect)
 end
 
+# R's all.equal() for numbers: the mean difference over the unequal entries, relative to their mean size.
+function _r_all_equal(a, b, tolerance)
+    unequal = a .!= b
+    any(unequal) || return true
+    difference = sum(abs, (a .- b)[unequal]) / count(unequal)
+    scale = sum(abs, a[unequal]) / count(unequal)
+    return (scale > tolerance ? difference / scale : difference) <= tolerance
+end
+
 # G of a multivariate fit, checked symmetric and positive semidefinite (or definite).
 function _fit_genetic_G(fit::HSquaredFit; require_pd = false)
     G0 = get(fit.result, :genetic_covariance, nothing)
@@ -358,7 +367,7 @@ function _fit_genetic_G(fit::HSquaredFit; require_pd = false)
     all(x -> !ismissing(x) && isfinite(x), G0) || _fit_stop("The genetic covariance matrix must be finite.")
     G = Matrix{Float64}(G0)
     gscale = max(1.0, maximum(abs, G))
-    maximum(abs, G .- G') <= 1e-8 * gscale * max(1.0, 1.0) || _fit_stop("The genetic covariance matrix must be symmetric.")
+    _r_all_equal(G, G', 1e-8 * gscale) || _fit_stop("The genetic covariance matrix must be symmetric.")
     G = (G .+ G') ./ 2
     ev = eigvals(Symmetric(G))
     escale = max(1.0, maximum(abs, ev))
@@ -373,6 +382,7 @@ _is_numeric_direction(d) = d isa AbstractVector && nonmissingtype(eltype(d)) <: 
 _all_finite(d) = all(x -> !ismissing(x) && isfinite(x), d)
 
 function _normalize_direction(direction, t)
+    direction isa HSNamed && (direction = direction.values)
     (_is_numeric_direction(direction) && length(direction) == t) ||
         _fit_stop("`direction` must be a numeric vector with one entry per trait (length ", t, ").")
     _all_finite(direction) || _fit_stop("`direction` must contain only finite values.")
@@ -431,6 +441,7 @@ function variance_along_gradient(fit::HSquaredFit, direction; normalize = true)
     if normalize === true                 # R: isTRUE(normalize)
         b = _normalize_direction(direction, t)
     else
+        direction isa HSNamed && (direction = direction.values)
         (_is_numeric_direction(direction) && length(direction) == t && _all_finite(direction)) ||
             _fit_stop("`direction` must be a finite numeric vector with one entry per trait (length ", t, ").")
         b = Float64.(direction)
