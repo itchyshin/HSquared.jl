@@ -2474,8 +2474,23 @@ function _arc1_projected_face_polish(context, candidate, target_index::Int,
         centering_ve = Float64(centering_ve))) : result
 end
 
+# Roots of the cutoff equation score(x) = 0 by bisection of sign-changing grid
+# cells. A bracket [a, b] is narrow enough when
+#     b - a <= max(tolerance, relative_tolerance * |b|).
+# `tolerance` alone is an absolute width, which is the right measure for a
+# ratio in [0, 1]. For a raw variance the endpoint can be many orders of
+# magnitude below the scale that fixes an absolute width, so the caller passes
+# a relative width. Width alone does not show that the midpoint solves the
+# equation: with slope s the midpoint can miss by s * (b - a) / 2. When
+# `score_tolerance` is finite the midpoint is therefore evaluated, and the
+# root is accepted only if |score| <= score_tolerance; otherwise bisection
+# continues with that evaluation. A sign change that never reaches a small
+# score (a jump) ends at the representable limit and is refused. With the
+# default keywords the behaviour is the former absolute-width rule.
 function _arc1_segments_from_scores(xs::AbstractVector, scores::AbstractVector,
-                                    score_at; tolerance::Real)
+                                    score_at; tolerance::Real,
+                                    relative_tolerance::Real = 0.0,
+                                    score_tolerance::Real = Inf)
     length(xs) == length(scores) ||
         throw(ArgumentError("profile grid and score lengths must match"))
     length(xs) >= 2 || throw(ArgumentError("profile scan requires at least two grid points"))
@@ -2483,11 +2498,14 @@ function _arc1_segments_from_scores(xs::AbstractVector, scores::AbstractVector,
         throw(ArgumentError("profile grid must be finite and strictly increasing"))
     all(x -> isfinite(x) || x == Inf, scores) ||
         return (segments = Tuple{Float64,Float64}[], status = :unresolved_search,
-                roots = Float64[], root_terminations = Symbol[])
+                roots = Float64[], root_scores = Float64[],
+                root_terminations = Symbol[])
 
     segments = Tuple{Float64,Float64}[]
     roots = Float64[]
+    root_scores = Float64[]
     root_terminations = Symbol[]
+    check_score = isfinite(score_tolerance)
     active = scores[1] <= 0
     left = active ? Float64(first(xs)) : NaN
     for i in 1:(length(xs) - 1)
@@ -2497,23 +2515,33 @@ function _arc1_segments_from_scores(xs::AbstractVector, scores::AbstractVector,
             a, b, fa, fb = lo, hi, slo, shi
             root = NaN
             for _ in 1:200
-                if abs(b - a) <= tolerance
-                    root = a / 2 + b / 2
+                mid = a / 2 + b / 2
+                narrow = abs(b - a) <= max(tolerance, relative_tolerance * abs(b))
+                if narrow && !check_score
+                    root = mid
+                    push!(root_scores, NaN)
                     push!(root_terminations, :bracket_tolerance)
                     break
                 end
-                mid = a / 2 + b / 2
                 if mid == a || mid == b
                     push!(root_terminations, :representable_limit)
                     return (segments = Tuple{Float64,Float64}[],
                             status = :unresolved_search, roots = roots,
+                            root_scores = root_scores,
                             root_terminations = root_terminations)
                 end
                 fm = Float64(score_at(mid))
                 if !isfinite(fm)
                     return (segments = Tuple{Float64,Float64}[],
                             status = :unresolved_search, roots = roots,
+                            root_scores = root_scores,
                             root_terminations = root_terminations)
+                end
+                if narrow && abs(fm) <= score_tolerance
+                    root = mid
+                    push!(root_scores, fm)
+                    push!(root_terminations, :bracket_tolerance)
+                    break
                 end
                 if (fa <= 0) == (fm <= 0)
                     a, fa = mid, fm
@@ -2524,6 +2552,7 @@ function _arc1_segments_from_scores(xs::AbstractVector, scores::AbstractVector,
             isfinite(root) ||
                 return (segments = Tuple{Float64,Float64}[],
                         status = :unresolved_search, roots = roots,
+                        root_scores = root_scores,
                         root_terminations = root_terminations)
             push!(roots, root)
             if active
@@ -2537,7 +2566,7 @@ function _arc1_segments_from_scores(xs::AbstractVector, scores::AbstractVector,
     end
     active && push!(segments, (left, Float64(last(xs))))
     return (segments = segments, status = :ok, roots = roots,
-            root_terminations = root_terminations)
+            root_scores = root_scores, root_terminations = root_terminations)
 end
 
 function _arc1_profile_score(state::_Arc1ProfileState, target::Symbol, value::Real)
@@ -2786,25 +2815,42 @@ function _arc1_point_fit(context, s0::Float64)
         end
     end
     # The both-zero random-effect face has the exact residual-only scale estimate.
+    # It maximises the likelihood over the whole nonnegative orthant only if the
+    # first-order condition at the corner holds: with f = -loglik / df, the
+    # feasible directions at (0, 0, s0) have d1, d2 >= 0, so the corner is
+    # stationary iff df/dVa >= 0 and df/dVpe >= 0 (and df/dVe = 0, which the
+    # analytic scale gives). The bound is the interior certificate's 1e-6 on
+    # the gradient scaled by s0. Without this check the corner was always
+    # "converged" and could stand in for a maximiser that no start reached.
     residual_only = _arc1_profile_reml(context, 0.0, 0.0, s0)
+    corner_gradient = residual_only.status == :ok ?
+        _arc1_profile_objective_gradient(context, [0.0, 0.0, s0]).component_gradient :
+        fill(NaN, 3)
+    corner_stationary = all(isfinite, corner_gradient) &&
+        s0 * corner_gradient[1] >= -1e-6 && s0 * corner_gradient[2] >= -1e-6 &&
+        abs(s0 * corner_gradient[3]) <= 1e-6
     push!(candidates, (loglik = residual_only.loglik,
                        components = [0.0, 0.0, s0],
-                       converged = residual_only.status == :ok,
+                       converged = residual_only.status == :ok && corner_stationary,
                        gradient_norm = 0.0, optimizer_status = "analytic_residual_only",
-                       hit_bound = false))
+                       hit_bound = false, corner_gradient = corner_gradient))
 
+    # A fit is returned only when it is certified. Otherwise `fit` is nothing
+    # and the highest-likelihood candidate is kept under `candidate`, a name
+    # that does not claim it is an estimate.
     finite = filter(c -> isfinite(c.loglik), candidates)
+    highest = isempty(finite) ? nothing : finite[argmax(getproperty.(finite, :loglik))]
     converged = filter(c -> c.converged, finite)
     isempty(converged) &&
-        return (fit = nothing, status = :point_fit_unconverged,
+        return (fit = nothing, candidate = highest, status = :point_fit_unconverged,
                 candidates = candidates, nuisance_statuses = failures)
     best = converged[argmax(getproperty.(converged, :loglik))]
     better_unconverged = filter(c -> !c.converged && c.loglik > best.loglik + 1e-8, finite)
     if !isempty(better_unconverged)
-        return (fit = best, status = :point_fit_unconverged,
+        return (fit = nothing, candidate = highest, status = :point_fit_unconverged,
                 candidates = candidates, nuisance_statuses = better_unconverged)
     end
-    return (fit = best, status = :ok, candidates = candidates,
+    return (fit = best, candidate = best, status = :ok, candidates = candidates,
             nuisance_statuses = failures)
 end
 
@@ -4740,9 +4786,20 @@ function _arc1_target_search(state::_Arc1ProfileState, target::Symbol,
     end
 
     scan_scores = [evaluate(x) for x in grid]
-    root_tol = target in (:heritability, :repeatability) ? 1e-6 : 1e-6 * state.s0
+    # Ratios keep the absolute width 1e-6. A raw variance endpoint x is resolved
+    # to the relative width 1e-6 * x, because 1e-6 * s0 is not small beside an
+    # endpoint far below the residual scale s0 (a residual variance under high
+    # repeatability). The absolute floor is 1e-6 times the smallest positive
+    # variance the optimizer represents, s0 * 2^-40, so a root next to zero
+    # still terminates. The accepted variance root must also satisfy
+    # |2 (l_max - l_p) - cutoff| <= 1e-4; the chi-square(1) density at the
+    # cutoff is about 0.03, so this moves the nominal level by under 1e-5.
+    ratio_target = target in (:heritability, :repeatability)
+    root_tol = ratio_target ? 1e-6 : 1e-6 * state.s0 * 2.0^-40
     scan = _arc1_segments_from_scores(grid, scan_scores,
-        x -> evaluate(Float64(x)); tolerance = root_tol)
+        x -> evaluate(Float64(x)); tolerance = root_tol,
+        relative_tolerance = ratio_target ? 0.0 : 1e-6,
+        score_tolerance = ratio_target ? Inf : _ARC1_PROFILE_ROOT_SCORE_TOLERANCE)
     scan.status == :ok || mechanism!(:root_unresolved, scan.status)
     if any(==(:representable_limit), scan.root_terminations)
         mechanism!(:root_representable_limit, count(==(:representable_limit), scan.root_terminations))
@@ -4796,6 +4853,7 @@ function _arc1_target_search(state::_Arc1ProfileState, target::Symbol,
             status = formed ? :ok : status, search_status = status,
             domain = (first(grid), last(grid)), max_gap = max_gap,
             refinements = refinements, brackets = brackets, roots = scan.roots,
+            root_scores = scan.root_scores,
             root_terminations = scan.root_terminations, tail_screen = tail_screen,
             nuisance_statuses = [(counts = mechanisms, examples = examples,
                 omitted = sum(values(mechanisms); init = 0) -
@@ -4806,11 +4864,13 @@ function _arc1_target_search(state::_Arc1ProfileState, target::Symbol,
             caveat = "Finite deterministic search resolution; narrower unsampled confidence-set islands are not excluded.")
 end
 
+const _ARC1_PROFILE_ROOT_SCORE_TOLERANCE = 1e-4
+
 function _arc1_point_failure_result(pointfit, target::Symbol, status::Symbol)
     estimate = pointfit === nothing ? NaN : _arc1_target_estimate(pointfit.components, target)
     return (estimate = estimate, segments = Tuple{Float64,Float64}[], confidence_set = nothing,
             status = status, search_status = status, domain = (NaN, NaN), max_gap = NaN,
-            point_fit_not_optimal = false,
+            point_fit_not_optimal = false, point_identity = nothing,
             refinements = 0, brackets = Any[], roots = Float64[], tail_screen = nothing,
             nuisance_statuses = Any[], profile_status_counts = Dict{Symbol,Int}(),
             profile_diagnostics = Any[], evaluated = 0, formed = false,
@@ -4831,11 +4891,91 @@ function _arc1_apply_point_fit_guard!(targets, point_loglik, max_constrained_log
     _arc1_point_fit_not_optimal(point_loglik, max_constrained_loglik) || return false
     for target in _ARC1_PROFILE_TARGETS
         old = targets[target]
+        # A target withheld because it is not identified keeps that reason.
+        old.search_status === :va_vpe_not_identified && continue
         targets[target] = merge(old, (confidence_set = nothing,
             status = :point_fit_not_optimal,
             search_status = :point_fit_not_optimal, formed = false))
     end
     return true
+end
+
+# Identity of the point fit a profile was computed against: its log-likelihood
+# and its three components, exactly (repr of a Float64 round-trips). It is
+# stored in every target when the target is computed, so a later consumer can
+# tell whether intervals and a point fit come from the same analysis.
+_arc1_point_identity(loglik::Real, components::AbstractVector) =
+    bytes2hex(sha256(repr((Float64(loglik), Float64.(collect(components))))))
+
+# Which variance parameters the REML likelihood identifies.
+#
+# In the context's orthogonal coordinates the records have covariance
+#     Va * Da + Vpe * Dpe + Ve * I,
+#     Da = diag(2 lambda_1, ..., 2 lambda_m, 0, ..., 0),
+#     Dpe = diag(2, ..., 2, 0, ..., 0),
+# and fixed-effect design H. REML is the likelihood of K'z, where the columns
+# of K are an orthonormal basis of the orthogonal complement of col(H), so
+#     Cov(K'z) = Va * Ba + Vpe * Bpe + Ve * I,  Ba = K'Da K,  Bpe = K'Dpe K.
+# A zero-mean Gaussian is determined by its covariance and this covariance is
+# linear in (Va, Vpe, Ve), so two parameter vectors give the same likelihood
+# for every data set iff their difference n satisfies
+#     n1 * Ba + n2 * Bpe + n3 * I = 0.
+# These n form the null space of the 3-column matrix [vec(Ba) vec(Bpe) vec(I)]
+# (its Gram matrix is twice the REML expected information at Va = Vpe = 0,
+# Ve = 1, so this is the rank of the 3 by 3 information). A linear function
+# l'theta is identified iff l is orthogonal to that null space. Hence
+#     Va: e1;  Vpe: e2;  Ve: e3;
+#     repeatability (Va + Vpe) / total: (1, 1, 0) and e3;
+#     heritability Va / total: e1 and (1, 1, 1).
+# Only col(H) enters, so any full-rank reparameterisation of X gives the same
+# answer. Examples: unrelated animals (all lambda = 1) give n = (1, -1, 0);
+# one full-sib family with an intercept gives n = (1, -1/2, 0).
+#
+# Tolerance. Each column is divided by its norm before projection, so the
+# singular values are at most one. The information along the weakest direction
+# relative to the strongest is the squared singular-value ratio; below
+# sqrt(eps) that ratio is below eps and the likelihood cannot register a move
+# along the direction in double precision. Rounding in K and in the
+# eigenvalues is of order 1e-14, far below sqrt(eps) = 1.5e-8.
+function _arc1_profile_identifiability(context)
+    m = context.nobserved_animals
+    H = context.transformed_design
+    p = size(H, 2)
+    r = 2m - p
+    K = (qr(H).Q * Matrix{Float64}(I, 2m, 2m))[:, (p + 1):(2m)]
+    Ks = K[1:m, :]
+    lambda = context.animal_eigenvalues
+    Ba = Ks' * ((2 .* lambda) .* Ks)
+    Bpe = 2 .* (Ks' * Ks)
+    scales = [norm(2 .* lambda), 2 * sqrt(m), sqrt(2m)]
+    columns = hcat(vec(Ba) ./ scales[1], vec(Bpe) ./ scales[2],
+                   vec(Matrix{Float64}(I, r, r)) ./ scales[3])
+    R = zeros(3, 3)
+    Rthin = qr(columns).R
+    R[1:size(Rthin, 1), :] .= Rthin
+    decomposition = svd(R; full = true)
+    tolerance = sqrt(eps(Float64))
+    rank = count(>(tolerance), decomposition.S)
+    null_space = if rank == 3
+        zeros(3, 0)
+    else
+        # Undo the column scaling, then orthonormalise.
+        unscaled = decomposition.V[:, (rank + 1):3] ./ scales
+        Matrix(qr(unscaled).Q)[:, 1:(3 - rank)]
+    end
+    orthogonal(l) = rank == 3 || norm(null_space' * l) <= 1e-6 * norm(l)
+    va, vpe, ve = orthogonal([1.0, 0, 0]), orthogonal([0, 1.0, 0]), orthogonal([0, 0, 1.0])
+    identified = Dict(
+        :additive_variance => va,
+        :permanent_environment_variance => vpe,
+        :residual_variance => ve,
+        :heritability => va && orthogonal([1.0, 1, 1]),
+        :repeatability => ve && orthogonal([1.0, 1, 0]))
+    status = rank == 3 ? :identified :
+             ve ? :va_vpe_not_identified : :residual_not_identified
+    return (status = status, rank = rank, null_space = null_space,
+            identified = identified, singular_values = decomposition.S,
+            tolerance = tolerance)
 end
 
 function _arc1_repeatability_profile_intervals(y::AbstractVector, X::AbstractMatrix,
@@ -4858,12 +4998,20 @@ function _arc1_repeatability_profile_intervals(y::AbstractVector, X::AbstractMat
     s0 = dot(ols_residual, ols_residual) / context.residual_df
     (isfinite(s0) && s0 > 0) || throw(ArgumentError("Arc1 OLS residual scale must be finite and positive"))
 
-    point = _arc1_point_fit(context, s0)
+    # No point is fitted when the residual variance is not identified; when
+    # only Va and Vpe cannot be separated the fit proceeds, because every
+    # maximiser has the same likelihood and the same identified parts.
+    identifiability = _arc1_profile_identifiability(context)
+    point = identifiability.status === :residual_not_identified ?
+        (fit = nothing, candidate = nothing, status = :residual_not_identified) :
+        _arc1_point_fit(context, s0)
     if point.fit === nothing || point.status != :ok
-        targets = Dict(target => _arc1_point_failure_result(point.fit, target,
-                              point.status == :ok ? :point_fit_unconverged : point.status)
+        failure_status = point.status == :ok ? :point_fit_unconverged : point.status
+        targets = Dict(target => _arc1_point_failure_result(nothing, target, failure_status)
                        for target in _ARC1_PROFILE_TARGETS)
-        return (point_fit = point.fit, point_fit_status = point.status,
+        return (point_fit = nothing, point_fit_candidate = point.candidate,
+                point_fit_status = failure_status,
+                point_identity = nothing, identifiability = identifiability,
                 targets = targets, cutoff = Float64(cutoff), level = Float64(level),
                 s0 = s0, max_constrained_loglik = NaN,
                 point_fit_not_optimal = false,
@@ -4881,18 +5029,31 @@ function _arc1_repeatability_profile_intervals(y::AbstractVector, X::AbstractMat
     state = _Arc1ProfileState(context, s0, point.fit.loglik,
         Dict{Symbol,Dict{Float64,Any}}(), Dict{Symbol,Int}(), point.fit.loglik,
         Any[], method_version)
+    point_identity = _arc1_point_identity(point.fit.loglik, point.fit.components)
     targets = Dict{Symbol,Any}()
     for target in _ARC1_PROFILE_TARGETS
+        if !identifiability.identified[target]
+            # The point fit's value for this target depends only on which
+            # start won, so neither an estimate nor an interval is given.
+            targets[target] = _arc1_point_failure_result(nothing, target,
+                identifiability.status)
+            continue
+        end
         estimate = _arc1_target_estimate(point.fit.components, target)
-        targets[target] = _arc1_target_search(state, target, estimate;
+        targets[target] = merge(_arc1_target_search(state, target, estimate;
             profile_evaluator = x -> _arc1_profile_at(state, target, x;
                 v3_evidence_sink = method_version in (:arc1_profile_v3, :arc1_profile_v4) ?
                     v3_evidence_sink : nothing),
-            v3_evidence_sink = method_version === :arc1_profile_v4 ? v3_evidence_sink : nothing)
+            v3_evidence_sink = method_version === :arc1_profile_v4 ? v3_evidence_sink : nothing),
+            (; point_identity = point_identity))
     end
     _arc1_apply_point_fit_guard!(targets, point.fit.loglik, state.max_constrained_loglik)
-    return (point_fit = point.fit,
-            point_fit_status = point.status,
+    fully_identified = identifiability.status === :identified
+    return (point_fit = fully_identified ? point.fit : nothing,
+            point_fit_candidate = point.fit,
+            point_fit_status = fully_identified ? point.status : identifiability.status,
+            point_identity = point_identity,
+            identifiability = identifiability,
             targets = targets,
             cutoff = Float64(cutoff),
             level = Float64(level),
