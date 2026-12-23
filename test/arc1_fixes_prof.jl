@@ -411,4 +411,21 @@ const AFP = Arc1FixesProf
         c = AFP.context(d)
         @test c.design_logabsdet ≈ logdet(c.transformed_design' * c.transformed_design) / 2 atol = 1e-10
     end
+
+    @testset "a profile point above the point fit withholds every interval" begin
+        d = AFP.data(; m = 12, seed = 2)
+        whole(; kwargs...) = HSquared._arc1_repeatability_profile_intervals(
+            d.y, d.X, d.Z, d.Ainv; kwargs...)
+        clean = whole()
+        @test !clean.point_fit_not_optimal
+        @test any(t -> t.formed, values(clean.targets))
+        # The same fit with its log-likelihood reported 1e-3 too low.
+        low = whole(; point_fit_runner = (context, s0) -> begin
+            point = HSquared._arc1_point_fit(context, s0)
+            merge(point, (; fit = merge(point.fit, (; loglik = point.fit.loglik - 1e-3))))
+        end)
+        @test low.point_fit_not_optimal
+        @test all(t -> t.status === :point_fit_not_optimal && !t.formed &&
+            t.confidence_set === nothing, values(low.targets))
+    end
 end

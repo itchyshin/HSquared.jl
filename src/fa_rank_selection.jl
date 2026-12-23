@@ -892,7 +892,9 @@ function _arc1_select_fa_rank(Y, X, Z, pedigree::Pedigree;
     rel_fp = bytes2hex(sha256(repr(ctx.A)))
     ratio = _fa_rank_kernel_ratio(ctx.A, ctx.Z)
     if !isfinite(ratio) || ratio <= 1e-8
-        why = "genetic and residual kernels are unresolved on REML contrasts (ratio=$(ratio))"
+        why = "genetic and residual kernels are unresolved on REML contrasts (ratio=$(ratio)); " *
+            "the pedigree of the recorded animals cannot separate genetic from residual " *
+            "covariance, so more varied relatives are needed"
         candidates = NamedTuple[_fa_rank_candidate(k; status = :unsupported_input, reason = why) for k in 0:1]
         base = publish(;
             selection_status = :unsupported_input, reason = why,

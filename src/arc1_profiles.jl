@@ -3337,7 +3337,8 @@ end
 function _arc1_repeatability_profile_intervals(y::AbstractVector, X::AbstractMatrix,
                                               Z::AbstractMatrix, Ainv::AbstractMatrix;
                                               level::Real = 0.95,
-                                              cutoff::Real = _ARC1_PROFILE_CUTOFF_95)
+                                              cutoff::Real = _ARC1_PROFILE_CUTOFF_95,
+                                              point_fit_runner = _arc1_point_fit)
     level == 0.95 || throw(ArgumentError("Arc1 profile methods support only level=0.95"))
     cutoff == _ARC1_PROFILE_CUTOFF_95 ||
         throw(ArgumentError("Arc1 profile methods use the fixed chi-square cutoff 3.841458820694124"))
@@ -3353,7 +3354,7 @@ function _arc1_repeatability_profile_intervals(y::AbstractVector, X::AbstractMat
     identifiability = _arc1_profile_identifiability(context)
     point = identifiability.status === :residual_not_identified ?
         (fit = nothing, candidate = nothing, status = :residual_not_identified) :
-        _arc1_point_fit(context, s0)
+        point_fit_runner(context, s0)
     if point.fit === nothing || point.status != :ok
         failure_status = point.status == :ok ? :point_fit_unconverged : point.status
         targets = Dict(target => _arc1_point_failure_result(nothing, target, failure_status)
