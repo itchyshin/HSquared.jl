@@ -502,4 +502,27 @@ function _ap_qq(spec)
     return fig
 end
 
+# ── plot(fit): R's plot.hsquared_fit, drawn from `plot_data()` ───────────────────────────────────
+# Extends Makie's own `plot` so `plot(fit)` works once a backend is loaded (HSquared exports no `plot`).
+function Makie.plot(fit::HSquared.HSquaredFit; type = nothing, kwargs...)
+    d = HSquared.plot_data(fit; type = type)
+    fig = Figure(; size = (760, 460))
+    ax = Axis(fig[1, 1]; title = d.title, titlesize = 13, xlabel = d.xlabel, ylabel = d.ylabel)
+    if d.type == "variance"
+        n = length(d.data.estimate)
+        ok = findall(i -> isfinite(d.data.lo[i]) && isfinite(d.data.hi[i]), 1:n)
+        for i in ok
+            lines!(ax, [i, i], [d.data.lo[i], d.data.hi[i]]; color = :black)
+        end
+        scatter!(ax, collect(1:n), d.data.estimate; color = :black, markersize = 9)
+        hlines!(ax, [0.0]; color = :gray70, linestyle = :dot)
+        ax.xticks = (collect(1:n), d.data.component)
+        xlims!(ax, 0.5, n + 0.5)
+    else
+        scatter!(ax, d.data.fitted, d.data.residual; color = :black, markersize = 6)
+        hlines!(ax, [0.0]; color = :gray70, linestyle = :dot)
+    end
+    return fig
+end
+
 end # module

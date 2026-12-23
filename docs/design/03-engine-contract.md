@@ -80,8 +80,8 @@ relationship/precision specs, or fitted models.
 
 `formula_status()` is a Julia-local, 20-row engine-term diagnostic with columns
 `term`, `category`, `phase`, `syntax_status`, `fitting_status`, and
-`current_behavior`. The R package owns public formula parsing and its status
-table has a broader inventory. R defines the formula grammar and Julia mirrors
+`current_behavior`. The R status table has a
+broader inventory. R defines the formula grammar and Julia mirrors
 it through `hsquared(@hs(...), data)`, an experimental interface. A `parsed` row
 works there; it does not report end-to-end R availability. Bounded Gaussian FA
 and genetic GLLVM fits use separate expert-control routes; they are not
@@ -287,8 +287,8 @@ map_eqtl = eqtl_table(scan, marker_data; feature = "geneA")
 
 These are direct Julia engine utilities. `marker_scan_result_payload(scan)` is
 the narrow post-fit bridge payload for already-computed marker scans; the other
-helpers do not construct formula model specs and do not activate the
-R-facing `genomic()`, `markers()`, `single_step()`, `marker_scan()`, or
+helpers do not go through a formula and do not activate the
+`genomic()`, `markers()`, `single_step()`, `marker_scan()`, or
 `qtl_scan()` terms.
 
 `single_marker_scan()` is deliberately narrow: it centers biallelic marker

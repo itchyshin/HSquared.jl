@@ -49,12 +49,21 @@ const _NOT_A_FIT = [
 ]
 
 # These accept any engine result that has the right fields, so only values that cannot be one are refused.
-const _FIELD_READERS = (:BLUP, :EBV, :accuracy, :eqtl_table, :g_max, :gwas_table, :marker_effects, :marker_variance_explained, :mean_evolvability, :qtl_table)
-const _NotAResult = Union{Number,AbstractString,Symbol,Nothing,Missing,AbstractVector}
+const _FIELD_READERS = (:BLUP, :EBV, :accuracy, :g_max, :mean_evolvability)
+const _SCAN_READERS = (:eqtl_table, :gwas_table, :marker_effects, :marker_variance_explained, :qtl_table)
+const _NotAResult = Union{Number,AbstractString,Symbol,Nothing,Missing,AbstractVector,HSFormula,HSModelSpec,HSData}
 
 for (names, text) in _NOT_A_FIT, name in names
     message = replace(text, "@" => string(name), "`hsquared_fit`" => "`HSquaredFit`", "`hs_gwas`" => "`HSGwas`")
-    T = name in _FIELD_READERS ? _NotAResult : Any
-    @eval $name(::$T, args...; kwargs...) = throw(HSquaredError(:error, $message))
+    if name in _FIELD_READERS
+        @eval $name(::_NotAResult; kwargs...) = throw(HSquaredError(:error, $message))
+    elseif name in _SCAN_READERS
+        @eval $name(::Union{_NotAResult,AbstractMatrix}; kwargs...) = throw(HSquaredError(:error, $message))
+    else
+        @eval function $name(object, args...; kwargs...)
+            object isa HSquaredFit && throw(MethodError($name, (object, args...)))      # a wrong extra argument
+            throw(HSquaredError(:error, $message))
+        end
+    end
 end
 gwas_inputs(object) = gwas(object)   # `gwas(object, markers)` reaches this first

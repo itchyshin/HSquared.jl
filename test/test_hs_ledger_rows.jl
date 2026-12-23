@@ -117,12 +117,14 @@ ledger_rows(v) = v === nothing ? nothing : [(string(r.metric), Int(r.count)) for
             @test ledger_rows(s.pedigree_status) == want.pedigree_status
         end
     end
-    # R refuses a phenotype ID the pedigree lacks ("`phenotypes` contain ID not present in `pedigree`: x.").
-    # Julia refuses too, but with its own wording and an ArgumentError: recorded, not hidden.
+    # R refuses a phenotype ID the pedigree lacks: "`phenotypes` contain ID not present in `pedigree`: x."
+    # Julia refuses with the same words as an HSquaredError (every refusal of hs_data() is compared in
+    # test_hs_data_print.jl against R's saved answers).
     err = try hs_data((id = ["c", "x"], y = [1.0, 2.0]); pedigree = LEDGER_PED5); nothing catch e; e end
     @test err isa Exception
     @test occursin("x", sprint(showerror, err))
-    @test !(err isa HSquaredError)
+    @test err isa HSquaredError
+    @test err isa HSquaredError && err.message == "`phenotypes` contain ID not present in `pedigree`: x."
 end
 
 # ---- summary(fit) ----------------------------------------------------------------------------------

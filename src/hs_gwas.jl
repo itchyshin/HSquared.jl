@@ -566,18 +566,18 @@ function gwas_banner(x::HSGwas)
             "  significance from these."]
 end
 
-function Base.show(io::IO, ::MIME"text/plain", x::HSGwas)
+# R: print.hs_gwas. The banner, then `print(head(table, n), row.names = FALSE)`: R's own number layout.
+function _print_gwas(io::IO, x::HSGwas; n::Integer = 6)
     foreach(l -> println(io, l), gwas_banner(x))
     names_ = collect(keys(x.columns))
-    n = min(6, length(x.columns[1]))
-    cells = [[string(nm); [v isa AbstractString ? String(v) : string(round(v; sigdigits = 7)) for v in x.columns[nm][1:n]]]
-             for nm in names_]
-    widths = [maximum(length, c) for c in cells]
-    for r in 1:(n + 1)
-        println(io, join((lpad(cells[k][r], widths[k]) for k in eachindex(cells)), " "))
-    end
+    m = min(n, length(x.columns[1]))
+    cells = [nm == :marker ? String[string(v) for v in x.columns[nm][1:m]] :
+             _r_format_column(x.columns[nm][1:m]) for nm in names_]
+    _r_print_frame(io, String.(names_), cells)
     return nothing
 end
+
+Base.show(io::IO, ::MIME"text/plain", x::HSGwas) = _print_gwas(io, x)
 Base.show(io::IO, x::HSGwas) = print(io, "HSGwas(", x.scan_method, ", ", length(x.columns[1]), " markers)")
 
 # ---- Manhattan and QQ plot data (R: autoplot.hs_gwas) --------------------------------------------

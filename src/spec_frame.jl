@@ -170,7 +170,8 @@ end
 
 # ----------------------------------------------- R as.character for ids
 # Fixed notation with at most `digits` significant digits and no trailing zeros
-# (R: format(x, scientific = FALSE, trim = TRUE)).
+# (R: format(x, scientific = FALSE, trim = TRUE)). As in R, digits before the decimal point are never
+# dropped: rounding 12345678.0 to 7 digits would merge neighbouring ids.
 function _format_fixed(x::Real, digits::Int = 7)
     x isa Integer && return string(x)
     x = Float64(x)
@@ -180,7 +181,7 @@ function _format_fixed(x::Real, digits::Int = 7)
     d = _sig_digits(x, digits)
     r = round(x; sigdigits = d)
     e = parse(Int, split(Base.Ryu.writeexp(r, d - 1), 'e')[2])
-    return Base.Ryu.writefixed(r, max(d - 1 - e, 0))
+    return Base.Ryu.writefixed(x, max(d - 1 - e, 0))
 end
 
 
@@ -215,9 +216,26 @@ function _kind(col)
     return :other
 end
 
+# A column type the formula cannot use, such as a date. It is an error only when the model needs the column.
+struct _UnusableColumn
+    type::Any
+end
+
+struct _Columns
+    data::Dict{String,Any}
+end
+Base.haskey(c::_Columns, name) = haskey(c.data, name)
+function Base.getindex(c::_Columns, name)
+    v = c.data[name]
+    v isa _UnusableColumn && _stop("`data` column `", name, "` has type `", v.type,
+        "`, which a model cannot use. Convert it to numbers or text first.")
+    return v
+end
+
 # Convert user columns once: factors from DataAPI-style categorical arrays,
 # strings to String, numbers kept (integers stay integers for id formatting).
 function _norm_col(col::AbstractVector)
+    isconcretetype(nonmissingtype(eltype(col))) || (col = identity.(col))      # a `Vector{Any}` of numbers is numeric
     k = _kind(col)
     if k === :factor && !(col isa HSFactor)
         lv = Tables.DataAPI.levels(col)
@@ -256,7 +274,7 @@ end
 # Where variables are found: the data columns first, then (via `fallback`) the
 # bundle components and the caller's scope.
 struct _Scope
-    cols::Dict{String,Any}
+    cols::_Columns
     n::Int
     fallback::Function   # Symbol -> value, throws KeyError-like when absent
 end
@@ -676,6 +694,10 @@ function _model_matrix(tm::_Terms, values::Vector{Any}, n::Int)
         push!(colnames, "(Intercept)")
     end
     for (j, term) in enumerate(tm.terms)
+        if tm.response && term == [1]
+            @warn "the response appeared on the right-hand side and was dropped"      # as R's model.matrix()
+            continue
+        end
         blocks = Vector{Tuple{Vector{Vector{Float64}},Vector{String}}}()
         for v in term
             lab = tm.labels[v]

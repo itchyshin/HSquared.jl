@@ -247,14 +247,14 @@ end
     d = autoplot_data(hn_mv; type = "g_matrix")
     @test d.title == "Genetic correlation (G)" && d.traits == ["t1", "t2"]
     @test size(d.matrix) == (2, 2) && d.matrix ≈ d.matrix' && all(diag(d.matrix) .≈ 1)
-    @test d.data.row == ["t1", "t2", "t1", "t2"] && d.data.col == ["t2", "t2", "t1", "t1"]   # R's expand.grid order
+    @test d.data.row == ["t1", "t2", "t1", "t2"] && d.data.col == ["t1", "t1", "t2", "t2"]   # R's expand.grid order
     @test d.meta.rotation_status == "rotation_invariant" && startswith(d.subtitle, "rotation-invariant; raw loadings are never plotted")
     # the low-h2 flag: an off-diagonal cell involving a trait below `low_h2`, never the diagonal
     h2 = Float64.(hn_mv.result[:heritability][:estimate])
     hi_cut = 0.9
     @test maximum(h2) < hi_cut
     flagged = autoplot_data(hn_mv; type = "g_matrix", low_h2 = hi_cut)
-    @test flagged.data.low == [true, false, false, true]
+    @test flagged.data.low == [false, true, true, false]
     @test all(endswith(l, "\u2020") for l in flagged.data.label[flagged.data.low])
     @test occursin("\u2020 involves a low-h\u00b2 (< $(hi_cut)) trait", flagged.subtitle)
     @test occursin("low-h2 cells flagged (imprecise)", flagged.meta.notes)

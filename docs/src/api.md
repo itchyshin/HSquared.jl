@@ -127,6 +127,7 @@ HSquared.HSDataExpressionStatusRow
 HSquared.HSDataAnnotationStatusRow
 HSquared.HSDataEnvironmentStatusRow
 HSquared.HSDataStatus
+HSquared.HSDataSummary
 HSquared.id_map
 HSquared.data_status
 HSquared.Pedigree
@@ -166,7 +167,9 @@ HSquared.genome_wide_marker_scan
 HSquared.gwas_table
 autoplot
 autoplot_data
+plot_data
 model_spec
+HSquared.HSModelSpecSummary
 animal
 metafounder
 rr

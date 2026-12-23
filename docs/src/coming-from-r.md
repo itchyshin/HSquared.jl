@@ -43,9 +43,14 @@ fit = hsquared(@hs(weight ~ sex + age + animal(1 | id, pedigree = ped)), dat)
 heritability(fit)
 ```
 
+`heritability()` gives the estimate. `summary()` adds its standard error and
+interval, which are experimental:
+
 ```@example fromr
 summary(fit)
 ```
+
+In a script, write `display(summary(fit))` to see it.
 
 The same analysis in R:
 
@@ -77,7 +82,8 @@ variance_components(fit2)
 ```
 
 `heritability(fit2)` divides the animal variance by the sum of all three
-components, litter included:
+components, litter included. It is a share of a different total from the one
+above, so compare the two with care:
 
 ```@example fromr
 heritability(fit2)
@@ -89,6 +95,32 @@ as you would in R:
 ```julia
 hsquared(formula, dat; control = hs_control(engine_control = (target = "direct_maternal",)))
 ```
+
+## Two traits
+
+Write both responses inside `cbind()`. The genetic correlation has its own
+function. With a second trait `length` in the data:
+
+```julia
+fit3 = hsquared(@hs(cbind(weight, length) ~ sex + animal(1 | id, pedigree = ped)), dat)
+genetic_correlation(fit3)
+```
+
+A warning that a correlation is at its limit (near 1 or -1) means that the data
+do not pin it down. Standard errors may then be missing; the warning says which.
+
+## Plots
+
+`autoplot(fit)` draws the figures that R's `autoplot()` draws, once a plotting
+package is loaded:
+
+```julia
+using CairoMakie, AlgebraOfGraphics
+autoplot(fit; type = "breeding_values")
+```
+
+`autoplot_data(fit; type = "breeding_values")` gives the numbers behind a figure,
+for use with any other plotting package.
 
 ## The same call in both languages
 
@@ -147,6 +179,5 @@ heritability(hsquared(hs"weight ~ sex + age:sex + animal(1 | id, pedigree = ped)
 - **Several packages at once.** `fixef`, `ranef` and `profile` are also exported by
   MixedModels.jl. If both are loaded, write `HSquared.fixef(fit)`.
 
-Apart from choosing the target, Julia refuses the models and results that R
-refuses, with the same advice. For example, `confint()`
-and `vcov()` are not available, and `dominance()` is planned but not fitted.
+Apart from the differences above, a model or result that R refuses is meant to be
+refused here too, with the same advice. For example, `confint()` and `vcov()` are not available, and `dominance()` is planned but not fitted.

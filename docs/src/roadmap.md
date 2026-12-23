@@ -21,7 +21,7 @@ Implemented:
   `cuda`, `amdgpu`, `metal`, and `oneapi` vocabulary;
 - `backend_info()` status diagnostics for the planned backend vocabulary;
 - Julia-local `formula_status()` engine-term diagnostics for engine-bridge,
-  reserved, and planned rows; R owns its broader formula grammar and status table;
+  reserved, and planned rows; R defines the grammar and has a broader status table;
 - `validation_status()` diagnostics for covered, external, partial, and
   planned validation rows;
 - planned model-term vocabulary reservations aligned to the R genomic/QTL and

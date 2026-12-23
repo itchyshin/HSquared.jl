@@ -93,3 +93,44 @@ end
     @test occursin("inside the formula", msg(() -> hsquared(f, dat; pedigree = ped)))
     @test occursin("backend must be", msg(() -> hs_control(backend = "gpu")))
 end
+
+@testset "maximum likelihood is refused, also when only checking (as in R)" begin
+    f = @hs(y ~ sex + animal(1 | id, pedigree = ped))
+    for engine in ("validate", "fit", "auto")
+        e = try quietly(() -> hsquared(f, dat; REML = false, control = hs_control(; engine))) catch err; err end
+        @test e isa HSquaredError && occursin("ML estimation", e.message)
+    end
+end
+
+@testset "numeric ids are never merged by rounding (R: format(x, scientific = FALSE))" begin
+    @test HSquared._id_character([12345678.0, 12345679.0, 20261234567.0, 12345678.5, 9999999.9, 1234567.25, 1.123456789, 3.0]) ==
+        ["12345678", "12345679", "20261234567", "12345678", "10000000", "1234567", "1.123457", "3"]
+    # an integer id column with decimal parent columns, as other software writes them when parents are missing
+    for off in (20190000, 20261230000)
+        ids = collect(off .+ (1:6))
+        parent(v) = [i <= 2 ? missing : off + v[i] for i in 1:6]
+        s, d = parent([0, 0, 1, 1, 3, 3]), parent([0, 0, 2, 2, 4, 4])
+        dec(v) = [ismissing(x) ? missing : Float64(x) for x in v]
+        whole = (id = ids, sire = s, dam = d)
+        decimal = (id = Float64.(ids), sire = dec(s), dam = dec(d))
+        y = [1.0, 3.0, 2.0, 5.0, 4.0, 6.0]
+        only_check = hs_control(; engine = "validate")
+        a = hsquared(@hs(y ~ animal(1 | id, pedigree = whole)), (; id = ids, y); control = only_check).random.animal
+        b = hsquared(@hs(y ~ animal(1 | id, pedigree = decimal)), (; id = Float64.(ids), y); control = only_check).random.animal
+        @test isequal(a.values, b.values) && length(unique(b.values)) == 6
+        @test isequal(a.pedigree.ids, b.pedigree.ids) && isequal(a.pedigree.data, b.pedigree.data)
+    end
+end
+
+@testset "a column the model does not use may have any type" begin
+    p6 = (id = string.(1:6), sire = [missing, missing, "1", "1", "3", "3"], dam = [missing, missing, "2", "2", "4", "4"])
+    d6 = (id = string.(1:6), y = [1.0, 3.0, 2.0, 5.0, 4.0, 6.0], z = Any[1, 2, 3, 4, 5, 7], when = fill(HSquared, 6))
+    only_check = hs_control(; engine = "validate")
+    @test hsquared(@hs(y ~ z + animal(1 | id, pedigree = p6)), d6; control = only_check).fixed.colnames == ["(Intercept)", "z"]
+    e = try hsquared(@hs(y ~ when + animal(1 | id, pedigree = p6)), d6; control = only_check) catch err; err end
+    @test e isa HSquaredError && occursin("`when`", e.message)
+    # as R's model.matrix(): the response is not a predictor of itself
+    s = @test_logs (:warn, r"response appeared on the right-hand side") match_mode = :any hsquared(
+        @hs(y ~ y + z + animal(1 | id, pedigree = p6)), d6; control = only_check)
+    @test s.fixed.colnames == ["(Intercept)", "z"]
+end

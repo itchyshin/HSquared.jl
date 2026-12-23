@@ -325,8 +325,7 @@ payload shape. R also allows `animal(1 | id)` to use the bundled pedigree when
 `animal(1 | id, pedigree = ped)` spelling remains the shared portable
 contract. Julia `HSData` object marshalling remains planned.
 
-The planned genomic/QTL and standard quantitative-genetic vocabulary is
-reserved but not implemented:
+These functions list the model terms and what each can do:
 
 ```julia
 planned_model_terms()
@@ -335,12 +334,11 @@ planned_quantgen_terms()
 formula_status()
 ```
 
-Calls such as `genomic()`, `single_step()`, `markers()`, `marker_scan()`, and
-`qtl_scan()` currently throw planned-not-implemented errors. So do planned
-standard quantitative-genetic terms such as `permanent()`, `common_env()`,
-`maternal_genetic()`, `dominance()`, `relmat()`, and
-`HSquared.precision()`. They do not build model specs, fit genomic models, run
-marker/QTL scans, or fit Phase 2+ quantitative-genetic effects.
+Model terms belong inside a formula. Called on their own, they all give an
+error. Inside `@hs(...)`, `genomic()`, `single_step()`, `permanent()`,
+`common_env()`, `maternal_genetic()`, `relmat()` and `precision()` can be fitted
+(experimental). `markers()`, `marker_scan()`, `qtl_scan()`, `dominance()` and the
+other reserved terms are refused.
 
 The first bridge-ready model specification validator is also available:
 

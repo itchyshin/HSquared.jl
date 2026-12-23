@@ -44,6 +44,7 @@ export AMDGPUBackend,
     HSDataMarkerStatusRow,
     HSDataPedigreeStatusRow,
     HSDataStatus,
+    HSDataSummary,
     MetalBackend,
     OneAPIBackend,
     Pedigree,
@@ -259,7 +260,7 @@ export AMDGPUBackend,
     variance_components
 
 export HSGwas, gwas, lod_scores, gwas_plot_data
-export autoplot, autoplot_data
+export autoplot, autoplot_data, plot_data
 
 include("backends.jl")
 include("control.jl")
@@ -270,6 +271,7 @@ include("sparse_bridge.jl")
 include("hs_fit.jl")
 include("spec_frame.jl")
 include("model_spec.jl")
+include("hs_data_print.jl")
 include("genomic.jl")
 include("takahashi_selinv.jl")
 include("likelihood.jl")
@@ -292,6 +294,7 @@ include("hs_gwas.jl")
 include("hs_route.jl")
 include("hs_frontend.jl")
 include("hs_plots.jl")
+include("hs_model_summary.jl")
 include("hs_not_a_fit.jl")
 include("hs_docs.jl")
 

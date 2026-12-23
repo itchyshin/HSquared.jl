@@ -1,10 +1,10 @@
 # Formula Grammar
 
-The public formula grammar belongs to the R package `hsquared`. `HSquared.jl`
-must not expose or imply more model syntax than the R-Julia contract can
+R defines the formula grammar. `HSquared.jl` mirrors it in an experimental
+interface, `hsquared(@hs(...), data)` (`V0-FORMULA-API`), and must not expose or imply more model syntax than the R-Julia contract can
 support.
 
-Parity target: the user-facing R syntax and any future Julia formula-like
+Parity target: the user-facing R syntax and the Julia formula
 surface should be as close as the languages allow. Small Julia discrepancies
 are acceptable only when they are deliberate, documented, tested, and translated
 cleanly by the R bridge.
@@ -170,22 +170,15 @@ Julia call would use. The R package remains responsible for formula capture,
 R-style errors, and S3 output shape. Julia remains responsible for the numeric
 engine and sparse computations.
 
-## Future Julia Surface Target
+## Julia Surface
 
-If `HSquared.jl` later exposes a formula-like surface directly, it should follow
-the R spelling closely:
+The experimental Julia interface follows the R spelling:
 
 ```julia
-hsquared(
-    @formula(y ~ sex + age + animal(1 | id, pedigree = ped));
-    data = dat,
-    family = Gaussian(),
-    REML = true,
-)
+hsquared(@hs(y ~ sex + age + animal(1 | id, pedigree = ped)), dat)
 ```
 
-This is a design target, not implemented behavior. Until it exists, documented
-Julia examples should use the lower-level engine utilities.
+It is described in `61-r-like-api-contract.md` and `docs/src/coming-from-r.md`.
 
 ## Unsupported In Phase 1
 

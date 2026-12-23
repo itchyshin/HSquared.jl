@@ -238,7 +238,7 @@ function _ap_breeding_values(fit::HSquaredFit)
     hi = bv.value .+ half
     has_band = any(isfinite, lo)
     data = has_trait ?
-        (id = bv.id, value = bv.value, pev = pev, trait = bv.trait, rank = rank, lo = lo, hi = hi) :
+        (id = bv.id, trait = bv.trait, value = bv.value, pev = pev, rank = rank, lo = lo, hi = hi) :   # R's column order
         (id = bv.id, value = bv.value, pev = pev, rank = rank, lo = lo, hi = hi)
     return (type = "breeding_values", data = data, title = "Estimated breeding values",
         subtitle = has_band ? "sorted EBVs with +/- 1.96 sqrt(PEV) bands" : "sorted EBVs (no prediction error variances available)",
@@ -288,7 +288,7 @@ function _ap_g_matrix(fit::HSquaredFit, low_h2)
     h2 !== nothing && length(h2) != p && (h2 = nothing)   # do not flag rather than mis-flag
 
     ri = repeat(1:p, p)
-    ci = repeat(reverse(1:p); inner = p)
+    ci = repeat(1:p; inner = p)
     value = Float64[rg[i, j] for (i, j) in zip(ri, ci)]
     label = [_fixed(v, 2) for v in value]
     dagger = "\u2020"
@@ -438,12 +438,77 @@ function _ap_rr_surface(fit::HSquaredFit, at, n, correlation)
     jj = repeat(1:m; inner = m)
     what = is_corr ? "correlation" : "covariance"
     return (type = "rr_surface",
-        data = (covariate_i = cov[ii], covariate_j = cov[jj], value = Float64[surf[i, j] for (i, j) in zip(ii, jj)]),
+        data = (i = ii, j = jj, covariate_i = cov[ii], covariate_j = cov[jj], value = Float64[surf[i, j] for (i, j) in zip(ii, jj)]),
         covariate = cov, surface = surf, is_correlation = is_corr,
         title = "Reaction-norm genetic " * what * " surface", subtitle = "supplied-K_g descriptive; rotation-invariant",
         xlabel = "covariate", ylabel = "covariate",
         meta = _ap_meta("rr_surface"; rotation_status = "rotation_invariant",
             notes = "supplied-K_g descriptive genetic " * what * " surface; rotation-invariant"))
+end
+
+# ---- plot(fit): R's plot.hsquared_fit ---------------------------------------------------------------
+
+const _PLOT_FIT_TYPES = ("variance", "residuals")
+
+"""
+    plot_data(fit::HSquaredFit; type = "variance")
+
+What R's `plot(fit)` draws, as data, with no plotting package (R: `plot.hsquared_fit`). `type` is
+`"variance"` (the default; the variance-component estimates with `± 1.96 * SE` whiskers where the fit
+carries variance-component standard errors) or `"residuals"` (residuals against fitted values), or a
+unique start of either. Returns `type`, `data`, `title`, `xlabel`, `ylabel` and, for `"variance"`,
+`has_se` and `ylim`. A missing whisker end is `NaN`. A fit without what the panel needs stops with R's
+message. With a Makie backend loaded, `plot(fit)` draws it:
+
+```julia
+using CairoMakie, AlgebraOfGraphics
+plot(fit)
+plot(fit; type = "residuals")
+```
+
+Unlike R, which draws on the open device and returns the fit, `plot` returns the Makie figure.
+"""
+function plot_data(fit::HSquaredFit; type = nothing)
+    ty = _ap_match_type(type, _PLOT_FIT_TYPES)
+    ty == "variance" && return _plot_variance(fit)
+    return _plot_residuals(fit)
+end
+
+function _plot_variance(fit::HSquaredFit)
+    r = fit.result
+    vc = get(r, :variance_components, nothing)
+    (_ap_has(vc, :component) && _ap_has(vc, :estimate)) ||
+        _ap_stop("This `hsquared_fit` has no variance-component estimates to plot.")
+    est = _ap_num(_ap_get(vc, :estimate))
+    comp = _ap_text(_ap_get(vc, :component))
+    n = length(est)
+    se = get(r, :variance_component_se, nothing)
+    has_se = _ap_has(se, :component) && _ap_has(se, :se)
+    lo = hi = fill(NaN, n)
+    if has_se
+        se_comp = _ap_text(_ap_get(se, :component))
+        se_val = _ap_num(_ap_get(se, :se))
+        se_v = Float64[(i = findfirst(==(c), se_comp); i === nothing ? NaN : se_val[i]) for c in comp]
+        lo = est .- 1.96 .* se_v
+        hi = est .+ 1.96 .* se_v
+    end
+    shown = filter(!isnan, vcat(est, lo, hi, 0.0))
+    return (type = "variance", data = (component = comp, estimate = est, lo = lo, hi = hi), has_se = has_se,
+        ylim = (minimum(shown), maximum(shown)),
+        title = has_se ? "Variance components (experimental +/- 1.96 SE; not coverage-calibrated; asymptotic REML)" :
+                         "Variance components",
+        xlabel = "", ylabel = "variance")
+end
+
+function _plot_residuals(fit::HSquaredFit)
+    p = get(fit.result, :predictions, nothing)
+    fitted = _ap_has(p, Symbol(".fitted")) ? _ap_get(p, Symbol(".fitted")) : nothing
+    y = _fit_field(fit.payload, :y)
+    (fitted === nothing || y === nothing || length(fitted) != length(y)) &&
+        _ap_stop("This `hsquared_fit` has no fitted values and response to plot residuals from.")
+    f = _ap_num(fitted)
+    return (type = "residuals", data = (fitted = f, residual = _ap_num(y) .- f),
+        title = "Residuals vs fitted", xlabel = "fitted", ylabel = "residual")
 end
 
 # ---- drawing --------------------------------------------------------------------------------------

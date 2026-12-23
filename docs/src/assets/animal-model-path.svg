@@ -28,7 +28,7 @@
   <rect x="552" y="52" width="176" height="116" rx="4" fill="#f8fafc" stroke="#0f2533" stroke-width="1.25"/>
   <text x="640" y="96" text-anchor="middle" font-family="IBM Plex Sans, Helvetica Neue, Arial, sans-serif" font-size="15" font-weight="600" fill="#0f2533">fit_ai_reml</text>
   <text x="640" y="118" text-anchor="middle" font-family="IBM Plex Sans, Helvetica Neue, Arial, sans-serif" font-size="12" fill="#475569">experimental engine</text>
-  <text x="640" y="136" text-anchor="middle" font-family="IBM Plex Sans, Helvetica Neue, Arial, sans-serif" font-size="12" fill="#475569">not a formula API</text>
+  <text x="640" y="136" text-anchor="middle" font-family="IBM Plex Sans, Helvetica Neue, Arial, sans-serif" font-size="12" fill="#475569">below the formula layer</text>
 
   <line x1="728" y1="110" x2="776" y2="110" stroke="#0072B2" stroke-width="2" marker-end="url(#arrow)"/>
 

@@ -34,8 +34,8 @@ Julia engine, not whether that number is right.
 - `julia_name`: the name the Julia API is expected to use. It is the R name, unchanged.
 - `julia_exists`: `TRUE` if the name is in `names(HSquared)` (exported).
 - `julia_status`: `works` (exported and has at least one method that is not the fail-closed `(args...; kwargs...)` stub), `throws` (exported, only the stub), `missing` (not exported). `works` means "has real methods". It does not mean it accepts an hsquared-style fit. Method rows repeat the generic's status.
-- `stage`: the build stage from the plan (3, 4a to 4e, 5). This is my proposed assignment from the function's topic. Check it against the plan before relying on it.
-- `disposition` and `test_id`: filled from the dispositions file. `matches`: Julia gives R's result and `test_id` is text in a `test/*.jl` file that compares it with R's saved answer. `refuses_both`: both refuse (or both only mark a term inside a formula) and a test checks it. `exception`: needs the owner's acceptance and has no test. Blank: not decided yet.
+- `stage`: the build stage from the plan (3, 4a to 4e, 5).
+- `disposition` and `test_id`: filled from the dispositions file. `matches`: Julia gives R's result and `test_id` is text in a `test/*.jl` file that compares it with R's saved answer. `refuses_both`: both refuse (or both only mark a term inside a formula) and a test checks it. `exception`: needs the owner's acceptance and has no test.
 
 ## Targets columns
 

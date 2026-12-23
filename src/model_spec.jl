@@ -215,7 +215,7 @@ Base.show(io::IO, p::HSPayload) = print(io, "HSPayload(", join(keys(p), ", "), "
 # components (R's hs_data lookup scope) and the caller's scope.
 struct _ModelData
     names::Vector{String}
-    cols::Dict{String,Any}
+    cols::_Columns
     n::Int
     components::Vector{Pair{String,Any}}
     is_bundle::Bool
@@ -251,9 +251,10 @@ function _prep_columns(pairs)
     for (k, v) in pairs
         v isa AbstractVector || _stop("`data` column `", k, "` must be a vector.")
         length(v) == n || _stop("`data` columns must all have the same length.")
-        cols[k] = _norm_col(v)
+        narrow = isconcretetype(nonmissingtype(eltype(v))) ? v : identity.(v)
+        cols[k] = _kind(narrow) === :other ? _UnusableColumn(eltype(narrow)) : _norm_col(narrow)
     end
-    return cols, n
+    return _Columns(cols), n
 end
 
 _component(md::_ModelData, name::AbstractString) =
@@ -1123,26 +1124,30 @@ bundle = hs_data((y = [1.0, 2.0], id = ["a", "b"]); pedigree = (id = ["a", "b"],
 """
 function hs_data(phenotypes; pedigree = nothing, genotypes = nothing, markers = nothing, expression = nothing,
                  annotation = nothing, annotation_id = nothing, environment = nothing, environment_id = nothing, id = "id")
-    idsym = Symbol(id)
-    ped_id = :id
-    if pedigree !== nothing
-        pc = _table_columns(pedigree)
-        pc === nothing && _stop("`pedigree` must be a table when supplied.")
-        length(pc) < 3 && _stop("`pedigree` must have at least three columns: `id`, `sire`, and `dam`.")
-        ped_id = Symbol(first(pc[_pedigree_column_picks(first.(pc)).id]))
-    end
+    # R's checks first, in R's order and with R's words (HSquaredError)
+    found = _hsd_validate(phenotypes, pedigree, genotypes, markers, expression, annotation, annotation_id,
+        environment, environment_id, id)
     gids = nothing
     gmarkers = nothing
     if genotypes isa HSMatrix
-        genotypes.rownames === nothing && _stop("`genotypes` matrix must have individual IDs as row names.")
         gids = genotypes.rownames
-        gmarkers = genotypes.colnames
+        markers === nothing || (gmarkers = genotypes.colnames)
     end
-    return HSData(phenotypes; id = idsym, pedigree = pedigree, pedigree_id = ped_id, genotypes = genotypes,
-        genotype_id = idsym, genotype_ids = gids, genotype_marker_ids = gmarkers, markers = markers,
-        expression = expression, expression_id = idsym, annotation = annotation,
-        annotation_id = annotation_id === nothing ? nothing : Symbol(annotation_id), environment = environment,
-        environment_id = environment_id === nothing ? nothing : Symbol(environment_id))
+    eids = expression isa HSMatrix ? expression.rownames : nothing
+    marker_cols = found.markers === nothing ? (;) :
+        (marker_id = found.markers.marker, chromosome = found.markers.chromosome, position = found.markers.position)
+    try
+        return HSData(phenotypes; id = found.id, pedigree = pedigree, pedigree_id = found.pedigree_id,
+            genotypes = genotypes, genotype_id = found.id, genotype_ids = gids, genotype_marker_ids = gmarkers,
+            markers = markers, marker_cols..., expression = expression, expression_id = found.id,
+            expression_ids = eids, annotation = annotation,
+            annotation_id = annotation_id === nothing ? nothing : Symbol(annotation_id), environment = environment,
+            environment_id = environment_id === nothing ? nothing : Symbol(environment_id),
+            repeated_source_ids = true, r_style = true)
+    catch e
+        # what R's checks do not cover (for example ids that R would match as text but Julia holds as different types)
+        e isa ArgumentError ? _stop(e.msg) : rethrow()
+    end
 end
 
 # ------------------------------------------------ random regression: rr()

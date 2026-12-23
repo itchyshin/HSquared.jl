@@ -193,6 +193,9 @@ end
 
 function _hsquared(formula, data, family, REML, control)
     spec = build_model_spec(formula, data; family, REML, allow_families = _allowed_families(control))
+    REML || control.engine in ("auto", "julia") || _abort_unsupported("ML estimation (`REML = FALSE`) is not implemented.\n\n",
+            "Closest working call: `REML = TRUE` (the default). The live path estimates variance components by REML ",
+            "(average-information REML).\n\nSee: current-limits article, formula_status().")
     control.engine == "validate" && return spec
 
     summary = _spec_summary(spec, REML)
