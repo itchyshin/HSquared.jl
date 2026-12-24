@@ -1298,7 +1298,10 @@ function _arc1_fa_bfgs(ctx::_Arc1FASpectralContext, params0, k;
     boundary_restart = (; attempted = false, uniqueness = Int[], residual = false,
         origin = nothing, start = nothing, iterations = 0, status = nothing,
         trace_offset = 0, trace = nothing)
-    if final_run.converged && final_run.line_search_success && accepted_iterations < iterations
+    # The optimizer's own convergence flag is not required here. Rounding can end
+    # a run at such a point with a gradient that passes the final limit but not
+    # the tighter `optimizer_tol`, and whether it does depends on the processor.
+    if final_run.line_search_success && accepted_iterations < iterations
         stuck_at = Float64.(final_run.minimizer)
         stuck_value = evaluate(stuck_at)
         # Only a point the gradient test would pass can be a false optimum.

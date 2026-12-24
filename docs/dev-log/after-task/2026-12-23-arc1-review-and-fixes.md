@@ -81,6 +81,7 @@ None added. Arc 1 stays experimental and opt-in. No status word changed and the 
 ## Known limitations
 - All evidence comes from small simulated or constructed data: 6 to 46 animals for the profiles and up to 80 for selection. It says nothing about coverage, reliability or refusal rates in real data.
 - The profile tests in `arc1_fixes_prof.jl` draw their data from fixed random seeds, and some of their test points were chosen on Julia 1.10.10 on Linux. On another Julia version or machine they may use other data and may not reach the same failing cases. One such point failed on Julia 1.12 and is now found by bisection on each version; other fixed points remain.
+- Whether a start converges can depend on the processor, through rounding. One case failed on GitHub and is repaired in `docs/dev-log/check-log.d/2026-12-23-arc1-restart-near-convergence.md`. A start that stops short away from a boundary is still refused.
 - The variance floor is still fixed in recorded units, so results depend slightly on units.
 - `arc1_v2` has one K0 start. In one of 12 datasets it gave an answer in one trait order and none in the other.
 - Two traits that nearly add up to a third are refused a little more often than before.

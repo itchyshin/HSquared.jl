@@ -501,6 +501,33 @@ const _ARC1_FIXFA_G1S3 = [
             @test value.loglik < best - 1e-2
             @test check.residual_score_min_eigenvalue < -HSquared._ARC1_FA_BOUNDARY_TOL
         end
+        # Rounding can stop the first run at the same point without the
+        # optimizer calling it converged (seen with OpenBLAS Haswell and Zen
+        # kernels). The restart must not depend on that flag, but a failed line
+        # search still blocks it.
+        for (policy, line_search_success) in (("arc1_v1", true), ("arc1_v2", true), ("arc1_v2", false))
+            origin = fits[(policy, :balanced)].boundary_restart.origin
+            calls = Ref(0)
+            runner = function (f, g!, start, budget, stats)
+                calls[] += 1
+                calls[] == 1 && return (; minimizer = copy(origin), converged = false,
+                    line_search_success, iterations = 1, status = "stopped short",
+                    terminal_reason = nothing, trace = nothing)
+                Optim = HSquared.Optim
+                out = Optim.optimize(f, g!, start,
+                    Optim.BFGS(; linesearch = HSquared._Arc1DomainHagerZhang(stats)),
+                    Optim.Options(iterations = budget, g_abstol = 1e-8, x_abstol = 0.0,
+                        x_reltol = 0.0, f_abstol = 0.0, f_reltol = 0.0))
+                return (; minimizer = Optim.minimizer(out), converged = Optim.converged(out),
+                    line_search_success = true, iterations = Optim.iterations(out),
+                    status = "restarted", terminal_reason = nothing, trace = nothing)
+            end
+            fit = HSquared._arc1_fa_bfgs(c1.spectral, w1, 1; optimizer_policy = policy,
+                optimizer_runner = runner)
+            @test fit.boundary_restart.attempted == line_search_success
+            @test calls[] == (line_search_success ? 2 : 1)
+            line_search_success ? (@test fit.loglik ≈ best atol = 1e-5) : (@test !fit.accepted)
+        end
         @test fits[("arc1_v2", :default)].accepted
         @test fits[("arc1_v2", :default)].loglik ≈ best atol = 1e-6
         # No certified fit of either policy sits below the best one.
