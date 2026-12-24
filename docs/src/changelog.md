@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+- New, experimental and opt-in: the Arc 1 functions. `select_fa_rank()` compares no shared genetic
+  factor with one shared genetic factor for four traits; you must name its `optimizer_policy`,
+  `"arc1_v1"` or `"arc1_v2"`. `arc1_profile_repeatability()` and
+  `arc1_confint()` give profile intervals for a repeatability model. `arc1_bootstrap()` gives
+  bootstrap intervals that repeat the whole selection. No default fit changes. How often the selector
+  is right and whether the intervals cover are unknown.
+  - The `arc1_v1` and `arc1_v2` policies refuse a constant trait and any trait whose variance is below
+    0.1 in its recorded units. They reject a start that stops on a boundary while the likelihood still
+    rises, and they give no selection when an attempt that was not accepted has a higher likelihood
+    than the chosen fit.
+  - Profile results give no estimates when the point fit fails or when the design cannot determine the
+    residual variance. When the design cannot separate the additive and permanent-environment
+    variances, those two and heritability are withheld; residual variance, and sometimes
+    repeatability, is still given. A profile point is refused when a higher likelihood was found at
+    the same value, and one refused point can withhold the whole interval.
+  - `arc1_bootstrap()` forms no interval when `B` is below 41. Its bounds use successful refits only,
+    and its lower bound can never be 0.
+
 - Changed (behaviour): the nominal columns of `gwas(...; method = "single", genome_wide = true)`
   (`se`, `z`, `chisq`, `lod`, `p_value`, `bonferroni_p`, `bh_qvalue`) are now those of the plain
   `method = "single"` scan, as in R. They used the fit's residual variance alone and left out the

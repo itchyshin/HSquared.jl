@@ -16,13 +16,12 @@ Before the public route chooses rank for users, freeze and document:
 
 The selected-rank distribution and recovery diagnostics are the primary validation outputs. The single successful fit or an optimizer's chosen rank alone is insufficient.
 
-## GLLVM.jl reference checked 2026-09-30
+## GLLVM.jl reference
 
-The GLLVM.jl project reports automatic rank selection as merged on its main
-branch. I checked `origin/main` at `dbd229a02166b650341ba4f90743b03a8158abec`,
-including `src/model_selection.jl` and `src/families/fit_gllvm.jl`; PR #629 is
-the recorded integration. This is a design reference, not HSquared validation
-or code copied into this package.
+The GLLVM.jl project reports automatic rank selection in its default fitting
+route. This was read from that project's source in a separate checkout and is not
+verified from this tree. It is a design reference, not HSquared validation or
+code copied into this package.
 
 In that Julia API, omitting `K` from the default `fit_gllvm` route runs a guarded
 sweep over `K = 1:Kmax`; the default upper bound is `min(5, p - 1)`. The default
@@ -59,4 +58,4 @@ explicitly and add these checks to its own follow-on acceptance set.
 
 ## Status
 
-Queued as a separate usability follow-on. No automatic-rank implementation, validation result, R-Julia parity evidence, capability-status row, or release claim is accepted by this note. No GPU work is part of the follow-on.
+An experimental Julia implementation of the K0/K1 selector exists in this tree (`select_fa_rank`; see [usage](auto-fa-rank-experimental-usage.md)). It is not validated: no selection-reliability study exists. No validation result, R-Julia parity evidence, capability-status promotion, or release claim is made by this note. No GPU work is part of the follow-on.
