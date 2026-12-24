@@ -29,7 +29,7 @@ The check led to a longer refusal reason for a confounded pedigree, an internal 
 | Check | Result |
 | :--- | :--- |
 | 13 Arc 1 and rank-selection test files, without `test/auto_fa_rank_acceptance.jl` | 3,196 pass, 0 fail, 0 error |
-| Old against new, every comparison in the table above, run again with the same exclusions | identical to the bit |
+| New code run again and compared with the saved output of the old code, same comparisons and exclusions | identical to the bit |
 | Each guard removed alone in a copy of the source | the new tests fail for six of seven |
 | `face_centering_tag_mismatch` removed alone | the tests pass, because `invalid_centering_tag_indices` always covers it; they fail when both are removed |
 | The old reason text put back | 4 fail in `test/test_auto_fa_rank.jl` |
