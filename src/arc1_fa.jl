@@ -709,6 +709,8 @@ const _ARC1_FA_LIKELIHOOD_CERTIFICATE_TOL = 1e-8
 # standardized variance.
 const _ARC1_FA_BOUNDARY_TOL = 1e-5
 const _ARC1_FA_ZERO_LOADING_TOL = 1e-3
+# Half of `_FA_RANK_TAU`, the log-likelihood loss that rank selection treats as material.
+const _ARC1_FA_RESTART_LOSS_TOL = 5e-7
 const _ARC1_FA_BOUNDARY_RESTART_FRACTION = 0.1
 # Smallest uniqueness excess `arc1_v1` reports, as a fraction of the floor
 # (see the floor projection in `_arc1_fa_bfgs`).
@@ -1293,10 +1295,12 @@ function _arc1_fa_bfgs(ctx::_Arc1FASpectralContext, params0, k;
     # the interior (each such uniqueness to a tenth of the trait's variance
     # scale above the floor, the residual by `_arc1_fa_residual_lift`) and
     # continue with a fresh BFGS run inside the same iteration budget. The
-    # final assessment rejects the fit if a condition still fails.
+    # final assessment rejects the fit if a condition still fails. If the new
+    # run ends lower than the stuck point, the stuck point is kept: the start is
+    # then refused, and rank selection still sees the better likelihood.
     recovered_run = final_run
     boundary_restart = (; attempted = false, uniqueness = Int[], residual = false,
-        origin = nothing, start = nothing, iterations = 0, status = nothing,
+        origin = nothing, start = nothing, iterations = 0, status = nothing, kept = false,
         trace_offset = 0, trace = nothing)
     # The optimizer's own convergence flag is not required here. Rounding can end
     # a run at such a point with a gradient that passes the final limit but not
@@ -1328,12 +1332,15 @@ function _arc1_fa_bfgs(ctx::_Arc1FASpectralContext, params0, k;
                 line_search_stats.terminal_reason = nothing
                 remaining = iterations - accepted_iterations
                 rerun = run_bfgs(restart, remaining)
+                rerun_value = evaluate(Float64.(rerun.minimizer))
+                kept = rerun_value.status == :ok &&
+                    rerun_value.loglik >= stuck_value.loglik - _ARC1_FA_RESTART_LOSS_TOL
                 boundary_restart = (; attempted = true, uniqueness = stuck,
                     residual = lifted_residual !== nothing, origin = stuck_at,
                     start = restart, iterations = Int(rerun.iterations), status = rerun.status,
-                    trace_offset = accepted_iterations, trace = rerun.trace)
+                    kept, trace_offset = accepted_iterations, trace = rerun.trace)
                 accepted_iterations += Int(rerun.iterations)
-                final_run = rerun
+                kept && (final_run = rerun)
                 push!(runs, (; stage = :boundary_restart, iterations = rerun.iterations,
                     line_search_success = rerun.line_search_success,
                     terminal_reason = rerun.terminal_reason, status = rerun.status,
@@ -1420,5 +1427,5 @@ function _arc1_fa_bfgs(ctx::_Arc1FASpectralContext, params0, k;
             uniqueness = boundary_restart.uniqueness, residual = boundary_restart.residual,
             origin = boundary_restart.origin,
             start = boundary_restart.start, iterations = boundary_restart.iterations,
-            status = boundary_restart.status)))
+            status = boundary_restart.status, kept = boundary_restart.kept)))
 end
