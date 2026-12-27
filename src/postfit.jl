@@ -1,3 +1,37 @@
+# The bridge requests the interval, both SEs and plot data separately so
+# each can report its own failure. All four go through this AI calculation
+# (#408). Keep one entry per task, without retaining the fit or its factor.
+struct _PostfitAI{K}
+    key::K
+    info::Symmetric{Float64,Matrix{Float64}}
+end
+
+# The spec's arrays are mutable. Fingerprint all stored bytes, including
+# sparse indices. Object identity and sampled array hashes can miss edits.
+_postfit_ai_key(a::Array{Float64}) = (size(a), sha256(reinterpret(UInt8, vec(a))))
+_postfit_ai_key(a::SparseMatrixCSC{Float64,Int}) =
+    (size(a), sha256(reinterpret(UInt8, a.colptr)),
+     sha256(reinterpret(UInt8, rowvals(a))), sha256(reinterpret(UInt8, nonzeros(a))))
+
+const _PostfitMatrix = Union{Matrix{Float64},SparseMatrixCSC{Float64,Int}}
+
+function _reml_information_matrix(
+    spec::AnimalModelSpec{Vector{Float64},X,Z,Q}, sa::Float64, se::Float64,
+) where {X<:_PostfitMatrix,Z<:_PostfitMatrix,Q<:_PostfitMatrix}
+    key = (sa, se, _postfit_ai_key(spec.y), _postfit_ai_key(spec.X),
+           _postfit_ai_key(spec.Z), _postfit_ai_key(spec.Ainv))
+    cached = get(task_local_storage(), _PostfitAI, nothing)
+    if cached isa _PostfitAI{typeof(key)} && isequal(cached.key, key)
+        return copy(cached.info)
+    end
+
+    # Delegate to the original kernel. Identification checks and inversion
+    # stay in variance_component_covariance on every call, including hits.
+    info = invoke(_reml_information_matrix, Tuple{AnimalModelSpec,Real,Real}, spec, sa, se)
+    task_local_storage(_PostfitAI, _PostfitAI(key, copy(info)))
+    return info
+end
+
 # Post-fit marker-scan entry points (#45).
 #
 # Convenience methods that run a marker scan directly on a fitted animal model,
