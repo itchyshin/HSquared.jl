@@ -450,8 +450,11 @@ log-likelihood is maximized by Nelder–Mead over a log-Cholesky parameterizatio
 of `K_g` and `log σ²e` (so `K_g` stays positive definite and `σ²e` positive). At
 the optimum the coefficient BLUPs and `β` come from the marginal GLS BLUP form.
 
-`initial` may supply `K_g` and/or finite positive `sigma_e2`; omitted fields use
-phenotypic-scale defaults. Returns a `NamedTuple`:
+The fit divides the response by its sample standard deviation when positive
+and finite, without centering. Supply `initial.K_g` and/or positive finite
+`initial.sigma_e2` in the original response units squared. Omitted fields use
+phenotypic-scale defaults. All estimates and the REML log-likelihood are
+returned in the original units as a `NamedTuple`:
 
   - `variance_components = (K_g, sigma_e2)` — estimated `k×k` covariance + residual;
   - `beta` — fixed effects at the estimate;
@@ -502,22 +505,26 @@ function fit_random_regression_reml(y::AbstractVector, X::AbstractMatrix, Phi::A
     all(isfinite, Zm) || throw(ArgumentError("Z must contain only finite values"))
     Ai = _check_relationship_precision(Ainv, q)
 
-    mu = sum(yv) / n
-    vp = n > 1 ? sum(abs2, yv .- mu) / (n - 1) : 1.0
-    vp > 0 || (vp = 1.0)
+    # Off-diagonal Cholesky entries are in response units, unlike the log
+    # diagonals. Give Nelder-Mead's initial simplex and the stationarity
+    # check the same coordinates regardless of the measurement units.
+    # A rounded mean can give a constant vector a spurious nonzero SD.
+    scale = allequal(yv) ? 1.0 : _rr_response_scale(yv)
+    scale2 = scale^2
+    yv = yv ./ scale
 
     if initial !== nothing && hasproperty(initial, :K_g)
-        K_g_start = _check_positive_definite_matrix(initial.K_g, "initial.K_g", k)
+        K_g_start = _check_positive_definite_matrix(initial.K_g, "initial.K_g", k) ./ scale2
     else
-        K_g_start = Matrix(Diagonal(fill(0.5 * vp, k)))
+        K_g_start = Matrix(Diagonal(fill(0.5, k)))
     end
     sigma_e2_start = if initial !== nothing && hasproperty(initial, :sigma_e2)
         s = Float64(initial.sigma_e2)
         isfinite(s) && s > 0 ||
             throw(ArgumentError("initial.sigma_e2 must be finite and positive"))
-        s
+        s / scale2
     else
-        0.5 * vp
+        0.5
     end
 
     W = _rr_random_design(Matrix{Float64}(Phi), Zm)
@@ -555,11 +562,13 @@ function fit_random_regression_reml(y::AbstractVector, X::AbstractMatrix, Phi::A
     rr_scale = max(_log_cholesky_scale(phat[1:nkg], k), sigma_e2hat)
     rr_free = vcat(_log_cholesky_interior(phat[1:nkg], k; scale = rr_scale),
                    sigma_e2hat > _NELDER_MEAD_BOUNDARY_SHARE * rr_scale)
+    # In original units log|V| gains 2n log(scale) and log|X'V⁻¹X|
+    # loses 2p log(scale). The residual quadratic form is unchanged.
     return (
-        variance_components = (K_g = K_ghat, sigma_e2 = sigma_e2hat),
-        beta = beta,
-        random_coefficients = (ids = aids, values = coeffs),
-        loglik = -Optim.minimum(result),
+        variance_components = (K_g = K_ghat .* scale2, sigma_e2 = sigma_e2hat * scale2),
+        beta = beta .* scale,
+        random_coefficients = (ids = aids, values = coeffs .* scale),
+        loglik = -Optim.minimum(result) - (n - p) * log(scale),
         converged = _nelder_mead_converged(negloglik, result; free = rr_free),
         iterations = Optim.iterations(result),
         basis = (ncoef = k,),
