@@ -11466,6 +11466,7 @@ include("test_se_information_switch.jl")
 include("test_issue_503_information_kwarg.jl")
 include("test_issue_504_ai_reml_start_independent_converged.jl")
 include("test_w39_issue_523_pedigree_h2_intervals.jl")
+include("test_calibrated_confset.jl")
 
 # HJ1 — src/ tail coverage (tests only).
 include("test_coverage_validation_status.jl")

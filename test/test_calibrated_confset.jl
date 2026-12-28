@@ -54,3 +54,37 @@ end
     @test_throws ArgumentError calibrated_confset(f.y, f.X, f.A; nsim=0)
     @test_throws ArgumentError calibrated_confset(f.y, f.X, f.A; draws=[])
 end
+
+@testset "Exact additive variance profile" begin
+    f = HSquared.pedigree_h2_fixture()
+    residual = f.y - f.X * (f.X \ f.y)
+    outer = 2sum(abs2,residual)/eigmin(Symmetric(f.A))
+    grid = [0., .3, outer]
+    result = calibrated_confset(f.y, f.X, f.A; grid, target=:additive_variance, nsim=5)
+    @test result.target == :additive_variance
+    @test result.upper_tail_unresolved
+    @test result.status == :unresolved_upper_tail
+    @test result.estimate == result.fit.va
+    @test result.tests[1].null.ve ≈ sum(abs2,residual)/(length(f.y)-size(f.X,2))
+    @test result.tests[3].null.ve == 0
+    @test [point.null.va for point in result.tests] == grid
+
+    function direct(ve, va)
+        L = cholesky(Symmetric(va*f.A + ve*I)).L
+        wx, wy = L \ f.X, L \ f.y
+        decomp = qr(wx)
+        residual = wy - wx * (decomp \ wy)
+        df = length(wy) - size(wx,2)
+        sum(log, diag(L)) + sum(log ∘ abs, diag(decomp.R)) +
+            (sum(abs2,residual) + df*log(2pi))/2
+    end
+    for (i, va) in enumerate(grid)
+        null = result.tests[i].null
+        oracle = HSquared.Optim.optimize(ve -> direct(ve, va), 1e-12, 2sum(abs2,residual),
+                                        HSquared.Optim.Brent())
+        reference = min(HSquared.Optim.minimum(oracle), va>0 ? direct(0.,va) : Inf)
+        @test -null.loglik ≈ reference atol=1e-9
+        @test -null.loglik ≈ direct(null.ve,va) atol=1e-9
+    end
+    @test_throws ArgumentError calibrated_confset(f.y,f.X,f.A;target=:additive_variance)
+end
