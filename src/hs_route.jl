@@ -804,6 +804,67 @@ end
 _rename_col(col, from, to) = [x == from ? to : x for x in col]
 _drop(nt::NamedTuple, ks...) = Base.structdiff(nt, NamedTuple{ks}(ntuple(_ -> 0, length(ks))))
 
+# R constructs Z and the marker matrix in payload order and then strips
+# dimnames. A Julia caller can also supply HSMatrix objects. Match their
+# axes before either sparse() or Matrix() discards those names.
+function _marker_keys(keys, n, field)
+    v = _vec(keys)
+    length(v) == n || _plain_error("`", field, "` must have ", n, " entries.")
+    any(_isna, v) && _plain_error("`", field, "` must not contain missing labels.")
+    names = _name_text.(v)
+    (any(isempty, names) || !allunique(names)) &&
+        _plain_error("`", field, "` must have unique, nonempty labels.")
+    return names
+end
+
+function _marker_order(source, wanted, field)
+    (source === nothing || source == wanted) && return Colon()
+    labels = _marker_keys(source, length(wanted), field)
+    order = indexin(wanted, labels)
+    any(isnothing, order) && _plain_error("`", field, "` must match the payload labels exactly.")
+    return Int.(order)
+end
+
+# The R payload assigns exactly one animal to each record. In particular,
+# centering Z*M and multiplying Z by centered M agree only if Z*1 = 1.
+function _check_marker_incidence(Z::SparseMatrixCSC)
+    seen = falses(size(Z, 1))
+    msg = "`Z` must assign one animal per record with a single 1 in each row."
+    rows = rowvals(Z)
+    for (i, value) in enumerate(nonzeros(Z))
+        value isa Real || _plain_error(msg)
+        iszero(value) && continue
+        row = rows[i]
+        isone(value) && !seen[row] || _plain_error(msg)
+        seen[row] = true
+    end
+    all(seen) || _plain_error(msg)
+end
+
+function _marker_design(payload, n)
+    M, Z = _pget(payload, :markers), _pget(payload, :Z)
+    M isa AbstractMatrix && !isempty(M) || _plain_error("`markers` must be a nonempty matrix.")
+    q, m = size(M)
+    ids = _marker_keys(_pget(payload, :ids), q, "ids")
+    Z isa AbstractMatrix && size(Z) == (n, q) ||
+        _plain_error("`Z` must have one row per record and one column per genotyped animal.")
+    rows = _marker_order(M isa HSMatrix ? M.rownames : nothing, ids, "markers row names")
+    animals = _marker_order(Z isa HSMatrix ? Z.colnames : nothing, ids, "Z column names")
+    columns = M isa HSMatrix ? M.colnames : nothing
+    names = _has_payload_field(payload, :marker_names) ? _pget(payload, :marker_names) : columns
+    names = names === nothing ? nothing : _marker_keys(names, m, "marker_names")
+    loci = _marker_order(columns, names, "markers column names")
+
+    # R's unlabelled matrices are already aligned. Keep sparse incidence
+    # matrices sparse, including columns for animals with no observations.
+    design = _sparse(animals isa Colon ? Z : Z[:, animals])
+    _check_marker_incidence(design)
+    all(x -> x isa Real && !(x isa Bool) && 0 <= x <= 2, M) ||
+        _plain_error("`markers` must contain only finite, non-missing dosages in [0, 2].")
+    aligned = rows isa Colon && loci isa Colon ? M : view(M, rows, loci)
+    return (; ids, Z = design, markers = Matrix{Float64}(aligned), marker_names = names)
+end
+
 function _route_genomic(payload, ec, se::Symbol, rel::Symbol)
     initial = _validate_initial_variances(_ctl(ec, :initial, (sigma_a2 = 1.0, sigma_e2 = 1.0)))
     iterations = _validate_iterations(_ctl(ec, :iterations, 100))
@@ -813,14 +874,14 @@ function _route_genomic(payload, ec, se::Symbol, rel::Symbol)
     from_markers && !(_phas(payload, :markers) && _pget(payload, :markers) !== nothing) &&
         _plain_error("Internal bridge error: the genomic payload is missing its `markers`.")
     be = _BridgeErrors()
-    y, X, Z = Float64.(_pget(payload, :y)), Matrix{Float64}(_pget(payload, :X)), _sparse(_pget(payload, :Z))
-    ids = String.(_vec(_pget(payload, :ids)))
+    y, X = Float64.(_pget(payload, :y)), Matrix{Float64}(_pget(payload, :X))
     relname = String(rel)
     if from_markers
-        mn = _phas(payload, :marker_names) && _pget(payload, :marker_names) !== nothing ? String.(_vec(_pget(payload, :marker_names))) : nothing
-        cons = _genomic_activation_construction(Matrix{Float64}(_pget(payload, :markers)), ids; marker_names = mn, ridge = Float64(_pget(payload, :ridge)))
+        (; ids, Z, markers, marker_names) = _marker_design(payload, length(y))
+        cons = _genomic_activation_construction(markers, ids; marker_names, ridge = Float64(_pget(payload, :ridge)))
         Ginvs, prov, kernel = sparse(cons.Q), cons.provenance, cons.K
     else
+        ids, Z = String.(_vec(_pget(payload, :ids))), _sparse(_pget(payload, :Z))
         G = _pget(payload, :Ginv)
         Ginvs = sparse(Matrix{Float64}(G))
         prov = relname == "genomic" ? _genomic_precision_provenance(Matrix{Float64}(G), ids) : nothing
@@ -984,47 +1045,30 @@ function _route_single_step_construct(payload, ec, target::Symbol)
     return (native = fit, result = result, spec = _spec_of(payload, String(target)), warnings = _bridge_warnings(be), bridge_errors = be.errors)
 end
 
-# R: hs_marker_variance_explained_from_snp_blup
-function _marker_variance_explained(effects, markers, labels, p)
-    size(markers, 2) == length(effects) || _plain_error("Internal bridge error: marker effects and marker matrix columns are not aligned.")
-    (size(markers, 1) >= 1 && size(markers, 2) >= 1) || _plain_error("Internal bridge error: marker matrix is empty.")
-    (all(isfinite, effects) && all(isfinite, markers)) ||
-        _plain_error("Internal bridge error: marker variance explained requires finite marker effects and marker dosages.")
-    if p !== nothing
-        (length(p) == size(markers, 2) && all(isfinite, p)) || _plain_error("Internal bridge error: allele frequencies must align with marker columns.")
-        all(x -> 0 <= x <= 1, p) || _plain_error("Internal bridge error: allele frequencies must lie in [0, 1].")
-    end
-    center = p === nothing ? vec(sum(markers; dims = 1)) ./ size(markers, 1) : 2 .* p
-    cmv = vec(sum((markers .- center') .^ 2; dims = 1)) ./ size(markers, 1)
-    contribution = cmv .* effects .^ 2
-    total = sum(contribution)
-    proportion = total > 0 ? contribution ./ total : fill(missing, length(contribution))
-    return (marker = String.(labels), effect = Float64.(effects), centered_marker_variance = cmv, contribution = contribution,
-            proportion = proportion)
-end
-
 function _route_snp_blup(payload, ec)
-    (_pget(payload, :relationship_source) == "markers" && _phas(payload, :markers)) ||
+    (_has_payload_field(payload, :relationship_source) && _pget(payload, :relationship_source) == "markers" &&
+        _has_payload_field(payload, :markers)) ||
         _plain_error("Internal bridge error: SNP-BLUP requires a marker-matrix genomic payload.")
     supplied = _ctl(ec, :variance_components, nothing)
     vc = supplied === nothing ? nothing : _validate_supplied(_as_dict(supplied), [:sigma_g2, :sigma_e2], "snp_blup")
-    y, X, Z = Float64.(_pget(payload, :y)), Matrix{Float64}(_pget(payload, :X)), _sparse(_pget(payload, :Z))
-    M = Matrix{Float64}(_pget(payload, :markers))
-    Mrec = Matrix(Z * M)
+    y, X = Float64.(_pget(payload, :y)), Matrix{Float64}(_pget(payload, :X))
+    (; ids, Z, markers, marker_names) = _marker_design(payload, length(y))
+    # SNP-BLUP fits record-weighted frequencies. Reuse those frequencies
+    # for every animal, including ones with no phenotype.
+    Mrec = Z * markers
     snp = _julia_fit(_DENSE_SCALE_HINT) do
         vc === nothing ? fit_snp_blup_reml(y, X, Mrec) : fit_snp_blup(y, X, Mrec, vc.sigma_g2, vc.sigma_e2)
     end
-    Wind = centered_markers(M; allele_frequencies = snp.p).W
+    Wind = centered_markers(markers; allele_frequencies = snp.p).W
     gebv = Wind * snp.marker_effects
     fitted = X * snp.beta .+ snp.gebv
     reml = vc === nothing
     vcs = reml ? (sigma_g2 = Float64(snp.sigma_g2), sigma_e2 = Float64(snp.sigma_e2)) : vc
     converged = reml ? snp.converged === true : true
     beta, fnames = Float64.(collect(snp.beta)), _fixed_names(payload)
-    bv = (id = String.(_vec(_pget(payload, :ids))), value = Float64.(gebv))
+    bv = (id = ids, value = Float64.(gebv))
     effects = Float64.(collect(snp.marker_effects))
-    labels = _phas(payload, :marker_names) && _pget(payload, :marker_names) !== nothing && length(_vec(_pget(payload, :marker_names))) == length(effects) ?
-        String.(_vec(_pget(payload, :marker_names))) : string.(1:length(effects))
+    labels = marker_names === nothing ? string.(eachindex(effects)) : marker_names
     p = Float64.(collect(snp.p))
     result = (
         variance_components = (component = ["genomic", "residual"], estimate = [vcs.sigma_g2, vcs.sigma_e2]),
@@ -1033,7 +1077,8 @@ function _route_snp_blup(payload, ec)
         fixed_effects = length(beta) == length(fnames) ? _route_named(fnames, beta) : (names = nothing, values = beta),
         marker_effects = (marker = labels, effect = effects),
         marker_allele_frequencies = p,
-        marker_variance_explained = _marker_variance_explained(effects, Mrec, labels, p),
+        marker_variance_explained = snp_blup_variance_explained(effects, Mrec;
+            marker_labels = labels, allele_frequencies = p),
         random_effects = (genomic = bv,),
         predictions = NamedTuple{(Symbol(".fitted"),)}((Float64.(fitted),)),
         nobs = length(y),
@@ -1952,6 +1997,11 @@ end
 Send a parsed model to the engine call R would make for `target` and return R's result list.
 `target = :fit` is R's default engine (`engine = "fit"`): the AI-REML animal model with
 100 iterations. Unknown or unused `engine_control` keys are errors that list the valid ones.
+For `:genomic` and `:snp_blup` marker payloads, `ids` defines the order of
+marker rows and columns of `Z`. Each row of `Z` assigns a record to one animal
+with a single 1. The optional `marker_names` vector defines the marker column
+order. Otherwise the marker matrix supplies that order. Named axes of an
+`HSMatrix` are matched by key. Unnamed axes must already be in payload order.
 `native` is the engine's own fit object; `result` has the keys, labels and column order of R's
 `fit\$result`; `warnings` are the texts R would warn with.
 """
