@@ -62,3 +62,4 @@ using Test
     # size cap: skipped (no rank, no warning) beyond the cell cap
     @test HSquared._weak_identifiability_rank((Z,), (Matrix(1.0I, size(Z, 2), size(Z, 2)),), 6000) === nothing
 end
+include("test_issue_416_flat_ridge_status.jl")

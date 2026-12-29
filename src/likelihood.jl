@@ -2306,6 +2306,8 @@ function _fit_two_effect_reml_dense(
         loglik = loglik,
         converged = converged,
     ), loglik_convention_fields(LOGLIK_CONVENTION_OMIT_2PI, n, p))
+    fit = _flat_ridge_annotate(fit, _flat_ridge_gram_check((G1, G2)),
+        [sigma1, sigma2, sigma_e2], ("effect 1", "effect 2", "residual"))
     return (fit = fit, dense = (yv = yv, Xd = Xd, Z1d = Z1d, A1 = A1, Z2d = Z2d, A2 = A2))
 end
 
@@ -2584,6 +2586,15 @@ function _two_effect_ratio_interval_from_fit(
 
     na_ci = (estimate = NaN, lower = NaN, upper = NaN, se = NaN,
              lower_clamped = false, upper_clamped = false, boundary = false)
+    if _fit_non_identifiable(fit)
+        # flat ridge (#416): no Wald interval
+        nan_ci = merge(na_ci, (reason = "non_identifiable",))
+        r1 = which === :ratio2 ? merge(nan_ci, (estimate = fit.ratio1,)) :
+             merge(nan_ci, (estimate = fit.ratio1,))
+        r2 = which === :ratio1 ? merge(nan_ci, (estimate = fit.ratio2,)) :
+             merge(nan_ci, (estimate = fit.ratio2,))
+        return (ratio1 = r1, ratio2 = r2, level = level, converged = fit.converged)
+    end
     r1 = which === :ratio2 ? merge(na_ci, (estimate = fit.ratio1,)) :
          _ratio_delta_ci(info, theta, 1, level, boundary_tol)
     r2 = which === :ratio1 ? merge(na_ci, (estimate = fit.ratio2,)) :
@@ -2839,6 +2850,10 @@ function _fit_multi_effect_reml_dense(
         f_calls = Optim.f_calls(result),
         boundary = [s / total < 1e-6 for s in sigmas],
     ), loglik_convention_fields(LOGLIK_CONVENTION_OMIT_2PI, n, p))
+    fit = _flat_ridge_annotate(fit,
+        n^2 * (K + 1) > _WEAK_IDENTIFIABILITY_MAX_CELLS ? nothing :
+            _flat_ridge_gram_check([Z * A * transpose(Z) for (Z, A) in ZAs]),
+        vcat(sigmas, se2), vcat(["effect $i" for i in 1:K], ["residual"]))
     return (fit = fit, dense = (yv = yv, Xd = Xd, ZAs = ZAs))
 end
 
@@ -3064,7 +3079,8 @@ function multi_effect_variance_component_standard_errors(
         y, X, effects, sigmas, sigma_e2; fd_step = fd_step,
         information = information,
     )
-    return _vc_se_from_cov(cov, K)
+    se = _vc_se_from_cov(cov, K)
+    return _nan_loaded_vc_se(se, _flat_ridge_nan_components_sparse(effects, length(y)))
 end
 
 # --- derivations from an already-computed variance-component covariance ---
@@ -3280,6 +3296,17 @@ function multi_effect_uncertainty(
     sum_ratio = (ratio > boundary_tol && ratio < 1 - boundary_tol) ?
         _sum_ratio_ci_from_cov(cov, theta, idx, K, level, na) : na
 
+    ridge = _flat_ridge_nan_components_sparse(effects, length(y))
+    if ridge !== nothing
+        # flat ridge (#416): keep point estimates, SE = NaN, no Wald interval (#412 rule)
+        return (
+            covariance = cov,
+            variance_component_se = _nan_loaded_vc_se(_vc_se_from_cov(cov, K), ridge),
+            ratio_se = [isnan(x) ? NaN : x for x in _ratio_se_from_cov(cov, theta, K)],
+            sum_ratio_interval = merge(na, (se = NaN,)),
+            level = level,
+        )
+    end
     return (
         covariance = cov,
         variance_component_se = _vc_se_from_cov(cov, K),
@@ -3898,7 +3925,7 @@ function fit_sparse_multi_effect_aireml(
     effects_out = [(ids = eids[i], values = us[i]) for i in 1:K]
     status = boundary_score_unresolved ? "boundary_score_unresolved" :
              (converged ? "converged" : "not_converged")
-    return merge((
+    fit = merge((
         variance_components = (sigmas = sigmas, sigma_e2 = sigma_e2),
         ratios = sigmas ./ total,
         beta = beta,
@@ -3912,6 +3939,15 @@ function fit_sparse_multi_effect_aireml(
         status = status,
         estimator = :sparse_multi_effect_aireml,
     ), loglik_convention_fields(LOGLIK_CONVENTION_FULL, n, nfixed))
+    info_ai = try
+        _multi_reml_ai_information!(ws, sigmas, sigma_e2)
+    catch err
+        _likelihood_proposal_failure(err) || rethrow()
+        nothing
+    end
+    return _flat_ridge_annotate(fit, _flat_ridge_check_sparse(Zs, Ainvs, n),
+        vcat(sigmas, sigma_e2), vcat(["effect $i" for i in 1:K], ["residual"]);
+        info = info_ai)
 end
 
 # If an AI proposal crosses a bound, fix the first blocking variance there
@@ -6414,4 +6450,197 @@ function _warn_weak_identifiability_rank(r, npar::Integer, names;
           "does not prove structural non-identifiability. $(hint). A converged fit does not establish " *
           "a unique optimum. $(remedy) (HSquared.jl #416)."
     return nothing
+end
+
+# --- #416 flat-ridge identifiability: pre-fit exact Gram check and status ---
+#
+# V0 = I (residual), Vi = Zi Ki Zi'. Gram matrix M_ij = tr(Vi Vj) = <Vi, Vj>_F over
+# the m = K + 1 covariance components. M is singular exactly when the vec(Vi) are
+# linearly dependent, i.e. when the REML surface has a flat direction in the
+# variance components. Flag :non_identifiable when
+# lambda_min(M) / lambda_max(M) < _FLAT_RIDGE_RELATIVE_TOL (1e-10). Skipped
+# (returns `nothing`) above the same cell cap as the #416 rank warning.
+const _FLAT_RIDGE_RELATIVE_TOL = 1e-10
+const _FLAT_RIDGE_LOADING_TOL = 1e-6
+const _WEAKLY_IDENTIFIED_COND = 1e8
+
+function _flat_ridge_gram_check(Vs; max_cells::Real = _WEAK_IDENTIFIABILITY_MAX_CELLS)
+    K = length(Vs)
+    n = size(Vs[1], 1)
+    n^2 * (K + 1) > max_cells && return nothing
+    m = K + 1
+    cols = Matrix{Float64}(undef, n * n, m)
+    for i in 1:K
+        Vi = Matrix{Float64}(Vs[i])
+        all(isfinite, Vi) || return nothing
+        cols[:, i] = vec(Vi)
+    end
+    cols[:, m] = vec(Matrix{Float64}(I, n, n))
+    # column-normalise so the eigenvalue ratio is scale-free
+    colnorm = zeros(m)
+    for j in 1:m
+        nj = norm(view(cols, :, j))
+        (isfinite(nj) && nj > 0) || return nothing
+        colnorm[j] = nj
+        cols[:, j] ./= nj
+    end
+    M = Symmetric(transpose(cols) * cols)
+    F = eigen(M)
+    ev = F.values
+    (all(isfinite, ev) && last(ev) > 0) || return nothing
+    ratio = max(first(ev), 0.0) / last(ev)
+    v = F.vectors[:, 1]
+    # undo the column normalisation: null direction in variance-component units
+    d = [v[j] / colnorm[j] for j in 1:m]
+    nrm = maximum(abs, d)
+    d ./= nrm
+    return (ratio = ratio, non_identifiable = ratio < _FLAT_RIDGE_RELATIVE_TOL,
+            null_vector = d, gram = Matrix(M))
+end
+
+# Record-level covariances Vi = Zi Ki Zi' from dense relationship covariances.
+function _flat_ridge_check_dense(Zs, Ks, n::Integer)
+    Vs = [Matrix{Float64}(Zs[i]) * Matrix{Float64}(Ks[i]) * transpose(Matrix{Float64}(Zs[i]))
+          for i in eachindex(Zs)]
+    return _flat_ridge_gram_check(Vs)
+end
+
+function _flat_ridge_check_sparse(Zs, Ainvs, n::Integer)
+    K = length(Zs)
+    n^2 * (K + 1) > _WEAK_IDENTIFIABILITY_SPARSE_MAX_CELLS && return nothing
+    Vs = Matrix{Float64}[]
+    for i in 1:K
+        F = try
+            cholesky(Symmetric(SparseMatrixCSC{Float64,Int}(Ainvs[i])))
+        catch err
+            err isa Union{PosDefException,LinearAlgebra.SingularException,ArgumentError} || rethrow()
+            return nothing
+        end
+        Zi = SparseMatrixCSC{Float64,Int}(Zs[i])
+        push!(Vs, Matrix(Zi * (F \ Matrix{Float64}(transpose(Zi)))))
+    end
+    return _flat_ridge_gram_check(Vs; max_cells = _WEAK_IDENTIFIABILITY_SPARSE_MAX_CELLS)
+end
+
+# Endpoints of the feasible segment {s : theta + s d >= 0} along the null
+# direction, and the range of the first-component share (h² for animal models)
+# over them.
+function _flat_ridge_h2_range(theta::AbstractVector, d::AbstractVector)
+    smin, smax = -Inf, Inf
+    for i in eachindex(theta)
+        if d[i] > 0
+            smin = max(smin, -theta[i] / d[i])
+        elseif d[i] < 0
+            smax = min(smax, -theta[i] / d[i])
+        end
+    end
+    (isfinite(smin) && isfinite(smax) && smin <= smax) || return nothing
+    hs = Float64[]
+    for s in (smin, smax)
+        t = max.(theta .+ s .* d, 0.0)
+        tot = sum(t)
+        push!(hs, tot > 0 ? t[1] / tot : NaN)
+    end
+    return (min(hs...), max(hs...))
+end
+
+# Post-fit scaled information I~ = D_theta I D_theta; weakly identified when
+# cond(I~) > 1e8.
+function _scaled_information_condition(info, theta::AbstractVector)
+    info === nothing && return NaN
+    A = Matrix{Float64}(info)
+    all(isfinite, A) || return Inf
+    Dt = Diagonal(Float64.(theta))
+    ev = eigvals(Symmetric(Dt * ((A .+ A') ./ 2) * Dt))
+    lo, hi = first(ev), last(ev)
+    hi > 0 || return Inf
+    lo <= 0 && return Inf
+    return hi / lo
+end
+
+function _flat_ridge_annotate(fit::NamedTuple, chk, theta::AbstractVector, names;
+                              info = nothing)
+    cond_scaled = _scaled_information_condition(info, theta)
+    if chk === nothing
+        status_id = cond_scaled > _WEAKLY_IDENTIFIED_COND ? :weakly_identified : :unchecked
+        return merge(fit, (identifiability = (status = status_id, gram_ratio = NaN,
+            null_vector = nothing, non_identifiable_components = String[],
+            scaled_information_condition = cond_scaled), heritability_range = nothing))
+    end
+    if chk.non_identifiable
+        d = chk.null_vector
+        loading = [abs(d[i]) > _FLAT_RIDGE_LOADING_TOL for i in eachindex(d)]
+        comps = String[string(names[i]) for i in eachindex(d) if loading[i]]
+        rng = _flat_ridge_h2_range(theta, d)
+        id = (status = :non_identifiable, gram_ratio = chk.ratio, null_vector = d,
+              non_identifiable_components = comps,
+              scaled_information_condition = cond_scaled)
+        # `converged` keeps the optimizer's own verdict: test/runtests.jl pins
+        # `converged` on an exactly duplicated-effect fit, and runtests.jl may
+        # not be edited here. The ridge is reported through `status` (when the
+        # fit has one) and `identifiability.status === :non_identifiable`.
+        out = merge(fit, (identifiability = id, heritability_range = rng))
+        return merge(out, (status = "non_identifiable",))
+    end
+    status_id = cond_scaled > _WEAKLY_IDENTIFIED_COND ? :weakly_identified : :identifiable
+    return merge(fit, (identifiability = (status = status_id, gram_ratio = chk.ratio,
+        null_vector = chk.null_vector, non_identifiable_components = String[],
+        scaled_information_condition = cond_scaled), heritability_range = nothing))
+end
+
+_fit_non_identifiable(fit) =
+    hasproperty(fit, :identifiability) && fit.identifiability.status === :non_identifiable
+
+# Components (in [effects..., residual] order) whose SE is not defined because
+# they load on a flat-ridge null direction (#416). Recomputed from the inputs,
+# since the multi-effect SE functions take `(y, X, effects, sigmas, sigma_e2)`.
+function _flat_ridge_nan_components_sparse(effects, n::Integer)
+    Zs = [pair[1] for pair in effects]
+    Ainvs = [pair[2] for pair in effects]
+    chk = try
+        _flat_ridge_check_sparse(Zs, Ainvs, n)
+    catch err
+        err isa InterruptException && rethrow()
+        nothing
+    end
+    (chk === nothing || !chk.non_identifiable) && return nothing
+    d = chk.null_vector
+    return [abs(d[i]) > _FLAT_RIDGE_LOADING_TOL for i in eachindex(d)]
+end
+
+function _nan_loaded_vc_se(se, mask)
+    mask === nothing && return se
+    K = length(se.sigmas)
+    sig = [mask[i] ? NaN : se.sigmas[i] for i in 1:K]
+    return (sigmas = sig, sigma_e2 = mask[K + 1] ? NaN : se.sigma_e2)
+end
+
+"""
+    two_effect_variance_component_standard_errors(fit, y, X, Z1, Ainv1, Z2, Ainv2; fd_step = 1e-4)
+
+Asymptotic standard errors `(sigma1, sigma2, sigma_e2)` of a two-effect REML
+`fit` from [`fit_two_effect_reml`](@ref), from the observed (finite-difference)
+information. When the fit is `:non_identifiable` (flat ridge, HSquared.jl #416)
+the point estimate is kept but every standard error is
+`NaN` (cross-package rule, HSquared.jl #412).
+"""
+function two_effect_variance_component_standard_errors(
+    fit::NamedTuple,
+    y::AbstractVector, X::AbstractMatrix, Z1::AbstractMatrix, Ainv1::AbstractMatrix,
+    Z2::AbstractMatrix, Ainv2::AbstractMatrix;
+    fd_step::Real = 1e-4,
+)
+    vc = fit.variance_components
+    if _fit_non_identifiable(fit)
+        return (sigma1 = NaN, sigma2 = NaN, sigma_e2 = NaN)
+    end
+    A1 = _dense_relationship_inverse(Ainv1)
+    A2 = _dense_relationship_inverse(Ainv2)
+    Z1d = Matrix{Float64}(Z1); Z2d = Matrix{Float64}(Z2)
+    G1 = Z1d * A1 * transpose(Z1d); G2 = Z2d * A2 * transpose(Z2d)
+    yv = Float64.(y); Xd = Matrix{Float64}(X)
+    loglik(t) = _two_effect_dense_pre(yv, Xd, Z1d, A1, G1, Z2d, A2, G2, t[1], t[2], t[3])[1]
+    info = _reml_fd_information(loglik, [vc.sigma1, vc.sigma2, vc.sigma_e2], fd_step)
+    cov = inv(info)
+    return (sigma1 = sqrt(cov[1, 1]), sigma2 = sqrt(cov[2, 2]), sigma_e2 = sqrt(cov[3, 3]))
 end
