@@ -103,6 +103,8 @@ function _coerce_method(method)
     throw(ArgumentError("method must be :ML, :REML, \"ML\", or \"REML\""))
 end
 
+include("meta_analysis.jl")
+
 # ======================================================================
 # R-twin model specification: the Julia equivalent of hsquared's
 # hs_build_model_spec() (R/model-spec.R) and hs_build_bridge_payload()
