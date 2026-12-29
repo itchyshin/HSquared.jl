@@ -3717,9 +3717,11 @@ These checks do not establish accuracy near a variance boundary. Returns a
 `beta`, the `K` BLUPs (`effects = [(ids, values), …]`), `loglik`
 (`LOGLIK_CONVENTION_FULL`, identical to `fit_ai_reml`),
 `loglik_convention = :reml_full_constant`, `loglik_full_constant_offset = 0.0`,
-`loglik_comparable_across_routes = true`, `converged`, `iterations`,
+`loglik_comparable_across_routes = true`, `converged`, `iterations`, `status`,
 per-component `boundary` flags (`σᵢ²/total < 1e-6`), and
-`estimator = :sparse_multi_effect_aireml`. Raw dense
+`estimator = :sparse_multi_effect_aireml`. A successful fit has `status`
+`"boundary"` if the final step pins any component and `"converged"` otherwise.
+Both have `converged = true`. Raw dense
 [`fit_multi_effect_reml`](@ref) / [`fit_repeatability_reml`](@ref) `loglik`
 uses `LOGLIK_CONVENTION_OMIT_2PI` — convert with
 `comparable_loglik` before AIC / LRT across routes (#365).
@@ -3731,7 +3733,8 @@ checks, but its scale/performance is NOT yet benchmarked (measure-first;
 public default fit path. On uninformative/non-identified data a component can
 approach zero. When exact streamed traces would exceed the column budget,
 `K > 1` fits approximate the affected traces by extrapolation from two nearby
-positive variances. An EM step backs up unsuccessful AI proposals. If the
+positive variances for search steps only. The final KKT check uses exact
+traces even above the budget. An EM step backs up unsuccessful AI proposals. If the
 score is unavailable and EM fails, `status` is `boundary_score_unresolved`
 and `boundary` is missing.
 Inspect `converged` before using a returned estimate. Before fitting, a fit-free
@@ -3837,7 +3840,7 @@ function fit_sparse_multi_effect_aireml(
     converged = false
     iters = 0
     last_relative_change = Inf
-    boundary_score_unresolved = false
+    status = "not_converged"
     best = loglik
     for it in (1-em_warmup):iterations
         iters = max(it, 0)
@@ -3855,17 +3858,21 @@ function fit_sparse_multi_effect_aireml(
             information = _multi_reml_information(ws, W, sigma_e2)
             # Over-budget trace probes reuse (and overwrite) the factor, so
             # finish all projections at the current point before scoring.
+            # Use exact traces for both the active set and the projected score
+            # whenever the step is small enough to terminate.
+            check_kkt = last_relative_change < tol
             score = _multi_reml_scores(ws, factor, sigmas, sigma_e2, e, traces, us;
-                                       probe = K > 1)
+                                       probe = K > 1, exact = K > 1 && check_kkt)
             if score !== nothing && all(isfinite, score)
                 # At a lower bound only a positive score violates KKT. Never
                 # suppress a positive score, even for a tiny starting variance.
                 pinned = [K > 1 && sigmas[i] <= eps(Float64)^(3/4) * sigma_e2 &&
                           score[i] <= 0 for i in 1:K]
                 free = [findall(.!pinned); K + 1]
-                if last_relative_change < tol &&
+                if check_kkt &&
                    _ai_reml_stationary(norm(score[free]), maximum(theta), n - nfixed, tol)
                     converged = true
+                    status = any(pinned) ? "boundary" : "converged"
                     break
                 end
 
@@ -3883,7 +3890,9 @@ function fit_sparse_multi_effect_aireml(
             push!(target, dot(e, e) / dfe)
             accepted = _multi_reml_ascent!(ws, theta, target, floor_ll)
             if accepted === nothing
-                boundary_score_unresolved = it > 0 && score === nothing
+                if it > 0 && score === nothing
+                    status = "boundary_score_unresolved"
+                end
                 break
             end
         end
@@ -3896,8 +3905,6 @@ function fit_sparse_multi_effect_aireml(
     isfinite(total) && total > 0 ||
         throw(ArgumentError("multi-effect AI-REML returned a nonfinite total variance"))
     effects_out = [(ids = eids[i], values = us[i]) for i in 1:K]
-    status = boundary_score_unresolved ? "boundary_score_unresolved" :
-             (converged ? "converged" : "not_converged")
     return merge((
         variance_components = (sigmas = sigmas, sigma_e2 = sigma_e2),
         ratios = sigmas ./ total,
@@ -3906,7 +3913,7 @@ function fit_sparse_multi_effect_aireml(
         loglik = loglik,
         converged = converged,
         iterations = iters,
-        boundary = boundary_score_unresolved ?
+        boundary = status == "boundary_score_unresolved" ?
             Union{Missing, Bool}[missing for _ in 1:K] :
             [s / total < 1e-6 for s in sigmas],
         status = status,
@@ -3972,7 +3979,8 @@ function _multi_trace_probe!(ws, sigmas, sigma_e2, cancellation, h)
     return (ws.qs .- t ./ s) ./ s
 end
 
-function _multi_reml_scores(ws, factor, sigmas, sigma_e2, e, traces, us; probe = false)
+function _multi_reml_scores(ws, factor, sigmas, sigma_e2, e, traces, us;
+                            probe = false, exact = false)
     K = length(sigmas)
     cancellation = [abs(ws.qs[i] * sigmas[i] - traces[i]) <=
                     cbrt(eps(Float64)) * max(ws.qs[i] * sigmas[i], abs(traces[i]))
@@ -3980,7 +3988,8 @@ function _multi_reml_scores(ws, factor, sigmas, sigma_e2, e, traces, us; probe =
     # Bound the combined work across triggered components. Other components
     # retain their ordinary selected-inverse calculation, irrespective of q.
     columns = sum(ws.qs[i] for i in 1:K if cancellation[i]; init = 0)
-    if columns > _AI_REML_BOUNDARY_TRACE_MAX_COLUMNS
+    extrapolate = !exact && columns > _AI_REML_BOUNDARY_TRACE_MAX_COLUMNS
+    if extrapolate
         probe || return nothing
         h = cbrt(eps(Float64)) * sigma_e2
         estimate = 2 .* _multi_trace_probe!(ws, sigmas, sigma_e2, cancellation, h) .-
@@ -3991,7 +4000,7 @@ function _multi_reml_scores(ws, factor, sigmas, sigma_e2, e, traces, us; probe =
     covariance_trace = 0.0
     for i in 1:K
         if cancellation[i]
-            if columns > _AI_REML_BOUNDARY_TRACE_MAX_COLUMNS
+            if extrapolate
                 u = us[i] ./ sigmas[i]
                 quadratic, trace_PK = dot(u, ws.Ainvs[i] * u), estimate[i]
             else
