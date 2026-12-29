@@ -61,3 +61,5 @@ end
     end
     @test maximum(lls) - minimum(lls) < 1e-3
 end
+include("test_issue_426_face_refit.jl")
+include("test_issue_412_boundary_profile_ci.jl")

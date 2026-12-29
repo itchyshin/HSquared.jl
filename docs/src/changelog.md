@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- Added (reporting only): a sparse multi-effect AI-REML fit that ends at a variance
+  boundary (`status == "boundary"`, from the active-set fit of #524) now also
+  returns `standard_errors`, with `NaN` for each component at zero and the free
+  standard errors from the AI information on the face, and `boundary_lrt`, the
+  likelihood-ratio test of the boundary components against the unconstrained fit
+  with a p-value from the 50:50 mixture of chi-squared on 0 and `n_boundary`
+  degrees of freedom. Estimates, `converged` and `boundary` do not change
+  (refs #426).
+- Added: `heritability_interval(fit; method = :profile)` returns a one-sided
+  profile interval at a REML boundary, `[L, 1]` when `h²` is at 1 and `[0, U]`
+  when `h²` is at 0, using the 50:50 mixture cutoff. The result adds
+  `boundary = true` and `sided`. The default delta interval at a boundary is
+  unchanged (refs #412).
+
 - New, experimental and opt-in: the Arc 1 functions. `select_fa_rank()` compares no shared genetic
   factor with one shared genetic factor for four traits; you must name its `optimizer_policy`,
   `"arc1_v1"` or `"arc1_v2"`. `arc1_profile_repeatability()` and
