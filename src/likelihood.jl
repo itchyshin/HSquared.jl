@@ -3796,6 +3796,18 @@ result depends on the tolerance and is not proof of structural non-identifiabili
 Covariances are formed before normalization and may overflow or underflow; a
 nonfinite column skips the check. It only logs and is skipped above `1e7` stacked
 cells. No warning is not evidence of identification or practical precision.
+Boundary reporting (refs #426, refs #412): when the fit ends with
+`status == "boundary"` (the #524 active set pinned at least one component) and is
+not a flat ridge (#416), two fields are added. `standard_errors` is
+`(sigmas, sigma_e2)`: `NaN` for each component at zero, and for the free
+components the standard errors from the AI information of the face model with the
+boundary components dropped. `boundary_lrt` is
+`(statistic, pvalue, df = :mixture_0_1, n_boundary, loglik_unconstrained, loglik_face)`,
+the likelihood-ratio test of the boundary components against the unconstrained
+fit, with p from the 50:50 mixture of chi-squared on 0 and `n_boundary` degrees of
+freedom. Estimates, `converged` and `boundary` are unchanged. The keyword
+`boundary_report = false` skips this reporting.
+
 """
 function fit_sparse_multi_effect_aireml(
     y::AbstractVector,
@@ -3806,6 +3818,7 @@ function fit_sparse_multi_effect_aireml(
     tol::Real = 1e-8,
     em_warmup::Integer = 0,
     ids = nothing,
+    boundary_report::Bool = true,
 )
     iterations >= 1 || throw(ArgumentError("iterations must be at least 1"))
     em_warmup >= 0 || throw(ArgumentError("em_warmup must be nonnegative"))
@@ -3976,9 +3989,11 @@ function fit_sparse_multi_effect_aireml(
         _likelihood_proposal_failure(err) || rethrow()
         nothing
     end
-    return _flat_ridge_annotate(fit, _flat_ridge_check_sparse(Zs, Ainvs, n),
+    fit = _flat_ridge_annotate(fit, _flat_ridge_check_sparse(Zs, Ainvs, n),
         vcat(sigmas, sigma_e2), vcat(["effect $i" for i in 1:K], ["residual"]);
         info = info_ai)
+    boundary_report || return fit
+    return _boundary_report_multi_effect(y, X, effects, fit; iterations = iterations)
 end
 
 # If an AI proposal crosses a bound, fix the first blocking variance there
@@ -5584,6 +5599,15 @@ Nonfinite profile targets or an invalid point-estimate anchor throw an
 
 Both are large-sample approximations: on small samples the REML surface is flat,
 so the intervals are wide.
+At a REML boundary (`h²` at 0 or 1, a variance share at or below 1e-6),
+`method = :profile` returns a one-sided profile interval (refs #412): `[L, 1]`
+when `h²` is at 1 and `[0, U]` when `h²` is at 0. It uses the 50:50 mixture
+cutoff, the chi-squared quantile on 1 degree of freedom at `level` (2.7055 at
+95%). The result adds `boundary = true` and `sided` (`:one_sided_upper` or
+`:one_sided_lower`). This also applies when `converged == false` at a boundary.
+The default `method = :delta` is unchanged at a boundary, and the other
+non-converged uncertainty functions still throw `ArgumentError`.
+
 """
 function heritability_interval(fit::AnimalModelFit; level::Real = 0.95, method::Symbol = :delta,
                                             information = :ai, fd_step::Real = 1e-4)
@@ -5598,6 +5622,12 @@ function heritability_interval(fit::AnimalModelFit; level::Real = 0.95, method::
                   method = method, reason = _ANIMAL_RESIDUAL_UNIDENTIFIABLE_MSG) :
                (; base..., lower_clamped = false, upper_clamped = false,
                   method = method, reason = _ANIMAL_RESIDUAL_UNIDENTIFIABLE_MSG)
+    end
+    side = fit.spec.method == :REML ? _univariate_boundary_side(fit) : :none
+    # #412: a non-converged fit at a boundary still has a likelihood-defined
+    # one-sided profile CI; otherwise the existing #437 refusal applies.
+    if side !== :none && method === :profile
+        return _heritability_interval_boundary_profile(fit; level = level)
     end
     _require_converged_univariate_uncertainty(fit, "heritability_interval")
     if method === :profile
@@ -6676,4 +6706,168 @@ function two_effect_variance_component_standard_errors(
     info = _reml_fd_information(loglik, [vc.sigma1, vc.sigma2, vc.sigma_e2], fd_step)
     cov = inv(info)
     return (sigma1 = sqrt(cov[1, 1]), sigma2 = sqrt(cov[2, 2]), sigma_e2 = sqrt(cov[3, 3]))
+end
+
+# --- #426 reporting layer on top of the #524 active-set boundary fit ---
+#
+# #524 (fa9e79ce) finds the boundary inside the optimiser (active set: a
+# component at a numerical zero with a nonpositive score is pinned) and, since
+# fa9e79ce, returns `status = "boundary"` when the final step pins a component.
+# This layer only reports: when the fit has `status == "boundary"`, it keeps
+# that status and attaches `standard_errors` with NaN for the boundary
+# components and the free-component SEs from the AI information of the face
+# (boundary components dropped), and `boundary_lrt`, the 50:50 chi2_0/chi2_1
+# mixture test of the boundary component(s) against the unconstrained fit.
+# Estimates, `converged` and `boundary` are left as #524 returned them.
+# refs #426, refs #412.
+
+# Complementary error function (Numerical Recipes erfcc, fractional error < 1.2e-7);
+# SpecialFunctions is not a dependency.
+function _erfc_approx(x::Real)
+    z = abs(Float64(x))
+    t = 1 / (1 + 0.5 * z)
+    ans = t * exp(-z * z - 1.26551223 + t * (1.00002368 + t * (0.37409196 +
+          t * (0.09678418 + t * (-0.18628806 + t * (0.27886807 + t * (-1.13520398 +
+          t * (1.48851587 + t * (-0.82215223 + t * 0.17087277)))))))))
+    return x >= 0 ? ans : 2 - ans
+end
+
+# Upper tail P(chi2_d > x) by the regularized upper incomplete gamma
+# (series for x < d + 1, continued fraction otherwise; Numerical Recipes).
+function _chi2_sf_series(x::Real, d::Integer)
+    a = d / 2; xx = x / 2
+    if xx < a + 1
+        ap = a; s = 1 / a; del = s
+        for _ in 1:1000
+            ap += 1; del *= xx / ap; s += del
+            abs(del) < abs(s) * 1e-15 && break
+        end
+        return 1 - s * exp(-xx + a * log(xx) - lgamma(a))
+    end
+    b = xx + 1 - a; c = 1 / 1e-300; dd = 1 / b; h = dd
+    for i in 1:1000
+        an = -i * (i - a)
+        b += 2
+        dd = an * dd + b; abs(dd) < 1e-300 && (dd = 1e-300)
+        c = b + an / c; abs(c) < 1e-300 && (c = 1e-300)
+        dd = 1 / dd
+        del = dd * c; h *= del
+        abs(del - 1) < 1e-15 && break
+    end
+    return exp(-xx + a * log(xx) - lgamma(a)) * h
+end
+
+# Survival function of the 50:50 mixture of chi2_0 and chi2_d: for LRT > 0,
+# 2^-d * P(chi2_d > LRT); chi2_1 survival is erfc(sqrt(x/2)), chi2_2 is exp(-x/2).
+function _mixture_boundary_pvalue(lrt::Real, d::Integer)
+    lrt <= 0 && return 1.0
+    d == 1 && return 0.5 * _erfc_approx(sqrt(lrt / 2))
+    d == 2 && return 0.25 * exp(-lrt / 2)
+    return _chi2_sf_series(lrt, d) / 2.0^d
+end
+
+function _boundary_report_multi_effect(y, X, effects, fit::NamedTuple; iterations::Integer = 100)
+    K = length(effects)
+    (K >= 2 && fit.converged === true) || return fit
+    _fit_non_identifiable(fit) && return fit
+    fit.status == "boundary" || return fit
+    b = fit.boundary
+    (b isa AbstractVector && length(b) == K && !any(ismissing, b)) || return fit
+    # Components at zero: #524's share flag, or a component pinned at a
+    # numerical zero (sigmas[k] <= eps^(3/4) sigma_e2, the #524 pin threshold).
+    onb = [bi === true || sig_k <= eps(Float64)^(3/4) * fit.variance_components.sigma_e2
+           for (bi, sig_k) in zip(b, fit.variance_components.sigmas)]
+    any(onb) || return fit
+    keep = findall(.!onb)
+    sig = Float64.(collect(fit.variance_components.sigmas))
+    se2 = Float64(fit.variance_components.sigma_e2)
+    # Face: boundary components held at exactly 0 (dropped from the model).
+    face_sig = copy(sig); face_sig[onb] .= 0.0
+    l_face = Float64(fit.loglik)
+    if !isempty(keep)
+        l_face = Float64(first(_multi_reml_loglik!(
+            _multi_reml_workspace(y, X, [effects[i] for i in keep]), sig[keep], se2)))
+    end
+    # Unconstrained reference: the same optimiser started inside the parameter
+    # space, so a component that is truly positive can leave the bound.
+    Vp = sum(sig) + se2
+    interior = copy(sig)
+    for k in findall(onb)
+        interior[k] = max(sig[k], 0.1 * Vp / (K + 1))
+    end
+    l_unc = Float64(fit.loglik)
+    try
+        fu = fit_sparse_multi_effect_aireml(y, X, effects; initial = [interior; se2],
+                                            iterations = max(iterations, 100),
+                                            boundary_report = false)
+        l_unc = max(l_unc, Float64(fu.loglik))
+    catch err
+        err isa InterruptException && rethrow()
+    end
+    lrt = max(2 * (l_unc - l_face), 0.0)
+    d = count(onb)
+    # Free-component SEs from the AI information on the face.
+    se = fill(NaN, K); se_e = NaN
+    if !isempty(keep)
+        try
+            ws = _multi_reml_workspace(y, X, [effects[i] for i in keep])
+            info = _multi_reml_ai_information!(ws, sig[keep], se2)
+            cov = inv(Symmetric(Matrix(info)))
+            for (j, i) in enumerate(keep)
+                se[i] = cov[j, j] > 0 ? sqrt(cov[j, j]) : NaN
+            end
+            se_e = cov[end, end] > 0 ? sqrt(cov[end, end]) : NaN
+        catch err
+            err isa InterruptException && rethrow()
+        end
+    end
+    return merge(fit, (
+        status = "boundary",
+        standard_errors = (sigmas = se, sigma_e2 = se_e),
+        boundary_lrt = (statistic = lrt, pvalue = _mixture_boundary_pvalue(lrt, d),
+                        df = :mixture_0_1, n_boundary = d,
+                        loglik_unconstrained = l_unc, loglik_face = l_face),
+    ))
+end
+
+# --- #412 (closed) SE / CI handling folded into the #426 boundary work ---
+#
+# * converged = false: keep the point estimate, SE = NaN, no Wald CI.
+# * boundary (h² at 0 or 1): one-sided profile CI. At h² = 1 the interval is
+#   [L, 1]; at h² = 0 it is [0, U]. The profile likelihood-ratio statistic for a
+#   variance component on the boundary follows the 50:50 chi2_0/chi2_1 mixture,
+#   so the level-`level` cutoff is the chi2_1 quantile at `level` (2.7055 at 95%),
+#   i.e. the (2 level - 1) two-sided normal quantile squared.
+const _BOUNDARY_H2_TOL = 1e-6
+
+function _univariate_boundary_side(fit::AnimalModelFit)
+    vc = fit.variance_components
+    tot = vc.sigma_a2 + vc.sigma_e2
+    (isfinite(tot) && tot > 0) || return :none
+    vc.sigma_e2 / tot <= _BOUNDARY_H2_TOL && return :upper
+    vc.sigma_a2 / tot <= _BOUNDARY_H2_TOL && return :lower
+    return :none
+end
+
+function _heritability_interval_boundary_profile(fit::AnimalModelFit; level::Real)
+    side = _univariate_boundary_side(fit)
+    h2 = heritability(fit)
+    ctx = _profile_reml_context(fit.spec)
+    llmax = fit.likelihood.loglik
+    z = _standard_normal_quantile(level)          # mixture cutoff
+    q = z * z
+    target = _memoized_profile_target(h -> 2 * (llmax - _profile_reml_loglik(ctx, h)) - q)
+    if side === :upper
+        anchor = 1 - 1e-6
+        lower = target(anchor) < 0 ? _profile_root(target, 1e-6, anchor) : anchor
+        return (heritability = h2, lower = lower, upper = 1.0, level = level,
+                lower_clamped = lower <= 1e-6, upper_clamped = true,
+                method = :profile, boundary = true, sided = :one_sided_upper)
+    else
+        anchor = 1e-6
+        upper = target(anchor) < 0 ? _profile_root(target, 1 - 1e-6, anchor) : anchor
+        return (heritability = h2, lower = 0.0, upper = upper, level = level,
+                lower_clamped = true, upper_clamped = upper >= 1 - 1e-6,
+                method = :profile, boundary = true, sided = :one_sided_lower)
+    end
 end
