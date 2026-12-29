@@ -573,7 +573,31 @@ epistatic_relationship(ids, sire, dam; kwargs...) =
 # `Γ` (metafounder self = `Γ[i,i]`, so metafounder inbreeding `F = Γ[i,i] − 1` may be
 # negative) and inject founder relatedness. `Γ` is SUPPLIED, never estimated. At `Γ = 0`
 # the metafounders become classical unrelated, non-inbred founders and `A^Γ` collapses to
-# the standard `A` (the primary correctness anchor). Validation-scale and dense.
+# the standard `A`. The tabular relationship is dense. Inbreeding and the joint
+# precision use the sparse ancestry traversal below.
+
+# R's named group vector and Gamma dimnames can arrive in different orders.
+# Reject ambiguous character keys before building a permutation (e.g. 1 and "1").
+function _metafounder_order(names, expected, what)
+    keys = _name_text.(expected)
+    length(names) == length(keys) && all(!isempty, names) &&
+        allunique(names) && allunique(keys) ||
+        throw(ArgumentError("$what must have one unique, nonempty name per ID"))
+    index = Dict(name => i for (i, name) in enumerate(names))
+    all(haskey(index, key) for key in keys) ||
+        throw(ArgumentError("$what names must match the resolved IDs"))
+    return [index[key] for key in keys]
+end
+
+function _metafounder_groups_by_id(ids, group_of)
+    if group_of isa HSNamed
+        order = _metafounder_order(group_of.names, ids, "group_of")
+        return group_of.values[order]
+    end
+    group_of isa Union{AbstractVector,Tuple} ||
+        throw(ArgumentError("group_of must be a vector with one group per animal"))
+    return group_of
+end
 
 # Resolve the metafounder assignment into combined parent-index arrays over the augmented
 # index `[metafounders 1..m; animals m+1..m+n]`. `group_of` is aligned to `pedigree.ids`
@@ -584,10 +608,11 @@ epistatic_relationship(ids, sire, dam; kwargs...) =
 # animal (a leftover unknown without a group label is a hard error, not a silent fallback).
 function _metafounder_combined_indices(pedigree::Pedigree, group_of)
     n = length(pedigree)
+    group_of = _metafounder_groups_by_id(pedigree.ids, group_of)
     length(group_of) == n ||
         throw(ArgumentError("group_of must have one entry per pedigree individual"))
     label_to_col = Dict{Any,Int}()
-    group_labels = Vector{Any}()
+    group_labels = Vector{eltype(group_of)}()
     needs = [pedigree.sire[i] == 0 || pedigree.dam[i] == 0 for i in 1:n]
     for i in 1:n
         needs[i] || continue
@@ -611,17 +636,39 @@ function _metafounder_combined_indices(pedigree::Pedigree, group_of)
     return sire_c, dam_c, m, group_labels
 end
 
+function _ordered_gamma(Gamma, labels, gamma_labels = nothing)
+    if gamma_labels !== nothing
+        gamma_labels isa AbstractVector && !any(ismissing, gamma_labels) ||
+            throw(ArgumentError("gamma_labels must be a vector of group names"))
+        gamma_labels = _name_text.(gamma_labels)
+    end
+    if Gamma isa HSMatrix && !(isnothing(Gamma.rownames) && isnothing(Gamma.colnames))
+        Gamma.rownames == Gamma.colnames ||
+            throw(ArgumentError("Gamma row and column names must match"))
+        isnothing(gamma_labels) || gamma_labels == Gamma.rownames ||
+            throw(ArgumentError("gamma_labels must agree with the names on Gamma"))
+        gamma_labels = Gamma.rownames
+    end
+    isnothing(gamma_labels) && return Gamma
+    size(Gamma) == (length(labels), length(labels)) ||
+        throw(ArgumentError("Gamma must have one row and column per group"))
+    order = _metafounder_order(gamma_labels, labels, "Gamma")
+    return Gamma[order, order]
+end
+
 # Validate the supplied metafounder covariance. `require_pd` for the inverse path (needs
 # `Γ⁻¹`); PSD for the relationship path. Returns the symmetrized `Symmetric` view.
 function _validate_gamma(Gamma::AbstractMatrix, m::Int; require_pd::Bool)
     size(Gamma, 1) == m && size(Gamma, 2) == m ||
         throw(ArgumentError("Gamma must be $(m)×$(m) (one row/column per resolved metafounder group); got $(size(Gamma))"))
+    all(x -> x isa Real && isfinite(x), Gamma) ||
+        throw(ArgumentError("Gamma must contain only finite real values"))
     G = Matrix{Float64}(Gamma)
     all(isfinite, G) || throw(ArgumentError("Gamma must contain only finite values"))
     scale = max(1.0, maximum(abs, G; init = 1.0))
     maximum(abs.(G .- transpose(G)); init = 0.0) <= 1e-10 * scale ||
         throw(ArgumentError("Gamma must be symmetric"))
-    Gsym = Symmetric(0.5 .* (G .+ transpose(G)))
+    Gsym = Symmetric(0.5 .* G .+ 0.5 .* transpose(G))
     if m >= 1
         evmin = eigmin(Gsym)
         if require_pd
@@ -672,12 +719,14 @@ covariance `Γ` and a metafounder assignment `group_of`. `group_of` is aligned t
 metafounder-group label of animal `i`'s unknown parent slot(s) (both unknown parents of
 an animal share one group this slice); entries for animals with both parents known are
 ignored. Distinct labels resolve to `Γ`'s rows `1..m` in stable first-appearance
-order in the normalized `pedigree.ids`.
+order in the normalized `pedigree.ids`. An `HSNamed` group vector is matched by
+animal ID. An `HSMatrix` with matching row and column names is reordered by
+group label before use. Both sets of names must be unique and complete.
 
 In the raw-array overload, `group_of` is supplied in the same original row
 order as `ids`; the method carries it through the pedigree's topological sort.
-Supply `Γ` in the group order after this sort, which can differ from the first
-group appearance in the caller's original rows; `Γ` is not itself reordered.
+Supply an unnamed `Γ` in the group order after this sort, which can differ from
+the first group appearance in the caller's original rows.
 
 `A^Γ` is the existing tabular recursion with the leading `Γ` block seeded: a metafounder's
 self-relationship is `Γ[i,i]` (so its inbreeding `F = Γ[i,i] − 1`, which is NEGATIVE for
@@ -697,8 +746,8 @@ function metafounder_relationship(pedigree::Pedigree, group_of, Gamma::AbstractM
     n = length(pedigree)
     n <= max_relationship_cache ||
         throw(ArgumentError("metafounder_relationship uses a bounded relationship cache; got $(n) rows and max_relationship_cache = $(max_relationship_cache)"))
-    sire_c, dam_c, m, _ = _metafounder_combined_indices(pedigree, group_of)
-    Gsym = _validate_gamma(Gamma, m; require_pd = false)
+    sire_c, dam_c, m, labels = _metafounder_combined_indices(pedigree, group_of)
+    Gsym = _validate_gamma(_ordered_gamma(Gamma, labels), m; require_pd = false)
     A = _metafounder_combined_A(m, Matrix(Gsym), sire_c, dam_c)
     return A[(m + 1):(m + n), (m + 1):(m + n)]
 end
@@ -707,7 +756,7 @@ function _normalize_metafounder_pedigree(ids, sire, dam, group_of;
                                          missing_values = DEFAULT_UNKNOWN_PARENT_VALUES,
                                          allow_selfing::Bool = false)
     ids_vec = collect(ids)
-    groups = collect(group_of)
+    groups = collect(_metafounder_groups_by_id(ids_vec, group_of))
     length(groups) == length(ids_vec) ||
         throw(ArgumentError("group_of must have one entry per pedigree individual"))
     pedigree = normalize_pedigree(ids_vec, sire, dam;
@@ -768,8 +817,10 @@ coefficients in normalized `pedigree.ids` order.
 """
 function metafounder_inbreeding(pedigree::Pedigree, group_of, Gamma::AbstractMatrix;
                                 max_relationship_cache::Integer = 10_000)
-    A = metafounder_relationship(pedigree, group_of, Gamma; max_relationship_cache = max_relationship_cache)
-    return [A[i, i] - 1.0 for i in 1:length(pedigree)]
+    parts = _metafounder_components(pedigree, group_of, Gamma, max_relationship_cache;
+                                     require_pd = false)
+    m = length(parts.labels)
+    return parts.diagonal[(m + 1):end] .- 1.0
 end
 
 function metafounder_inbreeding(ids, sire, dam, group_of, Gamma::AbstractMatrix;
@@ -802,38 +853,89 @@ The leading `m` rows/columns are the metafounder solutions; the animal block of
 this combined inverse is **not**
 `inv(A^Γ_animals)` (see [`metafounder_relationship_inverse`](@ref)). `A_combined · this ≈
 I` is the round-trip correctness anchor. Returned as a `SparseMatrixCSC{Float64,Int}`,
-mirroring [`pedigree_inverse`](@ref). EXPERIMENTAL, validation-scale (still forms the dense
-`A^Γ` to get `d_k`, bounded by `max_relationship_cache`); not wired into `henderson_mme`
-this slice (the extra metafounder levels need the R bridge contract). The separate
+mirroring [`pedigree_inverse`](@ref). The animal diagonal comes from an ancestry
+traversal. Only the group covariance block is dense. The existing animal count
+limit `max_relationship_cache` still applies. `HSquared.fit_metafounder` uses
+this precision for a joint supplied-variance solve. The separate
 animal-only [`metafounder_animal_model`](@ref) uses the descriptive animal-block inverse;
 it does not solve the combined metafounder-effect system. For the raw-array overload,
 `group_of` follows the original `ids` order and is reordered with the pedigree. `Γ` supplied.
 """
 function metafounder_inverse(pedigree::Pedigree, group_of, Gamma::AbstractMatrix;
                              max_relationship_cache::Integer = 10_000)
-    n = length(pedigree)
-    n <= max_relationship_cache ||
-        throw(ArgumentError("metafounder_inverse uses a bounded relationship cache; got $(n) rows and max_relationship_cache = $(max_relationship_cache)"))
-    sire_c, dam_c, m, _ = _metafounder_combined_indices(pedigree, group_of)
-    Gsym = _validate_gamma(Gamma, m; require_pd = true)
-    A = _metafounder_combined_A(m, Matrix(Gsym), sire_c, dam_c)
-    N = m + n
-    F = [A[x, x] - 1.0 for x in 1:N]
+    parts = _metafounder_components(pedigree, group_of, Gamma, max_relationship_cache;
+                                     require_pd = true)
+    return _metafounder_precision(parts)
+end
+
+# A = T * blockdiag(Gamma, D) * T'. Accumulate one row of T over
+# ancestors, youngest first, as in _meuwissen_luo_inbreeding. The leading
+# groups are correlated, so their contribution is w'Gamma*w, including
+# off-diagonal terms. Keep track of only the groups reached by this row.
+function _metafounder_components(pedigree, group_of, Gamma, limit; require_pd, gamma_labels = nothing)
+    length(pedigree) <= limit ||
+        throw(ArgumentError("metafounder pedigree exceeds max_relationship_cache = $limit"))
+    sire, dam, m, labels = _metafounder_combined_indices(pedigree, group_of)
+    G = _validate_gamma(_ordered_gamma(Gamma, labels, gamma_labels), m; require_pd)
+    N = length(sire)
+    diagonal = zeros(N)
+    diagonal[1:m] .= diag(G)
+    D = zeros(N)
+    weights = zeros(N)
+    heap = Int[]
+    groups = Int[]
+    for k in (m + 1):N
+        s, d = sire[k], dam[k]
+        D[k] = 1.0 - 0.25 * (diagonal[s] + diagonal[d])
+        D[k] > 0 || throw(ArgumentError("non-positive Mendelian sampling variance at animal row $(k - m)"))
+        if s == d  # Both parents from one group, or an explicit self.
+            diagonal[k] = 1.0 + 0.5 * diagonal[s]
+            continue
+        end
+        weights[k] = 1.0
+        _ml_heappush!(heap, k)
+        v = 0.0
+        while !isempty(heap)
+            j = _ml_heappop_max!(heap)
+            w = weights[j]
+            weights[j] = 0.0
+            v += w * w * D[j]
+            half = 0.5 * w
+            iszero(half) && continue  # Zero is also the unvisited sentinel.
+            for parent in (sire[j], dam[j])
+                if iszero(weights[parent])
+                    parent <= m ? push!(groups, parent) : _ml_heappush!(heap, parent)
+                end
+                weights[parent] += half
+            end
+        end
+        for g in groups, h in groups
+            v += weights[g] * G[g, h] * weights[h]
+        end
+        diagonal[k] = v
+        for g in groups
+            weights[g] = 0.0
+        end
+        empty!(groups)
+    end
+    return (; sire, dam, labels, G, diagonal, D)
+end
+
+function _metafounder_precision(parts)
+    m = length(parts.labels)
+    N = length(parts.sire)
 
     rows = Int[]
     cols = Int[]
     vals = Float64[]
-    Ginv = inv(Gsym)
+    Ginv = inv(parts.G)
     for j in 1:m, i in 1:m
         push!(rows, i); push!(cols, j); push!(vals, Ginv[i, j])
     end
     for k in (m + 1):N
-        s = sire_c[k]
-        d = dam_c[k]
-        variance = _mendelian_sampling_variance(s, d, F)   # s,d ≥ 1 ⇒ both-known branch
-        variance > 0 ||
-            throw(ArgumentError("non-positive Mendelian sampling variance for $(_repr(pedigree.ids[k - m]))"))
-        scale = inv(variance)
+        s = parts.sire[k]
+        d = parts.dam[k]
+        scale = inv(parts.D[k])
         entries = ((k, 1.0), (s, -0.5), (d, -0.5))
         for (row, row_weight) in entries
             for (col, col_weight) in entries
@@ -852,6 +954,8 @@ function metafounder_inverse(ids, sire, dam, group_of, Gamma::AbstractMatrix;
         allow_selfing = allow_selfing)
     return metafounder_inverse(pedigree, groups, Gamma; kwargs...)
 end
+
+include("metafounder_mme.jl")
 
 function _parent_index(parent, id_to_index::Dict{Any,Int}, missing_values, role::Symbol, child_id)
     _is_unknown_parent(parent, missing_values) && return 0
