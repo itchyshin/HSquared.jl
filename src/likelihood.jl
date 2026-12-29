@@ -3075,12 +3075,17 @@ function multi_effect_variance_component_standard_errors(
     information = :observed,
 )
     K = length(effects)
+    _validate_uncertainty_fd_step(fd_step)
+    _uncertainty_component_steps(vcat(Float64.(collect(sigmas)), Float64(sigma_e2)), fd_step)
+    ridge = _flat_ridge_nan_components_sparse(effects, length(y))
+    if ridge !== nothing
+        return _nan_loaded_vc_se((sigmas = fill(NaN, K), sigma_e2 = NaN), ridge)
+    end
     cov = multi_effect_variance_component_covariance(
         y, X, effects, sigmas, sigma_e2; fd_step = fd_step,
         information = information,
     )
-    se = _vc_se_from_cov(cov, K)
-    return _nan_loaded_vc_se(se, _flat_ridge_nan_components_sparse(effects, length(y)))
+    return _vc_se_from_cov(cov, K)
 end
 
 # --- derivations from an already-computed variance-component covariance ---
@@ -3284,6 +3289,25 @@ function multi_effect_uncertainty(
     fd_step = _validate_uncertainty_fd_step(fd_step)
     theta = _uncertainty_variance_vector(sigmas, sigma_e2, K)
 
+    # flat ridge (#416) checked first: at a ridge estimate the information can be
+    # non-positive-definite or a component can sit at a boundary, and the
+    # covariance then throws. The ridge answer is NaN SEs, not that refusal.
+    # Argument checks (fd_step, component steps) still run first.
+    _uncertainty_component_steps(theta, fd_step)
+    ridge = _flat_ridge_nan_components_sparse(effects, length(y))
+    if ridge !== nothing
+        total0 = sum(theta)
+        ratio0 = sum(theta[i] for i in idx) / total0
+        nanK = fill(NaN, K + 1)
+        return (
+            covariance = fill(NaN, K + 1, K + 1),
+            variance_component_se = _nan_loaded_vc_se((sigmas = nanK[1:K], sigma_e2 = NaN), ridge),
+            ratio_se = nanK[1:K],
+            sum_ratio_interval = (estimate = ratio0, lower = NaN, upper = NaN, se = NaN,
+                                  lower_clamped = false, upper_clamped = false, boundary = true),
+            level = level,
+        )
+    end
     cov = multi_effect_variance_component_covariance(
         y, X, effects, sigmas, sigma_e2; fd_step = fd_step, information = information,
     )
