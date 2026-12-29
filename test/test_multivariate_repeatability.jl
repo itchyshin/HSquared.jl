@@ -284,3 +284,5 @@ end
           abs(absorbed.genetic_covariance[1, 1] - G0[1, 1])
     println("PE_AWARE_NOT_ABSORBED")
 end
+
+include("test_w71_multivariate_repeatability_payload.jl")
