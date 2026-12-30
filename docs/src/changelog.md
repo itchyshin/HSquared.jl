@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Fixed #5 and #8: pedigree formula factor coding applies R-style reference levels,
+  relabelling, exclusions and ordered contrasts so dense REML and low-level ML designs
+  match R.
+
 - New, experimental and opt-in: the Arc 1 functions. `select_fa_rank()` compares no shared genetic
   factor with one shared genetic factor for four traits; you must name its `optimizer_policy`,
   `"arc1_v1"` or `"arc1_v2"`. `arc1_profile_repeatability()` and
