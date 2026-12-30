@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.10.0 (experimental)
 
 - New, experimental and opt-in: the Arc 1 functions. `select_fa_rank()` compares no shared genetic
   factor with one shared genetic factor for four traits; you must name its `optimizer_policy`,
@@ -89,7 +89,7 @@
   variance to the scan). Plain `method = "single"` reads neither variance, so it works on such a fit
   and gives the same scan as the animal-only fit. Fits with only `animal` and `residual` are unchanged.
 
-- New, experimental: `hsquared()` fits models from R's formula spelling,
+- New, experimental (#514): `hsquared()` fits models from R's formula spelling,
   `hsquared(@hs(y ~ sex + animal(1 | id, pedigree = ped)), dat)`, with R's result
   functions, `hs_control()` and `gwas()`. It covers the model types the R package
   can fit. The answers were compared with saved answers from R, which runs most of
@@ -97,6 +97,40 @@
   statistics. See [Coming from R](coming-from-r.md) for the differences. No model
   changes status and `public_covered_count` stays 7. `hsquared()` used to throw
   `Phase0NotImplementedError`. `StatsAPI` and `Tables` are new dependencies.
+  Compared with the v0.9.0 export list, this interface newly exports the formula
+  helpers `HSFormula`, `HSFactor`, `HSMatrix`, `HSModelSpec`, `HSPayload`,
+  `HSPedigreeSpec`, `HSSpecList`, `HSquaredError`, `HSDataSummary`, `@hs`,
+  `@hs_str`, `build_model_spec`, `model_spec`, `build_payload` and `hs_data`;
+  the formula terms `animal`, `group`, `rr`, `metafounder`,
+  `unknown_parent_group` and `inbreeding`; the plot and GWAS names `autoplot`,
+  `autoplot_data`, `plot_data`, `HSGwas`, `gwas`, `lod_scores` and
+  `gwas_plot_data`; and the table and fit names `HSTable`, `HSNamed`, `HSList`,
+  `HSquaredFit`, `HSquaredFitSummary`, `r_format`, `print_table`, `AIC`, `BIC`,
+  `logLik`, `loglikelihood`, `aic`, `bic`, `dof`, `nobs`, `coef`, `fitted`,
+  `residuals`, `predict`, `confint`, `vcov`, `fixef`, `ranef`, `profile`,
+  `anova`, `G_matrix`, `R_matrix`, `genetic_covariance`, `residual_covariance`,
+  `residual_correlation`, `gamma_matrix`, `metafounder_groups`,
+  `metafounder_effects`, `specific_variance`, `latent_breeding_values`,
+  `eigen_G`, `repeatability`, `permanent_effects`, `common_env_effects`,
+  `maternal_effects`, `common_env_proportion`, `maternal_proportion`,
+  `common_env_proportion_interval`, `maternal_proportion_interval`,
+  `covariance_standard_errors`, `rr_covariance`, `random_coefficients`,
+  `direct_heritability`, `direct_variance`, `partner_variance`,
+  `direct_maternal_covariance`, `total_heritability`, `rr_correlation`,
+  `hs_control` and `HSFitControl`. The same comparison also newly exports
+  `multi_effect_variance_component_covariance`,
+  `multi_effect_variance_component_standard_errors`,
+  `multi_effect_ratio_standard_errors`, `multi_effect_uncertainty` and
+  `multi_effect_sum_ratio_interval`. Other names exported since v0.9.0 are
+  recorded in the neighbouring entries: `comparable_loglik`,
+  `LOGLIK_CONVENTION_FULL`, `LOGLIK_CONVENTION_OMIT_2PI` and
+  `reml_full_constant_offset`; `fit_multivariate_repeatability_reml` and
+  `multivariate_repeatability_result_payload`; `select_fa_rank`,
+  `arc1_profile_repeatability`, `arc1_confint` and `arc1_bootstrap`;
+  `fit_gllvm_laplace_reml`, `GeneticGLLVMFit` and
+  `genetic_gllvm_result_payload`; and `variance_component_uncertainty`.
+  `fit_payload` and `resolve_target` are also newly exported since v0.9.0.
+  No export present at v0.9.0 was removed.
 
 - Changed: `formula_status()` marks the terms a formula can fit as `parsed`, and
   spells the maternal term `maternal_genetic(1 | dam)`, the form that is accepted.
@@ -191,9 +225,85 @@
   that passes the check, and bootstrap refits that fail it count as not
   converged.
 
+- New #389: exported log-likelihood convention API. `comparable_loglik(fit)`
+  returns `fit.loglik` on the package-wide full-constant REML scale.
+  `LOGLIK_CONVENTION_FULL` (`:reml_full_constant`) and
+  `LOGLIK_CONVENTION_OMIT_2PI` (`:reml_omit_2pi`) name the two conventions.
+  `reml_full_constant_offset(n, p)` is the additive `−½(n−p)log(2π)` term that
+  converts an omit-2π value onto the full-constant scale. Dense multi-effect,
+  two-effect and repeatability fits omit that constant; sparse routes and
+  `gaussian_loglik` already include it. Absolute dense `loglik` values are
+  unchanged. Use `comparable_loglik`, not raw `loglik`, when AIC, BIC or a
+  likelihood-ratio test spans those routes. Experimental; no covered flip.
+
+- New #398: experimental `fit_multivariate_repeatability_reml` estimates
+  unstructured `G0`, `P0` and `R0` for a multi-trait animal model with an iid
+  permanent-environment effect, so animal-only REML cannot absorb `V_PE` into
+  `G0`. `multivariate_repeatability_result_payload` exposes component names and
+  dimensions, permanent-environment-aware heritability and repeatability, and
+  permanent-environment BLUPs. Dense, validation-scale, REML-only. The `t = 1`
+  case reduces to `fit_repeatability_reml`; `P0 = 0` recovers the animal-only
+  multivariate log-likelihood. No covered flip; `public_covered_count` stays 7.
+
+- Changed #449: when a variance share is at or below `1e-6`, the two-variance
+  REML search now refits once from `(v/2, v/2)`. A fit that hits the boundary
+  takes about twice as long, and `fit.iterations` is the sum of both runs.
+
+- Changed #451: the legacy 11-field `nongaussian_result_payload` now reports
+  `converged = false` when the fit sits on the search boundary
+  (`fit.converged && !fit.boundary`). The field list is unchanged. A boundary
+  fit was previously reported as converged to the R bridge because that payload
+  has no boundary flag.
+
+- Changed #453: `fit_gblup_reml` now uses a spectral REML solver by default
+  when `Z = I` and `target = :ai_reml`. After one eigen-decomposition of
+  `Ginv`, each evaluation depends only on the eigenvalues. Pass
+  `solver = :dense_ai_reml` to keep the previous dense AI-REML route. The dense
+  route is still used when the model is ineligible, the spectrum is unusable,
+  the profile fails, or the optimum sits on or next to a variance boundary.
+  The single-step wrappers keep the dense route. Experimental; no capability
+  change.
+
+- Changed #465 and #482: standard errors and intervals that invert a singular
+  average-information matrix now refuse with `ArgumentError` instead of
+  returning a meaningless number. On a founders-only pedigree (`A = I`, one
+  record per animal) `fit_ai_reml` now returns `converged = false` and
+  `optimizer_status = "unidentified_ridge"`. `heritability`,
+  `heritability_standard_error` and `heritability_interval` return `NaN`; the
+  interval also carries a `reason`. Variance components keep the iterate,
+  because `Va + Ve` remains identified. Replicated records with `A = I` are
+  not flagged.
+
+- New #494: opt-in `skip_pev_reliability = false` on `result_payload` and on
+  the `:animal` path of `result_payload_v2`. The default is unchanged. When
+  `true`, prediction-error variance and reliability are not computed and those
+  two fields are absent from the payload. The fit itself is unchanged, and
+  `prediction_error_variance(fit)` and `reliability(fit)` remain callable.
+
+- New #500: `information = :ai | :observed` on `variance_component_covariance`,
+  `variance_component_standard_errors`, `heritability_standard_error`, delta
+  `heritability_interval`, `variance_component_uncertainty`, and the
+  `multi_effect_*` standard-error functions. Julia defaults are unchanged:
+  the univariate animal model stays `:ai`, and the K-effect routes stay
+  `:observed`. These standard errors remain asymptotic and are not
+  coverage-calibrated.
+
+- Changed #506, #507 and #515: which AI-REML and sparse REML fits are reported
+  as converged. #506: `fit_ai_reml` uses a Newton-decrement stationarity check,
+  so an interior optimum is no longer start-dependent when the REML score
+  carries roundoff above the per-df tolerance; boundary behaviour is unchanged.
+  #507: `fit_sparse_reml` and `fit_variance_components` can now certify a
+  residual-boundary optimum that previously hit the iteration cap with
+  `converged = false`, but only if the interior stationarity check passes and
+  raising the boundary variance to the `1e-6` share does not improve the
+  objective. Genuine non-convergence stays `false`. Estimates are unchanged.
+  #515: the same two-variance check now also rejects a fit that the optimiser
+  called converged while stuck on the wrong boundary. Interior fits are
+  unaffected.
+
 None of the entries below change any capability status, row count, or
 package version. `public_covered_count` stays **7**, and no entry below touches
-`Project.toml`. The package version is `0.9.0`; its released section is recorded
+`Project.toml`. The package version is `0.10.0`; its released section is recorded
 below.
 
 - Part of #408: new `variance_component_uncertainty(fit; level = 0.95)` returns the
