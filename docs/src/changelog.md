@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Fixed #53 and #6: joint metafounder-group and animal predictions at supplied
+  variances match IDs before forming the sparse inverse and retain correlations between
+  groups.
+
 - New, experimental and opt-in: the Arc 1 functions. `select_fa_rank()` compares no shared genetic
   factor with one shared genetic factor for four traits; you must name its `optimizer_policy`,
   `"arc1_v1"` or `"arc1_v2"`. `arc1_profile_repeatability()` and
