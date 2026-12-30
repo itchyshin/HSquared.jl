@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Fixed #51 and #5: matrix-free Gaussian REML deflates fixed effects with sparse
+  QR before PCG and restores coefficients and the REML determinant in the original
+  units when scaling or a large fitted trend would otherwise fail. Trace probes and
+  stochastic likelihoods use the random-effect Schur complement; individual seeded
+  likelihood estimates can change.
+
 - New, experimental and opt-in: the Arc 1 functions. `select_fa_rank()` compares no shared genetic
   factor with one shared genetic factor for four traits; you must name its `optimizer_policy`,
   `"arc1_v1"` or `"arc1_v2"`. `arc1_profile_repeatability()` and
