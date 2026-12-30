@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Fixed #6 and #49: payload-v2 multivariate repeatability replay forwards `G0`,
+  `P0`, `R0`, the iteration limit and dense allocation cap; missing trait cells stay
+  out of the REML likelihood and results carry trait labels with order checks on
+  both prediction blocks.
+
 - New, experimental and opt-in: the Arc 1 functions. `select_fa_rank()` compares no shared genetic
   factor with one shared genetic factor for four traits; you must name its `optimizer_policy`,
   `"arc1_v1"` or `"arc1_v2"`. `arc1_profile_repeatability()` and
