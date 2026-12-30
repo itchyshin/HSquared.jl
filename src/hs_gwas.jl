@@ -825,7 +825,8 @@ or at `2p` when `allele_frequencies` are given. Returns a NamedTuple of columns 
 centered_marker_variance, contribution, proportion`. Not a scan p-value or a causal decomposition.
 """
 function snp_blup_variance_explained(effects, markers::AbstractMatrix; marker_labels = nothing,
-                                     colnames = nothing, allele_frequencies = nothing)
+                                     colnames = markers isa HSMatrix ? markers.colnames : nothing,
+                                     allele_frequencies = nothing)
     eff = Float64[ismissing(v) ? NaN : Float64(v) for v in effects]
     (size(markers, 2) == length(eff)) || _gwas_stop(
         "Internal bridge error: marker effects and marker matrix columns are not aligned.")
@@ -833,7 +834,7 @@ function snp_blup_variance_explained(effects, markers::AbstractMatrix; marker_la
         _gwas_stop("Internal bridge error: marker matrix is empty.")
     (all(isfinite, eff) && all(v -> !ismissing(v) && isfinite(v), markers)) || _gwas_stop(
         "Internal bridge error: marker variance explained requires finite marker effects and marker dosages.")
-    M = Matrix{Float64}(markers)
+    M = convert(Matrix{Float64}, markers)
     af = nothing
     if allele_frequencies !== nothing
         af = Float64[ismissing(v) ? NaN : Float64(v) for v in allele_frequencies]
