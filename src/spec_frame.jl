@@ -33,8 +33,13 @@ end
     HSFactor(values; levels = nothing, ordered = false)
 
 An R factor: `values` are labels (or `missing`); `levels` gives the level order
-(default: sorted unique labels). `ordered = true` gives an R ordered factor,
-coded with polynomial contrasts.
+(default: unique labels sorted with a fixed English-style collation—punctuation,
+then digits, then letters; accents and case break ties—not Julia's default string
+order). That default matches R's `factor()` when R uses a UTF-8 `LC_COLLATE` with
+the same rules (for example `en_US.UTF-8` or `C.UTF-8`), but not the `C` locale;
+the first level is the treatment reference. Pass `levels` explicitly when you need
+a fixed order. `ordered = true` gives an R ordered factor, coded with polynomial
+contrasts.
 
 ```julia
 HSFactor(["lo", "hi", "mid"]; levels = ["lo", "mid", "hi"], ordered = true)
