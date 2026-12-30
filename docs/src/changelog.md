@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.10.0 (experimental)
+## 0.9.1 (experimental)
 
 - New, experimental and opt-in: the Arc 1 functions. `select_fa_rank()` compares no shared genetic
   factor with one shared genetic factor for four traits; you must name its `optimizer_policy`,
@@ -303,7 +303,7 @@
 
 None of the entries below change any capability status, row count, or
 package version. `public_covered_count` stays **7**, and no entry below touches
-`Project.toml`. The package version is `0.10.0`; its released section is recorded
+`Project.toml`. The package version is `0.9.1`; its released section is recorded
 below.
 
 - Part of #408: new `variance_component_uncertainty(fit; level = 0.95)` returns the
