@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Fixed #44 and #49: experimental `:nbinom` Laplace REML stabilizes log
+  probability, score and observed curvature near the Poisson limit and at extreme
+  log means; an interior estimate must beat the upper size bound at the same
+  genetic variance before convergence is reported.
+
 - New, experimental and opt-in: the Arc 1 functions. `select_fa_rank()` compares no shared genetic
   factor with one shared genetic factor for four traits; you must name its `optimizer_policy`,
   `"arc1_v1"` or `"arc1_v2"`. `arc1_profile_repeatability()` and
