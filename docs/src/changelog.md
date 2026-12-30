@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Fixed #6 and #49: SNP-BLUP and genomic REML align labelled genotype and incidence
+  matrices by key, reject records without exactly one animal, preserve marker names
+  and apply the same variance shares on both SNP-BLUP paths.
+
 - New, experimental and opt-in: the Arc 1 functions. `select_fa_rank()` compares no shared genetic
   factor with one shared genetic factor for four traits; you must name its `optimizer_policy`,
   `"arc1_v1"` or `"arc1_v2"`. `arc1_profile_repeatability()` and
