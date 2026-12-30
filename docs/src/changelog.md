@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Added #263, experimental: `HSquared.meta_V` and `HSquared.fit_meta` fit ML and REML
+  meta-regression with known sampling variances or covariances, including related
+  studies and sparse precisions; compare zero heterogeneity with interior peaks and
+  report coefficient intervals, τ², I², QE and group predictions.
+
 - New, experimental and opt-in: the Arc 1 functions. `select_fa_rank()` compares no shared genetic
   factor with one shared genetic factor for four traits; you must name its `optimizer_policy`,
   `"arc1_v1"` or `"arc1_v2"`. `arc1_profile_repeatability()` and
