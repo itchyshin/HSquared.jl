@@ -320,3 +320,17 @@ HSquared.structured_genetic_payload
 HSquared.variance_component_interval
 HSquared.gpu_fit_gblup
 ```
+
+## Calibrated likelihood for Gaussian traits
+
+These two experimental matrix functions condition on the supplied model.
+Use `calibrated_confset` for narrow-sense heritability or additive genetic
+variance with one record per animal. Use `calibrated_correlation_set` for
+genetic correlation between two complete traits with a shared design.
+A zero total variance makes heritability undefined. A zero genetic
+variance for either trait makes the genetic correlation undefined.
+
+```@docs
+HSquared.calibrated_confset
+HSquared.calibrated_correlation_set
+```
