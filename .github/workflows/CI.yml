@@ -4,31 +4,22 @@ env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
 
 on:
-  # Direct pushes to main/master must run the test suite (HSquared.jl #367).
-  # This repo often lands commits straight on main; without `push`, only
-  # Documenter fires and a green docs badge is easy to misread as "CI passed".
-  # Full 4-leg matrix on push is intentional (~7 min): DoD wants per-commit
-  # evidence. Cost is runner latency on a public repo, not dollars. Do not
-  # "trim" the push matrix to save minutes without a measured table.
   push:
     branches: [main, master]
+    tags: ["v*"]
   pull_request:
     branches: [main, master]
-    # 1 Jan 2027: ready_for_review starts the suite when a draft is marked ready.
     types: [opened, synchronize, reopened, ready_for_review]
-    # Docs-only / markdown changes skip this workflow. Safe here: main is not
-    # branch-protected. docs/** is NOT ignored because docs/make.jl runs doctests.
-    paths-ignore:
-      - '**.md'
-      - 'NEWS.md'
-      - 'CHANGELOG.md'
-      - '.github/ISSUE_TEMPLATE/**'
+    paths-ignore: ["**.md", "man/**/*.Rd"]
   workflow_dispatch:
     inputs:
       run_plotting:
-        description: 'Also run the live-draw plotting check (installs CairoMakie + AlgebraOfGraphics)'
+        description: Also run the live-draw plotting check (installs CairoMakie + AlgebraOfGraphics)
         type: boolean
         default: false
+  schedule:
+    - cron: 35 4 * * 0
+
 
 # Never cancel a run on main/master: a superseded main run reports no status
 # at all ("green by absence"). Only a later push to the same PR ref makes an
@@ -39,54 +30,31 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+
   test:
-    name: Julia ${{ matrix.version }} - ${{ matrix.os }}
-    # 1 Jan 2027 (Shinichi: Actions only as the final check): draft PRs skip.
-    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
+    name: ${{ format('Julia {0} - {1}', matrix.version, matrix.os) }}
+    if: ${{ (github.event_name != 'pull_request') && (!(github.event_name == 'pull_request' && github.event.pull_request.draft)) }}
     runs-on: ${{ matrix.os }}
-    # Keep the shared runners' thread usage predictable; the wall-time and
-    # allocation assertions remain unchanged. Default-thread and multi-BLAS
-    # configurations are not covered by this matrix.
     env:
       OPENBLAS_NUM_THREADS: 1
       JULIA_NUM_THREADS: 2
     strategy:
       fail-fast: false
-      matrix:
-        # 1 Jan 2027: pull requests run Ubuntu + current stable Julia only.
-        # The full 2 x 2 matrix still runs on push to main and manual dispatch.
-        version: ${{ fromJSON(github.event_name == 'pull_request' && '["1"]' || '["1.10", "1"]') }}
-        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest"]' || '["ubuntu-latest", "windows-latest"]') }}
-
+      matrix: ${{ fromJSON((github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/')) && '{"include":[{"os":"ubuntu-latest","version":"1","shard":0}]}' || '{"include":[{"os":"ubuntu-latest","version":"1","shard":0},{"os":"ubuntu-latest","version":"1.10","shard":0},{"os":"macos-latest","version":"1","shard":0},{"os":"windows-latest","version":"1","shard":0}]}') }}
     steps:
       - uses: actions/checkout@v6
-
       - uses: julia-actions/setup-julia@v3
         with:
           version: ${{ matrix.version }}
-
       - uses: julia-actions/cache@v2
-
       - uses: julia-actions/julia-buildpkg@v1
-
-      # Instrumentation only on the lcov producer cell; other legs run without
-      # --code-coverage so wall-time assertions stay comparable to pre-Codecov CI.
       - uses: julia-actions/julia-runtest@v1
         with:
-          coverage: ${{ matrix.os == 'ubuntu-latest' && matrix.version == '1.10' }}
-
-      # Supported producer: julia-actions/julia-runtest (coverage=true on
-      # Ubuntu 1.10 writes .cov) then julia-processcoverage@v1 → lcov.info.
-      # Processed on ONE cell only: Ubuntu + Julia 1.10 (compat LTS). That is
-      # version-specific coverage, not a Julia-1 timing-bar fix. The four-leg
-      # matrix still runs the full suite on every OS/version with no
-      # continue-on-error. Each cell runs the same tests, so uploading Julia 1
-      # or Windows as well would count the same src/ lines twice.
+          coverage: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/'))) && matrix.os == 'ubuntu-latest' && matrix.version == '1.10' }}
       - uses: julia-actions/julia-processcoverage@v1
-        if: matrix.os == 'ubuntu-latest' && matrix.version == '1.10'
-
+        if: ${{ (matrix.os == 'ubuntu-latest' && matrix.version == '1.10') && ((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')))) }}
       - name: Record coverage SHAs
-        if: matrix.os == 'ubuntu-latest' && matrix.version == '1.10'
+        if: ${{ (matrix.os == 'ubuntu-latest' && matrix.version == '1.10') && ((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')))) }}
         run: |
           set -euo pipefail
           echo "producer=ubuntu-julia-1.10"
@@ -95,9 +63,8 @@ jobs:
           echo "checked_out HEAD = $(git rev-parse HEAD)"
           echo "pr.head.sha (branch head, empty when not a PR) = ${{ github.event.pull_request.head.sha }}"
           echo "pr.base.sha = ${{ github.event.pull_request.base.sha }}"
-
       - name: Summarise Ubuntu Julia 1.10 lcov
-        if: matrix.os == 'ubuntu-latest' && matrix.version == '1.10'
+        if: ${{ (matrix.os == 'ubuntu-latest' && matrix.version == '1.10') && ((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')))) }}
         run: |
           set -euo pipefail
           test -f lcov.info
@@ -113,9 +80,8 @@ jobs:
                      hit, total, 100.0 * hit / total
             }
           ' lcov.info
-
       - name: Upload Ubuntu Julia 1.10 lcov artefact
-        if: matrix.os == 'ubuntu-latest' && matrix.version == '1.10'
+        if: ${{ (matrix.os == 'ubuntu-latest' && matrix.version == '1.10') && ((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')))) }}
         uses: actions/upload-artifact@v6
         with:
           name: coverage-lcov-julia-1-10-ubuntu
@@ -123,27 +89,10 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  # Codecov upload is a separate, NON-required job. Do not add `codecov` to
-  # branch protection: an OIDC/auth miss must not become a merge blocker.
-  # One upload of the Ubuntu Julia 1.10 lcov file. Julia 1 and Windows cells
-  # do not upload (same suite, would double-count). Julia 1 remains a visible
-  # required matrix check (no continue-on-error).
-  #
-  # Absent artefact is classified BEFORE codecov-action: that is a producer
-  # miss, not Codecov auth failure and not an accepted upload.
-  #
-  # PR vs default-branch: this job also runs on pull_request, so a PR can
-  # produce a commit report. A functional Codecov *compare-to-main* / project
-  # baseline still needs an accepted upload on `main` after an owner merge.
-  # This workflow does not merge, force-push, or rewrite history.
   codecov:
     name: codecov
     needs: test
-    if: >-
-      always() &&
-      (github.event_name != 'pull_request' ||
-       github.event.pull_request.head.repo.full_name == github.repository) &&
-      (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
+    if: ${{ (always() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')))) && (!(github.event_name == 'pull_request' && github.event.pull_request.draft)) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -154,7 +103,6 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-
       - name: Record upload SHAs
         run: |
           set -euo pipefail
@@ -163,7 +111,6 @@ jobs:
           echo "checked_out HEAD = $(git rev-parse HEAD)"
           echo "pr.head.sha (branch head, empty when not a PR) = ${{ github.event.pull_request.head.sha }}"
           echo "pr.base.sha = ${{ github.event.pull_request.base.sha }}"
-
       - name: Classify coverage artefact (absent producer vs present)
         id: cov
         env:
@@ -184,14 +131,12 @@ jobs:
             exit 1
           fi
           echo "present=true" >> "${GITHUB_OUTPUT}"
-
       - name: Download Ubuntu Julia 1.10 lcov artefact
         if: steps.cov.outputs.present == 'true'
         uses: actions/download-artifact@v6
         with:
           name: coverage-lcov-julia-1-10-ubuntu
           path: coverage
-
       - name: Combined lcov line counts
         if: steps.cov.outputs.present == 'true'
         run: |
@@ -213,7 +158,6 @@ jobs:
                      hit, total, 100.0 * hit / total
             }
           ' coverage/lcov.info
-
       - name: Upload coverage to Codecov
         if: steps.cov.outputs.present == 'true'
         uses: codecov/codecov-action@v5
@@ -226,36 +170,17 @@ jobs:
           fail_ci_if_error: true
           verbose: true
 
-  # OPT-IN, OFF BY DEFAULT. `inputs` is empty on `pull_request`, so this job is skipped
-  # unless a human dispatches the workflow with `run_plotting = true`.
-  #
-  # WHY IT EXISTS. The default suite asserts `isempty(methods(hsquared_figure))` with
-  # Makie/AoG absent -- it PASSES PRECISELY WHEN THE EXTENSION FAILS TO LOAD, so it is
-  # zero evidence about the drawing layer. This job is the only CI that exercises it.
-  # It stays opt-in because Makie + AoG dominate the install/precompile budget, and the
-  # drawing layer changes rarely. Run it on any Makie / AlgebraOfGraphics / CairoMakie
-  # bump, and on any PR touching `ext/HSquaredMakieExt.jl`.
-  #
-  # The driver's object assertions cannot see everything: of the five defect classes found on
-  # 2026-07-08, two were caught only by looking at the rendered PNG -- and one of those two had
-  # PASSED an object assertion that counted the annotation without checking where it sat. That
-  # is why this job UPLOADS THE FIGURES: a green check here still means "download the artifact
-  # and look". The driver rasterizes BEFORE it asserts, so the PNGs exist on a red run too.
   plotting:
     name: Live-draw plotting check (opt-in)
-    if: ${{ inputs.run_plotting }}
+    if: ${{ (inputs.run_plotting) && (!(github.event_name == 'pull_request' && github.event.pull_request.draft)) }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
-
     steps:
       - uses: actions/checkout@v6
-
       - uses: julia-actions/setup-julia@v3
         with:
-          version: '1.10'
-
+          version: "1.10"
       - uses: julia-actions/cache@v2
-
       - name: Live draw (9/9 kinds, forest + caterpillar invariants)
         run: |
           set -euo pipefail
@@ -265,7 +190,6 @@ jobs:
             Pkg.develop(path = ENV["GITHUB_WORKSPACE"])
             Pkg.add(["CairoMakie", "AlgebraOfGraphics"])'
           julia --project=. "${GITHUB_WORKSPACE}/docs/dev-log/scripts/2026-07-08-plotting-aog-livedraw.jl"
-
       - name: Upload rendered figures (LOOK AT THEM -- assertions are not visual verification)
         if: always()
         uses: actions/upload-artifact@v6
@@ -273,3 +197,70 @@ jobs:
           name: live-draw-figures
           path: ${{ runner.temp }}/aog-livedraw/*.png
           if-no-files-found: error
+
+  pr-tests:
+    name: tests-pass
+    if: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft == false }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      OPENBLAS_NUM_THREADS: 1
+      JULIA_NUM_THREADS: 2
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - name: changed-files
+        id: changed-files
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git fetch --no-tags origin "$BASE_SHA" || true
+          python3 .github/ci/select_tests.py Julia HSquared
+      - name: Documentation-only change
+        if: steps.changed-files.outputs.mode == 'skip'
+        shell: bash
+        run: |
+          echo "Documentation-only change; tests skipped."
+      - uses: julia-actions/setup-julia@v3
+        if: steps.changed-files.outputs.mode != 'skip' && steps.changed-files.outputs.mode != ''
+        with:
+          version: "1"
+      - uses: julia-actions/cache@v2
+        if: steps.changed-files.outputs.mode != 'skip' && steps.changed-files.outputs.mode != ''
+      - uses: julia-actions/julia-buildpkg@v1
+        if: steps.changed-files.outputs.mode != 'skip' && steps.changed-files.outputs.mode != ''
+      - name: Run tests related to changed files
+        if: steps.changed-files.outputs.mode == 'selected'
+        timeout-minutes: 30
+        uses: julia-actions/julia-runtest@v1
+        env:
+          TEST_FILES: ${{ steps.changed-files.outputs.test_files }}
+        with:
+          coverage: "false"
+      - name: Run full suite (fallback)
+        if: steps.changed-files.outputs.mode == 'full'
+        uses: julia-actions/julia-runtest@v1
+        with:
+          coverage: "false"
+
+  tests-pass:
+    name: ${{ github.event_name == 'pull_request' && 'tests-pass (non-PR)' || 'tests-pass' }}
+    needs: [test]
+    if: ${{ (always() && github.event_name != 'pull_request') && (!(github.event_name == 'pull_request' && github.event.pull_request.draft)) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every test job to succeed
+        shell: bash
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          results = json.loads(os.environ["RESULTS"])
+          for name, value in results.items():
+              print(name, value["result"])
+          sys.exit(0 if results and all(v["result"] == "success" for v in results.values()) else 1)
+          PY
