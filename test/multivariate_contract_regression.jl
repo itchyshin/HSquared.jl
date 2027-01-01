@@ -67,3 +67,5 @@ end
 end
 
 end
+
+include("test_w62_covariance_lrt.jl")

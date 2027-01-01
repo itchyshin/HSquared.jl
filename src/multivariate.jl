@@ -187,6 +187,8 @@ fits' counts), the fixed effects, breeding values, per-trait heritabilities, and
 `converged`. It deliberately omits `genetic_loadings` / `genetic_uniqueness`.
 """
 function multivariate_result_payload(result)
+    hasproperty(result, :permanent_covariance) && throw(ArgumentError(
+        "A repeatability fit has a permanent-environment covariance. Use multivariate_repeatability_result_payload to retain it."))
     s = getproperty(result, :genetic_structure)
     s in (:unstructured, :diagonal) || throw(ArgumentError(
         "multivariate_result_payload is bridge-exposed only for :unstructured and " *
@@ -316,65 +318,31 @@ function _mv_coordinate_steps(x::AbstractVector, h)
     return map(_mv_fd_step, hs)
 end
 
-# #425: log-Cholesky packs log(L_ii) on the diagonal and raw L_ij off it.
-# Off-diagonals are in sqrt(variance) units, so an absolute h = 1e-4 is a
-# unit-of-y step. Map to Cholesky-factor coordinates, apply the same
-# relative floor as `_uncertainty_component_steps`, then map diagonal
-# steps back with d log L = dL / L.
+# A change of units shifts log(L_ii) by a constant, so its perturbation
+# stays fixed. Raw L_ij scales with trait i, even when L_ij itself is zero.
 function _mv_logchol_component_steps(theta::AbstractVector, t::Integer, fd_step::Real)
     t >= 1 || throw(ArgumentError("trait count must be a positive integer"))
     nblock = t * (t + 1) ÷ 2
     nblock > 0 && length(theta) % nblock == 0 ||
         throw(ArgumentError("log-Cholesky parameter length must be a multiple of t(t+1)/2"))
     step = _mv_fd_step(fd_step)
-    Lcoords = Vector{Float64}(undef, length(theta))
-    isdiag = falses(length(theta))
-    nblocks = length(theta) ÷ nblock
-    for b in 0:(nblocks - 1)
-        idx = 1
+    h = fill(step, length(theta))
+    L = zeros(t, t)
+    for offset in 0:nblock:(length(theta) - 1)
+        k = offset
         for j in 1:t, i in j:t
-            k = b * nblock + idx
-            if i == j
-                Lii = exp(Float64(theta[k]))
-                (isfinite(Lii) && Lii > 0) ||
-                    throw(ArgumentError("log-Cholesky diagonal must map to a finite positive factor"))
-                Lcoords[k] = Lii
-                isdiag[k] = true
-            else
-                Lij = Float64(theta[k])
-                isfinite(Lij) ||
-                    throw(ArgumentError("log-Cholesky off-diagonal must be a finite factor entry"))
-                Lcoords[k] = Lij
-            end
-            idx += 1
+            k += 1
+            x = Float64(theta[k])
+            L[i, j] = i == j ? exp(x) : x
+            isfinite(L[i, j]) && (i != j || L[i, j] > 0) ||
+                throw(ArgumentError("log-Cholesky coordinates must give finite factors with positive diagonal"))
         end
-    end
-    hL = _uncertainty_component_steps(Lcoords, step)
-    h = copy(hL)
-    @inbounds for k in eachindex(h)
-        if isdiag[k]
-            h[k] = hL[k] / Lcoords[k]
-        end
-    end
-    # Covariance parameters (off-diagonal L[i,j]) take a step on the own-trait
-    # scale: `_COV_STEP_FACTOR * fd_step * sqrt(C[i,i])`, where C = L L' is that
-    # block's covariance matrix. The relative rule above gives a covariance near
-    # zero a step near 1e-7, where rounding noise in the log-likelihood is as
-    # large as the curvature. Variances (log-diagonals) are not changed.
-    for b in 0:(nblocks - 1)
-        L = zeros(t, t)
-        idx = 1
+        k = offset
         for j in 1:t, i in j:t
-            L[i, j] = Lcoords[b * nblock + idx]
-            idx += 1
-        end
-        idx = 1
-        for j in 1:t, i in j:t
-            k = b * nblock + idx
+            k += 1
             if i != j
                 h[k] = _COV_STEP_FACTOR * step * norm(@view L[i, 1:i])
             end
-            idx += 1
         end
     end
     all(x -> isfinite(x) && x > 0, h) ||
@@ -894,6 +862,11 @@ end
 # `(row-range, observed-trait-set)` list `indiv` for the block-diagonal residual,
 # and the observed count `N`.
 function _mv_observed(Y, X, Z, n, t, q, p)
+    # Post-fit callers get t from the fit and q from Ainv. Validate those
+    # dimensions before indexing Y in the unchecked loop or dropping columns.
+    size(Y) == (n, t) || throw(ArgumentError("Y must have $n records and $t traits"))
+    size(X) == (n, p) || throw(ArgumentError("X must have $n records and $p fixed-effect columns"))
+    size(Z) == (n, q) || throw(ArgumentError("Z must have $n records and $q animal columns"))
     Ym = Matrix(Y)
     present = falses(n, t)
     @inbounds for i in 1:n, k in 1:t
@@ -925,6 +898,31 @@ function _mv_observed(Y, X, Z, n, t, q, p)
         rstart += m
     end
     return yvec, Xfull, Zfull, indiv, N
+end
+
+# Keep a compact snapshot for REML comparisons. Array hashes may sample only
+# some entries. Visit every cell in column order, including the missing mask,
+# without retaining inputs or expanding a sparse design into another matrix.
+function _mv_input_signature(M)
+    ctx = SHA.SHA2_256_CTX()
+    buf = Vector{Float64}(undef, 1024)
+    bytes = reinterpret(UInt8, buf)
+    used = 0
+    for x in M
+        used += 1
+        buf[used] = !_is_present(x) ? NaN : iszero(x) ? 0.0 : Float64(x)
+        if used == length(buf)
+            SHA.update!(ctx, bytes)
+            used = 0
+        end
+    end
+    used > 0 && SHA.update!(ctx, bytes, used * sizeof(Float64))
+    return (size(M), bytes2hex(SHA.digest!(ctx)))
+end
+
+function _mv_reml_context(Y, X, Z, precision, nobs)
+    return (; nobs, response = _mv_input_signature(Y), fixed = _mv_input_signature(X),
+            incidence = _mv_input_signature(Z), precision = _mv_input_signature(precision))
 end
 
 # Cholesky factor of the marginal covariance `V = Zfull·(A⊗G0)·Zfull' + R`,
@@ -1130,6 +1128,8 @@ Returns a `NamedTuple`:
     [`gaussian_loglik`](@ref) / [`sparse_reml_loglik`](@ref); comparisons still
     require matched data and compatible fixed-effect spaces;
   - `converged`, `iterations`, `traits`;
+  - `reml_context` holds the observed cell count and input signatures for
+    comparing native fits. The R payload retains its existing fields.
   - `fa_start_diagnostics` — for FA fits, per-start objective, termination,
     iteration count, objective range, covariance disagreement, whether a
     better nonconverged start exists, and distance to the uniqueness floor;
@@ -1171,7 +1171,8 @@ function fit_multivariate_reml(
     _check_multivariate_dense_cells(Y, q, t, max_dense_cells)
 
     p = size(X, 2)
-    A = inv(Symmetric(_check_relationship_precision(Ainv, q)))
+    precision = _check_relationship_precision(Ainv, q)
+    A = inv(Symmetric(precision))
     yvec, Xfull, Zfull, indiv, N = _mv_observed(Y, X, Z, n, t, q, p)
     iterations > 0 || throw(ArgumentError("iterations must be positive"))
     N > size(Xfull, 2) || throw(ArgumentError("REML requires positive residual degrees of freedom"))
@@ -1333,6 +1334,7 @@ function fit_multivariate_reml(
         genetic_loadings = Lhat,
         genetic_uniqueness = ψhat,
         loglik = -selected.objective,
+        reml_context = _mv_reml_context(Y, X, Z, precision, N),
         converged = selected.converged,
         iterations = selected.iterations,
         fa_start_diagnostics = fa_start_diagnostics,
@@ -1863,12 +1865,10 @@ Returns a `NamedTuple` of `t×t` SE matrices `genetic_covariance`,
 the raw `information` matrix.
 
 Requires `converged = true` and a finite positive representable difference step.
-`fd_step` is the relative step for the log-variances. A covariance (a
-Cholesky off-diagonal) uses ten times `fd_step`, times the own-trait standard
-deviation `sqrt(C[i,i])`, so the default `1e-4` gives `1e-3` and a covariance near
-zero still gets a usable step. The covariance steps therefore follow trait
-units, but the variance steps still have a floor relative to the largest factor
-entry. Traits whose scales differ by about 1e5 or more should be rescaled first.
+Each log-Cholesky diagonal takes the dimensionless step `fd_step`. For a
+Cholesky off-diagonal in row `i`, the step is ten times `fd_step` times the
+trait standard deviation `sqrt(C[i,i])`. This gives a usable step even at zero
+covariance and keeps each trait's steps independent of the other traits' units.
 Warning: an `fd_step` above about 1e-3 makes the covariance standard errors worse,
 because covariances use ten times it (a step of 1e-2 becomes 1e-1 for them).
 Experimental, asymptotic, dense/validation-scale, REML-only. SEs are
@@ -1906,6 +1906,18 @@ function multivariate_covariance_standard_errors(fit, Y, X, Z, Ainv; fd_step::Re
     # Hoist the dense A and observed-data structures out of the 2p^2+1
     # finite-difference evaluations, as the fitter does (#410).
     n = size(Y, 1); q = size(Ainv, 1); p = size(X, 2)
+    # Reordering records jointly or changing trait units is legitimate here.
+    # Check the dimensions and observation count, not the order-sensitive LRT signatures.
+    if hasproperty(fit, :reml_context)
+        size(Y) == first(fit.reml_context.response) ||
+            throw(ArgumentError("Y must have the same records and traits as the fitted model"))
+        count(_is_present, Y) == fit.reml_context.nobs ||
+            throw(ArgumentError("Y must have the same number of observed trait values as the fitted model"))
+    end
+    hasproperty(fit, :beta) && size(fit.beta) != (p, t) &&
+        throw(ArgumentError("X must have the same number of fixed effects as the fitted model"))
+    hasproperty(fit, :breeding_values) && size(fit.breeding_values.values) != (q, t) &&
+        throw(ArgumentError("Ainv must have the same number of animals as the fitted model"))
     A = _mv_dense_A(Ainv, q)
     yvec, Xfull, Zfull, indiv, N = _mv_observed(Y, X, Z, n, t, q, p)
     loglik(θ) = _mv_reml_loglik_core(yvec, Xfull, Zfull, A, indiv, N,
@@ -2040,6 +2052,32 @@ function _mv_nparams(fit)
     return ngen + t * (t + 1) ÷ 2  # R0 is always unstructured
 end
 
+function _mv_check_comparable(a, b)
+    if hasproperty(a, :traits) && hasproperty(b, :traits)
+        isequal(a.traits, b.traits) || throw(ArgumentError(
+            "Both fits must use the same trait labels in the same order"))
+    end
+    if hasproperty(a, :breeding_values) && hasproperty(b, :breeding_values)
+        isequal(a.breeding_values.ids, b.breeding_values.ids) || throw(ArgumentError(
+            "Both fits must use the same animal IDs in the same order"))
+    end
+    # Minimal result records from earlier versions lack input signatures.
+    # Never silently discard the checks when only one fit carries them.
+    has_a = hasproperty(a, :reml_context)
+    has_b = hasproperty(b, :reml_context)
+    has_a == has_b || throw(ArgumentError(
+        "Only one fit records the REML inputs. Refit both models before comparing them."))
+    has_a || return
+    for (key, description) in ((:nobs, "number of observed trait values"),
+                               (:response, "response data and missing values"),
+                               (:fixed, "fixed-effect design"),
+                               (:incidence, "animal incidence matrix"),
+                               (:precision, "relationship precision matrix"))
+        getproperty(a.reml_context, key) == getproperty(b.reml_context, key) ||
+            throw(ArgumentError("Both REML fits must use the same $description"))
+    end
+end
+
 """
     covariance_structure_lrt(constrained, full)
 
@@ -2051,8 +2089,15 @@ difference `df`, the `pvalue`, a `reference` symbol naming which reference
 distribution produced it, a `boundary` flag, and a `note`. Both fits must
 report convergence, finite log-likelihoods, and equal trait dimensions. Only
 `:diagonal`, `:lowrank`, or `:factor_analytic` nested in `:unstructured` are
-accepted. The caller remains responsible for confirming that both fits use
-the same data, fixed-effect design, and relationship matrix. `df` is the
+accepted. Native fits must match on the observed trait count, response and
+missingness, fixed and random designs, relationship precision, and ordered
+trait and animal labels. The check treats `NaN` and `missing` alike. When
+both records predate `reml_context`, callers must verify the inputs themselves.
+Refit both models to compare an old record with a current fit.
+
+If the full fit has a lower likelihood, the signed statistic is returned
+with a warning and `pvalue = missing`, as in the R comparison. An exact tie
+gives a statistic of zero and a p-value of one. `df` is the
 **nominal generic dimension difference**: for `:lowrank`/`:factor_analytic`,
 `_mv_nparams` removes the `r(r-1)/2` rotational indeterminacy of `Λ`
 (`Λ` and `ΛQ` give the same `G`). This count alone does not establish local
@@ -2115,6 +2160,7 @@ function covariance_structure_lrt(constrained, full)
     end
     size(constrained.genetic_covariance) == size(full.genetic_covariance) ||
         throw(ArgumentError("`constrained` and `full` fits must have the same trait dimension"))
+    _mv_check_comparable(constrained, full)
     npc = _mv_nparams(constrained)
     npf = _mv_nparams(full)
     df = npf - npc
@@ -2142,9 +2188,13 @@ function covariance_structure_lrt(constrained, full)
     stat = res.statistic
     boundary = !regular
     reference = regular ? :chisq : :chisq_naive_boundary
-    note = if stat < -1e-6
-        "negative statistic ($(round(stat, digits = 6))): `full` did not dominate `constrained` — check they are nested and both converged"
-    elseif regular && sc == :factor_analytic
+    if stat < 0
+        note = "The full fit has a lower log-likelihood, giving a negative likelihood-ratio statistic ($stat). Check convergence and nesting before interpreting this comparison."
+        @warn note
+        return (statistic = stat, df = df, pvalue = missing, boundary = boundary,
+                reference = reference, note = note)
+    end
+    note = if regular && sc == :factor_analytic
         "FA null nested in $(sf): χ²_$df is a nominal asymptotic tail, valid only at a locally identifiable interior point with regular likelihood; rotation counting alone does not verify local rank, uniqueness-floor distance, or model identifiability"
     elseif regular
         "interior diagonal null nested in $(sf): χ²_$df is the regular asymptotic reference, subject to usual likelihood conditions"
