@@ -26,6 +26,9 @@ function genetic_correlation(C::AbstractMatrix)
     scale = maximum(abs, Cf)
     isapprox(Cf, transpose(Cf); atol = 1e-12 * scale, rtol = 1e-12) ||
         throw(ArgumentError("C must be symmetric"))
+    # Symmetric reads only the upper triangle, so average the two triangles
+    # (within the symmetry tolerance) before the PSD checks and trait scaling.
+    Cf = 0.5 .* Cf .+ 0.5 .* transpose(Cf)
     d = diag(Cf)
     all(>(0), d) || throw(ArgumentError("covariance diagonal must be positive"))
     # allow rank-deficient PSD (e.g. low-rank G); reject only indefinite inputs
@@ -351,6 +354,27 @@ function _mv_logchol_component_steps(theta::AbstractVector, t::Integer, fd_step:
     @inbounds for k in eachindex(h)
         if isdiag[k]
             h[k] = hL[k] / Lcoords[k]
+        end
+    end
+    # Covariance parameters (off-diagonal L[i,j]) take a step on the own-trait
+    # scale: `_COV_STEP_FACTOR * fd_step * sqrt(C[i,i])`, where C = L L' is that
+    # block's covariance matrix. The relative rule above gives a covariance near
+    # zero a step near 1e-7, where rounding noise in the log-likelihood is as
+    # large as the curvature. Variances (log-diagonals) are not changed.
+    for b in 0:(nblocks - 1)
+        L = zeros(t, t)
+        idx = 1
+        for j in 1:t, i in j:t
+            L[i, j] = Lcoords[b * nblock + idx]
+            idx += 1
+        end
+        idx = 1
+        for j in 1:t, i in j:t
+            k = b * nblock + idx
+            if i != j
+                h[k] = _COV_STEP_FACTOR * step * norm(@view L[i, 1:i])
+            end
+            idx += 1
         end
     end
     all(x -> isfinite(x) && x > 0, h) ||
@@ -1126,8 +1150,14 @@ function fit_multivariate_reml(
     traits = nothing,
     genetic_structure::Symbol = :unstructured,
     rank = nothing,
+    optimizer_policy = nothing,
     max_dense_cells::Integer = DEFAULT_MAX_DENSE_CELLS,
 )
+    if optimizer_policy !== nothing
+        optimizer_policy in ("arc1_v1", :arc1_v1, "arc1_v2", :arc1_v2) && throw(ArgumentError(
+            "$(optimizer_policy) requires a validated Pedigree; call fit_multivariate_reml(Y, X, Z, pedigree::Pedigree; ...)"))
+        throw(ArgumentError("unknown optimizer_policy: $(repr(optimizer_policy)); with a validated Pedigree the supported values are \"arc1_v1\" and \"arc1_v2\"; this matrix-Ainv method accepts none"))
+    end
     n = size(Y, 1)
     t = size(Y, 2)
     t >= 1 || throw(ArgumentError("Y must have at least one trait column"))
@@ -1308,6 +1338,59 @@ function fit_multivariate_reml(
         fa_start_diagnostics = fa_start_diagnostics,
         traits = tlabels,
     )
+end
+
+"""
+    fit_multivariate_reml(Y, X, Z, pedigree::Pedigree; optimizer_policy="arc1_v1",
+                          genetic_structure=:factor_analytic, rank=1, ...)
+
+Fit the requested rank-one four-trait FA model with the bounded ARC1 optimizer
+policy. A validated pedigree is required so the K0/K1 schedule and its REML
+nestedness check use the supported relationship path. The fit is returned only
+after the frozen K0 plus 18-start K1 schedule is eligible. `ledger_sink` may be
+a `Ref` used to retain attempt rows if fitting is interrupted or unavailable.
+"""
+function fit_multivariate_reml(
+    Y::AbstractMatrix,
+    X::AbstractMatrix,
+    Z::AbstractMatrix,
+    pedigree::Pedigree;
+    initial = nothing,
+    iterations = nothing,
+    ids = nothing,
+    traits = nothing,
+    genetic_structure::Symbol = :unstructured,
+    rank = nothing,
+    optimizer_policy = nothing,
+    ledger_sink = nothing,
+    max_dense_cells::Integer = DEFAULT_MAX_DENSE_CELLS,
+)
+    if optimizer_policy === nothing
+        ledger_sink === nothing || throw(ArgumentError(
+            "ledger_sink is only filled when optimizer_policy is \"arc1_v1\" or \"arc1_v2\"; without a policy nothing would be written to it"))
+        niter = iterations === nothing ? 2_000 : iterations
+        return fit_multivariate_reml(Y, X, Z, pedigree_inverse(pedigree);
+            initial, iterations = niter, ids = ids === nothing ? pedigree.ids : ids,
+            traits, genetic_structure, rank, max_dense_cells)
+    end
+    optimizer_policy in ("arc1_v1", :arc1_v1, "arc1_v2", :arc1_v2) || throw(ArgumentError(
+        "unknown optimizer_policy: $(repr(optimizer_policy)); supported values are \"arc1_v1\" and \"arc1_v2\""))
+    policy = optimizer_policy in ("arc1_v2", :arc1_v2) ? "arc1_v2" : "arc1_v1"
+    genetic_structure == :factor_analytic && rank == 1 || throw(ArgumentError(
+        "$(policy) fixed-fit dispatch requires genetic_structure=:factor_analytic and rank=1"))
+    initial === nothing || throw(ArgumentError(
+        "$(policy) does not accept user-supplied initial values or truth starts"))
+    niter = iterations === nothing ? 2_000 : iterations
+    niter == 2_000 || throw(ArgumentError("$(policy) fixes iterations at 2,000 per start"))
+    # The ARC1 route rechecks every attempt on a dense 4N x 4N covariance, so
+    # the same memory cap as the default route applies.
+    _check_multivariate_dense_cells(Y, length(pedigree), size(Y, 2), max_dense_cells)
+    result = _arc1_select_fa_rank(Y, X, Z, pedigree; ids, traits,
+        iterations = 2_000, fixed_rank = 1, ledger_sink, optimizer_policy = policy)
+    if result.selection_status != :fixed_rank_fit || result.selected_fit === nothing
+        throw(ArgumentError("$(policy) fixed K1 fit unavailable: $(result.reason)"))
+    end
+    return result.selected_fit
 end
 
 # ---------------------------------------------------------------------------
@@ -1780,6 +1863,14 @@ Returns a `NamedTuple` of `t×t` SE matrices `genetic_covariance`,
 the raw `information` matrix.
 
 Requires `converged = true` and a finite positive representable difference step.
+`fd_step` is the relative step for the log-variances. A covariance (a
+Cholesky off-diagonal) uses ten times `fd_step`, times the own-trait standard
+deviation `sqrt(C[i,i])`, so the default `1e-4` gives `1e-3` and a covariance near
+zero still gets a usable step. The covariance steps therefore follow trait
+units, but the variance steps still have a floor relative to the largest factor
+entry. Traits whose scales differ by about 1e5 or more should be rescaled first.
+Warning: an `fd_step` above about 1e-3 makes the covariance standard errors worse,
+because covariances use ten times it (a step of 1e-2 becomes 1e-1 for them).
 Experimental, asymptotic, dense/validation-scale, REML-only. SEs are
 finite-difference approximations and are wide/unreliable at small `n`; not
 coverage-calibrated. Throws if the observed information is not finite

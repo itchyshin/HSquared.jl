@@ -98,3 +98,22 @@ end
         @test_throws ArgumentError H._nongaussian_h2_core(:poisson,-1.0,0.0,NaN,1,0.0,true)
     end
 end
+
+
+@testset "nongaussian_heritability observation h2 stays finite at extreme mu" begin
+    # Poisson log link: h2_obs = V_A / (expm1(V_pred) + exp(-(mu + V_pred / 2)))
+    for mu in (0.0, 400.0, 700.0, -400.0)
+        h = HSquared.nongaussian_heritability(1.0, mu, HSquared.PoissonResponse()).h2_observation
+        @test isfinite(h)
+        @test h ≈ 1.0 / (expm1(1.0) + exp(-(mu + 0.5))) rtol = 1e-12
+    end
+    # Gamma log link: mu cancels, h2_obs = V_A / (expm1(V_pred) + exp(V_pred) / shape)
+    gamma_expected = 1.0 / (expm1(1.0) + exp(1.0) / 2.0)
+    for mu in (0.0, 400.0, -400.0)
+        h = HSquared.nongaussian_heritability(1.0, mu, HSquared.GammaResponse(2.0)).h2_observation
+        @test isfinite(h)
+        @test h ≈ gamma_expected rtol = 1e-13
+    end
+    # V_A = 0 keeps the documented zero.
+    @test HSquared.nongaussian_heritability(0.0, 400.0, HSquared.PoissonResponse()).h2_observation == 0.0
+end

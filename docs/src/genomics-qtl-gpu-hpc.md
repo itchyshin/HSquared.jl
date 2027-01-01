@@ -28,10 +28,9 @@ oneAPI, AI-REML, Takahashi selected inversion, Woodbury paths, APY, and backend
 claim gates.
 
 The Julia functions `genomic()`, `single_step()`, `markers()`, `marker_scan()`,
-and `qtl_scan()` are placeholders and throw planned-not-implemented errors.
-The R package owns formula parsing; similarly named formula or expert-control
-routes have their own status there. These Julia placeholders do not fit genomic
-models or run QTL/eQTL scans. Direct Julia utilities such as `fit_snp_blup()`
+and `qtl_scan()` give an error when called on their own. `genomic()` and `single_step()` work inside a
+formula ([Coming from R](coming-from-r.md)). The other three are
+reserved names. Direct Julia utilities such as `fit_snp_blup()`
 and `single_marker_scan()` remain separate engine APIs.
 
 Do **not** read every reserved name as unimplemented. On the R twin,
@@ -164,7 +163,7 @@ Maternal, paternal, and common-environment model:
 fit <- hsquared(
   y ~ sex + age +
     animal(1 | id, pedigree = ped) +
-    maternal_genetic(1 | dam, pedigree = ped) +
+    maternal_genetic(1 | dam) +
     maternal_env(1 | dam) +
     paternal_genetic(1 | sire, pedigree = ped) +
     paternal_env(1 | sire) +
@@ -187,15 +186,10 @@ Candidate marker names:
 - `imprinting()` for parent-of-origin effects.
 - `sex_linked()` for sex-linked inheritance structures.
 
-Julia direct syntax should stay close where possible:
+Julia syntax stays close where possible (experimental):
 
 ```julia
-fit = hsquared(
-    @formula(y ~ sex + age + animal(1 | id, pedigree = ped));
-    data = pheno,
-    family = Gaussian(),
-    REML = true,
-)
+fit = hsquared(@hs(y ~ sex + age + animal(1 | id, pedigree = ped)), pheno)
 ```
 
 Allowed Julia discrepancies are language-level differences such as `true`

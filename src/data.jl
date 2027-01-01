@@ -199,6 +199,7 @@ struct HSData{TP,TPed,TG,TM,TMS,TGMS,TE,TA,TAS,TEnv,TES}
     environment_id::Union{Nothing,Symbol}
     pedigree_id::Symbol
     id_map::HSDataIDMap
+    r_style::Bool
 end
 
 function Base.show(io::IO, data::HSData)
@@ -259,7 +260,12 @@ supplied, genotype marker names must match marker-map IDs exactly after marker
 names are normalized to strings. When `environment` and `environment_id` are
 supplied, `HSData` records overlap between phenotype environment keys and
 environment metadata keys. It does not join environment covariates into model
-matrices.
+matrices. By default a repeated genotype or expression ID is refused; with
+`repeated_source_ids = true` repeated IDs are kept as rows and counted once, as
+R's `hs_data()` does. `r_style = true` (set by [`hs_data`](@ref)) makes
+[`data_status`](@ref) write marker positions and component types the way R's
+`data_status()` does (`"5"`, `"data.frame"`); the default keeps `"5.0"` and
+`"table"`.
 """
 function HSData(
     phenotypes;
@@ -281,6 +287,8 @@ function HSData(
     annotation_id = nothing,
     environment = nothing,
     environment_id = nothing,
+    repeated_source_ids::Bool = false,
+    r_style::Bool = false,
 )
     return HSData(;
         phenotypes = phenotypes,
@@ -302,6 +310,8 @@ function HSData(
         annotation_id = annotation_id,
         environment = environment,
         environment_id = environment_id,
+        repeated_source_ids = repeated_source_ids,
+        r_style = r_style,
     )
 end
 
@@ -325,6 +335,8 @@ function HSData(;
     annotation_id = nothing,
     environment = nothing,
     environment_id = nothing,
+    repeated_source_ids::Bool = false,
+    r_style::Bool = false,
 )
     phenotype_ids = _unique_ids(_column(phenotypes, id, "phenotypes"), "phenotype"; allow_repeated = true)
     isempty(phenotype_ids) &&
@@ -336,14 +348,14 @@ function HSData(;
         genotype_id,
         genotype_ids,
         "genotypes";
-        allow_repeated = false,
+        allow_repeated = repeated_source_ids,
     )
     expression_ids_vec = _source_ids(
         expression,
         expression_id,
         expression_ids,
         "expression";
-        allow_repeated = false,
+        allow_repeated = repeated_source_ids,
     )
     marker_spec = _marker_map_spec(
         markers;
@@ -408,6 +420,7 @@ function HSData(;
         environment_spec === nothing ? nothing : environment_spec.key,
         _column_symbol(pedigree_id, "pedigree"),
         map,
+        r_style,
     )
 end
 
@@ -466,7 +479,8 @@ function _source_ids(source, column, explicit_ids, role; allow_repeated::Bool)
     if explicit_ids !== nothing
         ids = _unique_ids(explicit_ids, role; allow_repeated = allow_repeated)
         row_count = _row_count(source)
-        row_count === nothing || length(ids) == row_count ||
+        n_explicit = allow_repeated ? length(explicit_ids) : length(ids)
+        row_count === nothing || n_explicit == row_count ||
             throw(ArgumentError("$(role) IDs length must match the number of rows in $(role)"))
         return ids
     end
@@ -904,8 +918,8 @@ function _data_marker_status(data::HSData)
         HSDataMarkerStatusRow("genotype_marker_columns", string(genotype_marker_count)),
         HSDataMarkerStatusRow("aligned_marker_columns", string(aligned_count)),
         HSDataMarkerStatusRow("chromosomes", _optional_status_value(chromosome_count)),
-        HSDataMarkerStatusRow("position_min", _optional_status_value(position_min)),
-        HSDataMarkerStatusRow("position_max", _optional_status_value(position_max)),
+        HSDataMarkerStatusRow("position_min", _position_status_value(position_min, data.r_style)),
+        HSDataMarkerStatusRow("position_max", _position_status_value(position_max, data.r_style)),
         HSDataMarkerStatusRow("alignment", alignment),
     ]
 end
@@ -1026,7 +1040,7 @@ function _data_genotype_status(data::HSData)
             "missing_genotype_values",
             string(_genotype_missing_value_count(data.genotypes, data.genotype_id)),
         ),
-        HSDataGenotypeStatusRow("component_type", _component_type(data.genotypes)),
+        HSDataGenotypeStatusRow("component_type", _component_type(data.genotypes, data.r_style)),
     ]
 end
 
@@ -1045,7 +1059,7 @@ function _data_expression_status(data::HSData)
         HSDataExpressionStatusRow("named_expression_features", string(length(named_features))),
         HSDataExpressionStatusRow("unnamed_expression_features", string(count(!, has_feature_name))),
         HSDataExpressionStatusRow("duplicate_expression_features", string(length(duplicate_features))),
-        HSDataExpressionStatusRow("component_type", _component_type(data.expression)),
+        HSDataExpressionStatusRow("component_type", _component_type(data.expression, data.r_style)),
     ]
 end
 
@@ -1098,6 +1112,16 @@ end
 function _component_type(source::AbstractMatrix)
     return "matrix"
 end
+
+# R: "matrix" or "data.frame"; the Julia reading of an `HSData` built directly says "table"
+function _component_type(source, r_style::Bool)
+    r_style && !(source isa AbstractMatrix) && _column_names(source) !== nothing && return "data.frame"
+    return _component_type(source)
+end
+
+# R's as.character() of a marker position (15 significant digits), or the Julia reading
+_position_status_value(value, r_style::Bool) =
+    r_style && value !== nothing ? _r_as_character(value) : _optional_status_value(value)
 
 function _component_type(source)
     _column_names(source) === nothing && return string(typeof(source))

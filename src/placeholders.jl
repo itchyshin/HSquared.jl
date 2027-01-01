@@ -1,16 +1,4 @@
 """
-    hsquared(args...; kwargs...)
-
-Planned high-level Julia entry point for inheritance-aware quantitative-genetic
-models.
-
-This function is intentionally not implemented in Phase 0.
-"""
-function hsquared(args...; kwargs...)
-    return _phase0_not_implemented("hsquared()")
-end
-
-"""
     fit_animal_model(...)
 
 Fit a Gaussian animal model through one of the supported Phase 1 engine methods.

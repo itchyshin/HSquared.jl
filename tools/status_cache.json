@@ -1,12 +1,12 @@
 {
-  "rows": 56,
+  "rows": 57,
   "covered": 15,
   "covered_external": 3,
   "covered_incl_external": 18,
-  "partial": 37,
+  "partial": 38,
   "planned": 1,
   "public_covered_count": 7,
-  "refreshed_at": "2026-09-04",
-  "refreshed_from_head": "bd2ec128",
+  "refreshed_at": "2026-12-22",
+  "refreshed_from_head": "511e2f93a",
   "note": "Machine-refreshable validation_status() count cache. Refresh: julia --project=. tools/gen_status_json.jl --refresh-count."
 }

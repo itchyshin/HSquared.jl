@@ -417,16 +417,58 @@ _fam_loglik(f::BinomialResponse, y, η) = y * η - f.n_trials * _log1pexp(η) + 
 _fam_score(f::BinomialResponse, y, η) = y - f.n_trials * _logistic(η)
 _fam_weight(f::BinomialResponse, y, η) = (p = _logistic(η); f.n_trials * p * (1.0 - p))
 
-# Negative-binomial (NB2, log link). θ = f.theta enters the loggamma normalizer (so
-# the OUTER profile over θ is correctly shaped) and the score/weight. score = dℓ/dη;
-# weight = -d²ℓ/dη² = the OBSERVED Hessian (always > 0 here — the correct Laplace curvature).
-_fam_loglik(f::NegativeBinomialResponse, y, η) =
-    (μ = exp(η); θ = f.theta;
-     y * η - (y + θ) * log(θ + μ) + θ * log(θ) +
-     _loggamma(y + θ) - _loggamma(θ) - _logfactorial(y))
-_fam_score(f::NegativeBinomialResponse, y, η) = (μ = exp(η); θ = f.theta; (y - μ) * θ / (θ + μ))
-_fam_weight(f::NegativeBinomialResponse, y, η) = (μ = exp(η); θ = f.theta; θ * μ * (θ + y) / (θ + μ)^2)
-# the NB normalizer reuses the module's existing `_loggamma` (Lanczos, in multivariate.jl).
+# NB2, log link. Split the log PMF at its saturated value (μ = y). Subtracting
+# logΓ(θ+y) - logΓ(θ) directly loses the entire normalizer near the Poisson
+# limit. The Stirling error is small even for large, non-integer sizes.
+@inline function _nb_stirling_error(x)
+    x >= 16 && return _poisson_stirling_correction(x)
+    return _loggamma(x + 1.0) - (x + 0.5) * log(x) + x - 0.5 * _LOG2PI
+end
+
+function _fam_loglik(f::NegativeBinomialResponse, y, η)
+    θ = f.theta
+    logθ = log(θ)
+    # θ log(1 + μ/θ). When μ/θ is below machine precision the product
+    # rounds to μ, even if the ratio itself would underflow.
+    zero_cost = η - logθ < log(eps(Float64)) ? exp(η) : θ * _log1pexp(η - logθ)
+    y == 0 && return -zero_cost
+
+    logy = log(y)
+    logratio = _log1pexp(logy - logθ)
+    saturated = _nb_stirling_error(y + θ) - _nb_stirling_error(y) -
+                _nb_stirling_error(θ) - 0.5 * (_LOG2PI + logy + logratio)
+    d = η - logy
+    if abs(d) <= 0.5
+        # With p = μ/(θ+μ), q = 1-p, these are log(p/p_sat) and
+        # log(q/q_sat). The linear terms cancel in the weighted sum,
+        # so compute both remainders directly, even for y >> θ or θ >> y.
+        a = -log1p((θ / (y + θ)) * expm1(-d))
+        b = -log1p((y / (y + θ)) * expm1(d))
+        loss = y * _poisson_deviance_remainder(a) + θ * _poisson_deviance_remainder(b)
+    else
+        loss = y * (_log1pexp(logθ - η) - _log1pexp(logθ - logy)) +
+               (zero_cost - θ * logratio)
+    end
+    return saturated - loss
+end
+
+function _fam_score(f::NegativeBinomialResponse, y, η)
+    θ = f.theta
+    z = η - log(θ)
+    # Avoid exp(η) on the upper tail, where the score tends to -θ.
+    return z <= 0 ? (y - exp(η)) / (1 + exp(z)) : (y * exp(-z) - θ) / (1 + exp(-z))
+end
+
+function _fam_weight(f::NegativeBinomialResponse, y, η)
+    θ = f.theta
+    z = η - log(θ)
+    # Observed curvature (θ+y)pq. Scale before multiplication to avoid
+    # overflowing the numerator or squaring θ+μ in the denominator.
+    # In the far tail the ratio can underflow before the product does.
+    abs(z) > -log(floatmin(Float64)) && return exp(log(θ + y) - abs(z))
+    r = exp(-abs(z))
+    return ((z <= 0 ? exp(η) : θ * r) + y * r) / (1 + r)^2
+end
 
 # Beta-binomial (logit link, overdispersion ρ ∈ (0,1)). p = logistic(η), s = (1−ρ)/ρ,
 # α = p·s, β = (1−p)·s (α + β = s, constant in η). Returns (p, s, α, β).
@@ -1702,6 +1744,10 @@ keyword — a common scalar denominator OR a per-record integer vector of length
 (`BetaBinomialResponse`); it requires BOTH `n_trials` (scalar) and `rho`
 (the fixed overdispersion `ρ ∈ (0,1)`), estimates `sigma_a2` (Brent) at that supplied
 fixed ρ, and is Laplace-only (`marginal = :variational` is rejected).
+`family = :nbinom` fits NB2 (log link, variance `μ + μ²/theta`) by Laplace.
+It estimates `theta` (R's `size`, starting at `theta_init`) and `sigma_a2` jointly.
+An interior solution must improve on the upper size bound at the same
+`sigma_a2` to distinguish a finite size estimate from the Poisson limit.
 A control this family does not use (`rho` outside `:beta_binomial`, `n_trials`
 outside `:binomial`/`:beta_binomial`, `theta_init` outside `:nbinom`/`:gamma`,
 `initial.sigma_e2` outside `:gaussian`) is an error, not a silent drop.
@@ -1842,13 +1888,17 @@ function fit_laplace_reml(y::AbstractVector, X::AbstractMatrix, Z::AbstractMatri
         mm isa Laplace ||
             throw(ArgumentError("family = :nbinom supports only marginal = :laplace at this slice (the NB variational ELBO has no closed form); got :$(marginal)"))
         theta0 = theta_init === nothing ? 1.0 : Float64(theta_init)
-        (sa0 > 0 && theta0 > 0) || throw(ArgumentError("initial sigma_a2 and theta_init must be positive"))
+        (isfinite(sa0) && sa0 > 0 && isfinite(theta0) && theta0 > 0) ||
+            throw(ArgumentError("initial sigma_a2 and theta_init must be finite and positive"))
         # ±8-log-unit safety rail on BOTH (log σ²a, log θ), matching :gamma (#327): an
         # uninformative design can otherwise run θ to the degenerate Poisson limit.
         lsa0 = log(sa0); lth0 = log(theta0)
         function objnb(p)
-            (abs(p[1] - lsa0) > 8.0 || abs(p[2] - lth0) > 8.0) && return 1.0e12   # σ²a + θ safety rails
-            -laplace_marginal_loglik(y, X, Z, Ainv, exp(p[1]), NegativeBinomialResponse(exp(p[2]))).loglik
+            (abs(p[1] - lsa0) > 8.0 || abs(p[2] - lth0) > 8.0) && return Inf
+            variance, size = exp.(p)
+            (0 < variance < Inf && 0 < size < Inf) || return Inf
+            m = laplace_marginal_loglik(y, X, Z, Ainv, variance, NegativeBinomialResponse(size))
+            return m.converged && isfinite(m.loglik) ? -m.loglik : Inf
         end
         res = optimize(objnb, log.([sa0, theta0]), NelderMead(),
                        Optim.Options(iterations = iterations))
@@ -1856,6 +1906,13 @@ function fit_laplace_reml(y::AbstractVector, X::AbstractMatrix, Z::AbstractMatri
         fit = laplace_marginal_loglik(y, X, Z, Ainv, sa2, NegativeBinomialResponse(theta))
         boundary = abs(pmin[1] - lsa0) >= 8.0 - 1e-6 || abs(pmin[2] - lth0) >= 8.0 - 1e-6
         nm_converged = _nelder_mead_converged(objnb, res; free = _laplace_rail_free(pmin, [lsa0, lth0]))
+        if nm_converged && fit.converged && !boundary
+            # The simplex can shrink on a nearly flat, still increasing profile.
+            # Check the actual endpoint without changing the reported estimates.
+            upper = min(exp(lth0 + 8.0), floatmax(Float64))
+            endpoint = laplace_marginal_loglik(y, X, Z, Ainv, sa2, NegativeBinomialResponse(upper))
+            nm_converged = endpoint.converged && fit.loglik > endpoint.loglik
+        end
         NonGaussianFit((sigma_a2 = sa2, theta = theta), fit.loglik, fit.beta,
                        fit.u, aids, nm_converged && fit.converged, :nbinom, :laplace, nothing, nothing,
                        boundary, nothing)
@@ -2185,10 +2242,11 @@ function _nongaussian_h2_core(family::Symbol, V_A::Float64, mu::Float64, sigma_e
     elseif family === :poisson
         V_pred = V_A + V_fixed                       # linear-predictor variance
         λ = exp(mu + V_pred / 2)                      # E[exp η]; Ψ = λ for the log link
-        V_A_obs = λ^2 * V_A                           # Ψ²·V_A (Stein)
-        V_P_obs = λ^2 * (exp(V_pred) - 1) + λ         # Var(exp η) + E[Poisson var]
+        # Cancel λ² before dividing: V_A / (expm1(V_pred) + exp(-(mu + V_pred / 2)))
+        # equals λ²·V_A / (λ²·(exp(V_pred) − 1) + λ) but stays finite when λ² overflows.
+        h2_obs_poisson = V_A == 0 ? 0.0 : V_A / (expm1(V_pred) + exp(-(mu + V_pred / 2)))
         return (family = :poisson, sigma_a2 = V_A, mu = mu, latent_total_variance = V_pred,
-                h2_latent = NaN, h2_observation = V_A == 0 ? 0.0 : V_A_obs / V_P_obs,
+                h2_latent = NaN, h2_observation = h2_obs_poisson,
                 var_distribution = λ, var_link = 0.0, converged = converged,
                 information_limited = false,
                 caveat = "Poisson log link: latent h² is degenerate (no latent residual) → NaN; observation/count scale via the log-normal–Poisson closed form (NS 2017).",
@@ -2275,7 +2333,7 @@ function _nongaussian_h2_core(family::Symbol, V_A::Float64, mu::Float64, sigma_e
         Ψ = exp(mu + V_pred / 2)                            # E[dμ/dη] = E[exp η]
         var_mu = (exp(V_pred) - 1.0) * exp(2.0 * mu + V_pred)   # Var(exp η) (lognormal)
         e_var = exp(2.0 * mu + 2.0 * V_pred) / shape        # E[Var(y|η)] = E[μ²/ν]
-        h2_obs = V_A == 0 ? 0.0 : Ψ^2 * V_A / (var_mu + e_var)              # = V_A/[e^{V_pred}(1+1/ν) − 1]
+        h2_obs = V_A == 0 ? 0.0 : V_A / (expm1(V_pred) + exp(V_pred) / shape)  # = V_A/[e^{V_pred}(1+1/ν) − 1]; mu cancelled so extreme mu cannot overflow to Inf/Inf
         return (family = :gamma, sigma_a2 = V_A, mu = mu, latent_total_variance = latent_total,
                 h2_latent = V_A / latent_total, h2_observation = h2_obs,
                 var_distribution = e_var, var_link = V_link, converged = converged,

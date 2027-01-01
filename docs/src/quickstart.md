@@ -1,8 +1,9 @@
 # Get Started
 
-!!! warning "Experimental · engine utilities, not a formula API"
+!!! warning "Experimental · engine utilities"
     `HSquared.jl` is the computational twin of [hsquared](https://itchyshin.github.io/hsquared/).
-    Applied users type the R formula. These pages document the engine.
+    Applied users type the R formula. This page documents the engine. To write the
+    R formula in Julia, see [Coming from R](coming-from-r.md).
     Not in Julia General — install with
     `Pkg.add(url = "https://github.com/itchyshin/HSquared.jl")`;
     do **not** `Pkg.add("HSquared")`
@@ -19,7 +20,7 @@
 `HSquared.jl` is the Julia engine twin of
 [hsquared](https://github.com/itchyshin/hsquared). R users who want a
 formula should start there. This page walks engine utilities and
-experimental low-level fitting — not a public formula API.
+experimental low-level fitting. For formulas, see [Coming from R](coming-from-r.md).
 
 ## Route this first
 
@@ -97,7 +98,7 @@ Z_from_slots == Z
 
 ```@raw html
 <figure class="hs-figure-wide">
-<img src="./assets/twin-bridge.svg" alt="Two-column diagram of the R to Julia twin bridge. Formula language stays in R; y, X, Z CSC, pedigree indices, and target metadata cross the bridge; solvers stay in Julia; result_payload returns variance components, heritability, and breeding values. Default engine equals fit for v0.1; other targets are opt-in experimental.">
+<img src="./assets/twin-bridge.svg" alt="Two-column diagram of the R to Julia twin bridge. The R formula is read in R; y, X, Z CSC, pedigree indices, and target metadata cross the bridge; solvers stay in Julia; result_payload returns variance components, heritability, and breeding values. Default engine equals fit for v0.1; other targets are opt-in experimental.">
 <figcaption>Bridge payload (center) vs lane-local syntax and solvers. Default <code>engine = "fit"</code> is v0.1 only; other models need explicit <code>target</code>. Twin R tour: <a href="https://itchyshin.github.io/hsquared/articles/fitting-models.html">Fitting models</a>.</figcaption>
 </figure>
 ```
@@ -347,7 +348,7 @@ hsquared(
 
 This R call is executable when the R and Julia packages are installed and the
 local Julia project is configured. The Julia package supplies the engine pieces;
-the R package owns formula parsing and the public user interface.
+R defines the formula grammar, and Julia mirrors it ([Coming from R](coming-from-r.md)).
 
 ## Non-Gaussian marginal caveat
 

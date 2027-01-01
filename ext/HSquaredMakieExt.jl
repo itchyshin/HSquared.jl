@@ -11,7 +11,7 @@ module HSquaredMakieExt
 using HSquared
 using AlgebraOfGraphics
 using Makie
-import HSquared: hsquared_figure
+import HSquared: hsquared_figure, _draw_autoplot
 
 function _infer_kind(d::NamedTuple)
     (hasproperty(d, :term) && hasproperty(d, :panel)) && return :variance_components
@@ -340,6 +340,188 @@ function _eigenfunctions(d::NamedTuple; title = "Random-regression eigenfunction
         lines!(ax, t, Φ[:, j]; label = "ψ_$(j) ($(round(100 * ve[j]; digits = 1))%)")
     end
     axislegend(ax)
+    return fig
+end
+
+
+# ── autoplot(): the R `autoplot()` figures, drawn from `autoplot_data()` ─────────────────────────
+# `autoplot_data` (src/hs_plots.jl) holds the plotted columns, titles and caveats; this only draws
+# them. The caveat is the subtitle of the figure, as in R. Colours follow R's autoplot.
+
+const _AP_BLUE = Makie.to_color("#2c6fbb")
+const _AP_RED = Makie.to_color("#b2182b")
+const _AP_DIVERGING = Makie.cgrad([Makie.to_color("#b2182b"), Makie.to_color("white"), Makie.to_color("#2166ac")])
+
+function _ap_figure(spec; size = (760, 460), ncols = 1)
+    fig = Figure(; size = size)
+    Label(fig[1, 1:ncols], spec.title; fontsize = 16, font = :bold, halign = :left, tellwidth = false)
+    if spec.subtitle !== nothing
+        Label(fig[2, 1:ncols], spec.subtitle; fontsize = 11, color = :gray35, halign = :left,
+              justification = :left, word_wrap = true, tellwidth = false)
+    end
+    return fig
+end
+
+function HSquared._draw_autoplot(spec::NamedTuple)
+    t = spec.type
+    t == "variance" && return _ap_variance(spec)
+    t == "breeding_values" && return _ap_breeding_values(spec)
+    t == "g_matrix" && return _ap_g_matrix(spec)
+    t == "g_geometry" && return _ap_g_geometry(spec)
+    t == "reaction_norm" && return _ap_reaction_norm(spec)
+    t == "rr_eigenfunctions" && return _ap_rr_eigenfunctions(spec)
+    t == "rr_surface" && return _ap_rr_surface(spec)
+    t == "manhattan" && return _ap_manhattan(spec)
+    t == "qq" && return _ap_qq(spec)
+    throw(ArgumentError("autoplot: unknown figure type $(repr(t))"))
+end
+
+# Horizontal forest, one row panel per `panel` value (R: facet_grid(rows = panel), free scales).
+function _ap_variance(spec)
+    d = spec.data
+    panels = sort(unique(d.panel))
+    fig = _ap_figure(spec; size = (760, 120 + 110 * length(panels)))
+    for (r, panel) in enumerate(panels)
+        idx = findall(==(panel), d.panel)
+        terms = unique(d.term[idx])                       # first term at the top, as in R
+        ypos = Dict(term => length(terms) - i + 1 for (i, term) in enumerate(terms))
+        ax = Axis(fig[r + 2, 1]; xlabel = r == length(panels) ? spec.xlabel : "", title = panel, titlealign = :left,
+                  yticks = (collect(1:length(terms)), reverse(terms)))
+        vlines!(ax, [0.0]; color = :gray70, linestyle = :dot)
+        for i in idx
+            y = ypos[d.term[i]]
+            (isfinite(d.lo[i]) && isfinite(d.hi[i])) || continue          # no whisker where there is no interval
+            lines!(ax, [d.lo[i], d.hi[i]], [y, y]; color = :gray45)
+        end
+        scatter!(ax, d.estimate[idx], [ypos[d.term[i]] for i in idx]; color = _AP_BLUE, markersize = 9)
+    end
+    return fig
+end
+
+function _ap_breeding_values(spec)
+    d = spec.data
+    traits = haskey(d, :trait) ? unique(d.trait) : [nothing]
+    fig = _ap_figure(spec; ncols = length(traits))
+    for (c, trait) in enumerate(traits)
+        idx = trait === nothing ? collect(eachindex(d.value)) : findall(==(trait), d.trait)
+        ax = Axis(fig[3, c]; xlabel = spec.xlabel, ylabel = spec.ylabel, title = trait === nothing ? "" : string(trait))
+        hlines!(ax, [0.0]; color = :gray70, linestyle = :dot)
+        band_idx = [i for i in idx if isfinite(d.lo[i]) && isfinite(d.hi[i])]
+        if !isempty(band_idx)
+            band_idx = band_idx[sortperm(d.rank[band_idx])]
+            band!(ax, d.rank[band_idx], d.lo[band_idx], d.hi[band_idx]; color = (_AP_BLUE, 0.18))
+        end
+        scatter!(ax, d.rank[idx], d.value[idx]; color = _AP_BLUE, markersize = 5)
+    end
+    return fig
+end
+
+function _ap_g_matrix(spec)
+    traits = collect(string.(spec.traits))
+    p = length(traits)
+    fig = _ap_figure(spec; size = (620 + 40 * p, 520 + 30 * p), ncols = 2)
+    ax = Axis(fig[3, 1]; xticks = (collect(1:p), traits), yticks = (collect(1:p), traits), yreversed = true,
+              xticklabelrotation = pi / 4, aspect = DataAspect())
+    hm = heatmap!(ax, 1:p, 1:p, Matrix{Float64}(spec.matrix); colormap = _AP_DIVERGING, colorrange = (-1.0, 1.0))
+    d = spec.data
+    for k in eachindex(d.value)
+        text!(ax, findfirst(==(d.row[k]), traits), findfirst(==(d.col[k]), traits); text = d.label[k],
+              align = (:center, :center), fontsize = 11, color = abs(d.value[k]) > 0.6 ? :white : :black)
+    end
+    Colorbar(fig[3, 2], hm; label = "genetic correlation")
+    return fig
+end
+
+function _ap_g_geometry(spec)
+    d = spec.data
+    k = length(d.eigenvalue)
+    fig = _ap_figure(spec)
+    ax = Axis(fig[3, 1]; xlabel = spec.xlabel, ylabel = spec.ylabel, xticks = (collect(1:k), collect(string.(d.axis))))
+    barplot!(ax, collect(1:k), Float64.(d.eigenvalue); color = _AP_BLUE, width = 0.7)
+    for i in 1:k
+        isempty(d.label[i]) || text!(ax, i, d.eigenvalue[i]; text = d.label[i], align = (:center, :bottom), fontsize = 11)
+    end
+    return fig
+end
+
+function _ap_reaction_norm(spec)
+    d = spec.data
+    panels = ["genetic variance", "heritability"]
+    fig = _ap_figure(spec; size = (760, 560))
+    for (r, panel) in enumerate(panels)
+        idx = findall(==(panel), d.panel)
+        ax = Axis(fig[r + 2, 1]; title = panel, titlealign = :left, xlabel = r == 2 ? spec.xlabel : "")
+        lines!(ax, d.covariate[idx], d.value[idx]; color = _AP_BLUE, linewidth = 2)
+        scatter!(ax, d.covariate[idx], d.value[idx]; color = _AP_BLUE, markersize = 6)
+    end
+    return fig
+end
+
+function _ap_rr_eigenfunctions(spec)
+    d = spec.data
+    labels = spec.axis_labels
+    fig = _ap_figure(spec; size = (760, 160 + 170 * length(labels)))
+    for (r, lab) in enumerate(labels)
+        idx = findall(==(lab), d.axis_label)
+        ax = Axis(fig[r + 2, 1]; title = lab, titlealign = :left, xlabel = r == length(labels) ? spec.xlabel : "",
+                  ylabel = spec.ylabel)
+        hlines!(ax, [0.0]; color = :gray70, linestyle = :dot)
+        lines!(ax, d.covariate[idx], d.value[idx]; color = _AP_BLUE, linewidth = 2)
+    end
+    return fig
+end
+
+function _ap_rr_surface(spec)
+    S = Matrix{Float64}(spec.surface)
+    cov = Float64.(spec.covariate)
+    # a correlation surface is bounded by [-1, 1]; a covariance surface is centred at 0 without clipping
+    crange = spec.is_correlation ? (-1.0, 1.0) : (M = maximum(abs, S); M = M == 0 ? 1.0 : M; (-M, M))
+    fig = _ap_figure(spec; size = (700, 560), ncols = 2)
+    ax = Axis(fig[3, 1]; xlabel = spec.xlabel, ylabel = spec.ylabel, aspect = DataAspect())
+    hm = heatmap!(ax, cov, cov, S; colormap = _AP_DIVERGING, colorrange = crange)
+    Colorbar(fig[3, 2], hm; label = spec.is_correlation ? "genetic correlation" : "genetic covariance")
+    return fig
+end
+
+function _ap_manhattan(spec)
+    d = spec.data
+    fig = _ap_figure(spec)
+    ax = Axis(fig[3, 1]; xlabel = spec.xlabel, ylabel = spec.ylabel)
+    hlines!(ax, [spec.bonferroni_line]; color = _AP_RED, linestyle = :dash)
+    scatter!(ax, Float64.(d.index), Float64.(d.neglog10p); color = _AP_BLUE, markersize = 5)
+    text!(ax, 1.0, spec.bonferroni_line; text = "Bonferroni 0.05", align = (:left, :bottom), fontsize = 11, color = _AP_RED)
+    return fig
+end
+
+function _ap_qq(spec)
+    d = spec.data
+    fig = _ap_figure(spec)
+    ax = Axis(fig[3, 1]; xlabel = spec.xlabel, ylabel = spec.ylabel)
+    ablines!(ax, [0.0], [1.0]; color = _AP_RED, linestyle = :dash)
+    scatter!(ax, Float64.(d.expected), Float64.(d.observed); color = _AP_BLUE, markersize = 5)
+    return fig
+end
+
+# ── plot(fit): R's plot.hsquared_fit, drawn from `plot_data()` ───────────────────────────────────
+# Extends Makie's own `plot` so `plot(fit)` works once a backend is loaded (HSquared exports no `plot`).
+function Makie.plot(fit::HSquared.HSquaredFit; type = nothing, kwargs...)
+    d = HSquared.plot_data(fit; type = type)
+    fig = Figure(; size = (760, 460))
+    ax = Axis(fig[1, 1]; title = d.title, titlesize = 13, xlabel = d.xlabel, ylabel = d.ylabel)
+    if d.type == "variance"
+        n = length(d.data.estimate)
+        ok = findall(i -> isfinite(d.data.lo[i]) && isfinite(d.data.hi[i]), 1:n)
+        for i in ok
+            lines!(ax, [i, i], [d.data.lo[i], d.data.hi[i]]; color = :black)
+        end
+        scatter!(ax, collect(1:n), d.data.estimate; color = :black, markersize = 9)
+        hlines!(ax, [0.0]; color = :gray70, linestyle = :dot)
+        ax.xticks = (collect(1:n), d.data.component)
+        xlims!(ax, 0.5, n + 0.5)
+    else
+        scatter!(ax, d.data.fitted, d.data.residual; color = :black, markersize = 6)
+        hlines!(ax, [0.0]; color = :gray70, linestyle = :dot)
+    end
     return fig
 end
 

@@ -498,6 +498,52 @@ function _nelder_mead_converged(objective, result; kwargs...)
     return _nelder_mead_stationarity(objective, Optim.minimizer(result); kwargs...).stationary
 end
 
+# HSquared.jl #497: a NelderMead run that drifts down a flat log-variance
+# boundary never shrinks its simplex below `g_tol`, so it runs to the iteration
+# cap and Optim reports `converged = false` at a point that is the optimum.
+# A run that hit the cap with a variance share at or below this is treated as
+# settled on the boundary when, with the boundary variances set to the
+# `_NELDER_MEAD_BOUNDARY_SHARE` scale, (a) the interior coordinates pass the
+# shared stationarity check and (b) raising each boundary variance tenfold makes
+# the objective worse (the boundary optimality condition). Both are evaluated at
+# that share, not at the collapsed point: the sparse objective forms `1 / sigma_e2`,
+# and at a share near 1e-14 its rounding error (about 1e-2 on the #497 data) is
+# larger than the differences being tested. Otherwise `converged` stays false.
+const _NELDER_MEAD_COLLAPSED_SHARE = 1e-12
+
+function _two_variance_converged(objective, result)
+    x = Vector{Float64}(Optim.minimizer(result))
+    v = exp.(x)
+    free = _nelder_mead_interior(v)
+    if _nelder_mead_converged(objective, result; free = free)
+        # Optim's own verdict does not look at a boundary variance: it still has to pass the
+        # tenfold-worse check, or a run stuck on the wrong boundary is certified.
+        all(free) && return true
+        return _boundary_tenfold_worse(objective, x, v, free)
+    end
+    (Optim.converged(result) || all(free)) && return false
+    minimum(v) / sum(v) <= _NELDER_MEAD_COLLAPSED_SHARE || return false
+    boundary = log(_NELDER_MEAD_BOUNDARY_SHARE * sum(v))
+    x[.!free] .= boundary
+    _nelder_mead_stationarity(objective, x; free = free).stationary || return false
+    return _boundary_tenfold_worse(objective, x, v, free)
+end
+
+# Boundary optimality: with each boundary variance set to the `_NELDER_MEAD_BOUNDARY_SHARE` scale,
+# raising it tenfold makes the objective worse.
+function _boundary_tenfold_worse(objective, x, v, free)
+    x = copy(x)
+    boundary = log(_NELDER_MEAD_BOUNDARY_SHARE * sum(v))
+    x[.!free] .= boundary
+    base = objective(x)
+    for i in findall(.!free)
+        trial = copy(x)
+        trial[i] = boundary + log(10)
+        objective(trial) > base || return false
+    end
+    return true
+end
+
 # Coordinates of a log-variance vector that are not at the zero-variance
 # boundary, the `free` mask for `_nelder_mead_converged`.
 _nelder_mead_interior(variances) =
@@ -601,8 +647,7 @@ function fit_variance_components(
 
     isfinite(Optim.minimum(result)) || throw(ArgumentError("dense optimizer did not find a finite objective"))
     # Checked before any local that `objective` also assigns is read again (#424).
-    converged = _nelder_mead_converged(objective, result;
-                                       free = _nelder_mead_interior(exp.(Optim.minimizer(result))))
+    converged = _two_variance_converged(objective, result)
     variances = _try_positive_exp(Optim.minimizer(result))
     variances === nothing && throw(ArgumentError("dense optimizer did not return finite positive variances"))
     sigma_a2, sigma_e2 = variances
@@ -640,7 +685,10 @@ fitting path, and not a production sparse solver.
 `converged` is the optimizer stopping flag combined with the shared gradient and
 curvature check at the optimum (HSquared.jl #424). A variance share at or below
 `1e-6` is a boundary and is left out of that check, so `converged` does not
-certify a closed-boundary optimum. Exact zero
+certify a closed-boundary optimum. A run that reaches the iteration cap while
+drifting onto the boundary (share at or below `1e-12`) is reported as converged
+only if, at the `1e-6` share, the interior check passes and a larger boundary
+variance makes the objective worse (HSquared.jl #497). Exact zero
 components are unavailable in this positive log-variance parameterization;
 nonfinite proposals are rejected and nonfinite final results raise an error.
 
@@ -696,8 +744,7 @@ function fit_sparse_reml(
 
     isfinite(Optim.minimum(result)) || throw(ArgumentError("sparse optimizer did not find a finite objective"))
     # Checked before any local that `objective` also assigns is read again (#424).
-    converged = _nelder_mead_converged(objective, result;
-                                       free = _nelder_mead_interior(exp.(Optim.minimizer(result))))
+    converged = _two_variance_converged(objective, result)
     variances = _try_positive_exp(Optim.minimizer(result))
     variances === nothing && throw(ArgumentError("sparse optimizer did not return finite positive variances"))
     sigma_a2, sigma_e2 = variances
@@ -1055,6 +1102,25 @@ function _fit_ai_reml_diagnostics(
         step = _ai_newton_step(information, [score_a, score_e])
         last_newton_step = (step[1], step[2])
 
+        # Newton-decrement stationarity (HSquared.jl #504). The score is a
+        # difference of O(n) terms and, with an ill-conditioned relationship
+        # precision (e.g. singular MZ blocks stabilised by a ridge), carries
+        # roundoff far above `tol` at a point that is already the REML optimum.
+        # The Newton decrement s' I^-1 s / 2 is the REML log-likelihood the next
+        # step could still gain; log-likelihood differences are unit-free, so it
+        # is compared with `tol` directly. This certifies an interior optimum
+        # only: it needs a positive-definite information, a tiny last update,
+        # and both variance shares above the boundary share.
+        newton_decrement = 0.5 * (score_a * step[1] + score_e * step[2])
+        if last_relative_change < tol &&
+           isfinite(newton_decrement) && 0 <= newton_decrement < tol &&
+           information[1, 1] > 0 && det(information) > 0 &&
+           min(sigma_a2, sigma_e2) / (sigma_a2 + sigma_e2) > _AI_REML_RESIDUAL_BOUNDARY_SHARE
+            converged = true
+            termination_reason = "newton_decrement"
+            break
+        end
+
         # Defense-in-depth for a genuinely NON-FINITE Newton step (NaN/Inf) from a degenerate
         # AI information matrix: stop at the current finite, positive variance components with
         # `converged = false` — the V1-REML boundary contract ("finite positive ... never
@@ -1273,7 +1339,11 @@ function _genomic_endpoint_adjacent_improves(context, ratio, interior_ll, lower_
     return candidate.loglik > boundary.loglik
 end
 
-function _genomic_boundary_precheck(spec::AnimalModelSpec, provenance, kernel)
+# The digests of `Q` and `K` must match exactly. For a marker-built relationship they may instead
+# differ by rounding, for example when the digest was saved on another machine, but only if the
+# caller supplies the `markers` and `_genomic_matches_markers` passes. Without them it refuses.
+function _genomic_boundary_precheck(spec::AnimalModelSpec, provenance, kernel;
+                                    markers = nothing, marker_names = nothing)
     n = length(spec.y)
     p = size(spec.X, 2)
     spec.method == :REML || return (ok = false, reason = "non_reml_method")
@@ -1326,7 +1396,11 @@ function _genomic_boundary_precheck(spec::AnimalModelSpec, provenance, kernel)
     end
     _genomic_id_order_fingerprint(ids) == id_fingerprint ||
         return (ok = false, reason = "id_fingerprint_mismatch")
+    matches_markers() = source == "markers" && markers !== nothing &&
+        _genomic_matches_markers(provenance, kernel, Q, markers, ids, marker_names)
+    rebuilt = false # true once K and Q have both passed the tolerance check
     _genomic_matrix_fingerprint("Q_lambda", Q, ids) == precision_fingerprint ||
+        (rebuilt = matches_markers()) ||
         return (ok = false, reason = "precision_fingerprint_mismatch")
     K = nothing
     if source == "markers"
@@ -1343,7 +1417,8 @@ function _genomic_boundary_precheck(spec::AnimalModelSpec, provenance, kernel)
         kernel_fingerprint = provenance.kernel_fingerprint
         kernel_fingerprint isa AbstractString ||
             return (ok = false, reason = "invalid_genomic_provenance")
-        _genomic_matrix_fingerprint("K_lambda", K, ids) == kernel_fingerprint ||
+        rebuilt || _genomic_matrix_fingerprint("K_lambda", K, ids) == kernel_fingerprint ||
+            matches_markers() ||
             return (ok = false, reason = "kernel_fingerprint_mismatch")
         maximum(abs, Q * K - Matrix{Float64}(I, n, n)) <= 1e-8 ||
             return (ok = false, reason = "kernel_precision_mismatch")
@@ -1535,12 +1610,15 @@ function _fit_ai_reml_genomic_boundary_impl(
     spec::AnimalModelSpec;
     provenance,
     kernel = nothing,
+    markers = nothing,
+    marker_names = nothing,
     initial = (sigma_a2 = 1.0, sigma_e2 = 1.0),
     iterations::Integer = 100,
     tol::Real = 1e-8,
     em_warmup::Integer = 0,
 )
-    precheck = _genomic_boundary_precheck(spec, provenance, kernel)
+    precheck = _genomic_boundary_precheck(spec, provenance, kernel;
+                                          markers = markers, marker_names = marker_names)
     precheck.ok || return _genomic_boundary_unresolved(nothing, precheck.reason)
     ai = _fit_ai_reml_diagnostics(spec; initial = initial, iterations = iterations,
                                   tol = tol, em_warmup = em_warmup)
@@ -1633,6 +1711,8 @@ function _fit_ai_reml_genomic_boundary(
     spec::AnimalModelSpec;
     provenance,
     kernel = nothing,
+    markers = nothing,
+    marker_names = nothing,
     initial = (sigma_a2 = 1.0, sigma_e2 = 1.0),
     iterations::Integer = 100,
     tol::Real = 1e-8,
@@ -1640,7 +1720,8 @@ function _fit_ai_reml_genomic_boundary(
 )
     guarded = _genomic_boundary_numerical_guard(
         () -> _fit_ai_reml_genomic_boundary_impl(spec; provenance = provenance,
-            kernel = kernel, initial = initial, iterations = iterations,
+            kernel = kernel, markers = markers, marker_names = marker_names,
+            initial = initial, iterations = iterations,
             tol = tol, em_warmup = em_warmup),
         nothing, "numerical_factorization_failure")
     return guarded.result
@@ -2005,10 +2086,17 @@ function _try_positive_exp(values)
 end
 
 function _two_effect_dense(y, X, Z1, A1, Z2, A2, sigma1, sigma2, sigma_e2)
+    return _two_effect_dense_pre(y, X, Z1, A1, Z1 * A1 * transpose(Z1),
+                                 Z2, A2, Z2 * A2 * transpose(Z2), sigma1, sigma2, sigma_e2)
+end
+
+# Same as `_two_effect_dense` with `G1 = Z1*A1*Z1'`, `G2 = Z2*A2*Z2'` supplied: they do not
+# depend on the variances, so the REML optimiser builds them once (#415).
+function _two_effect_dense_pre(y, X, Z1, A1, G1, Z2, A2, G2, sigma1, sigma2, sigma_e2)
     n = length(y)
     V = Symmetric(
-        sigma1 .* (Z1 * A1 * transpose(Z1)) .+
-        sigma2 .* (Z2 * A2 * transpose(Z2)) .+
+        sigma1 .* G1 .+
+        sigma2 .* G2 .+
         sigma_e2 .* Matrix(1.0I, n, n),
     )
     _likelihood_check_finite("marginal covariance", V)
@@ -2183,11 +2271,13 @@ function _fit_two_effect_reml_dense(
     e1ids = _likelihood_effect_ids(e1ids, n1, "ids1")
     e2ids = _likelihood_effect_ids(e2ids, n2, "ids2")
     _warn_weak_identifiability((Z1d, Z2d), (A1, A2), n, ("effect 1", "effect 2"))
+    G1 = Z1d * A1 * transpose(Z1d)
+    G2 = Z2d * A2 * transpose(Z2d)
     function objective(p)
         variances = _try_positive_exp(p)
         variances === nothing && return Inf
         try
-            value = -_two_effect_dense(yv, Xd, Z1d, A1, Z2d, A2, variances...)[1]
+            value = -_two_effect_dense_pre(yv, Xd, Z1d, A1, G1, Z2d, A2, G2, variances...)[1]
             return isfinite(value) ? value : Inf
         catch err
             _likelihood_proposal_failure(err) && return Inf
@@ -2254,6 +2344,24 @@ function _uncertainty_component_steps(theta::AbstractVector, fd_step::Real)
     (isfinite(component_scale) && component_scale > 0) ||
         throw(ArgumentError("variance components must have a finite positive scale"))
     h = step .* max.(abs.(theta), 1e-3 * component_scale)
+    all(x -> isfinite(x) && x > 0, h) ||
+        throw(ArgumentError("fd_step must produce finite positive component steps"))
+    return h
+end
+
+# Covariance parameters use `_COV_STEP_FACTOR * fd_step` on the own-trait scale,
+# so the default `fd_step = 1e-4` gives a relative step of 1e-3. Variances keep
+# the plain relative step.
+const _COV_STEP_FACTOR = 10.0
+
+# Direct-maternal steps. Variances and the residual use the shared rule. The
+# covariance sigma_dm (index 3) takes `_COV_STEP_FACTOR * fd_step` times the
+# own-trait scale sqrt(sigma_ad * sigma_am), so a covariance near zero is not
+# stepped by about 1e-7.
+function _direct_maternal_component_steps(theta::AbstractVector, fd_step::Real)
+    h = _uncertainty_component_steps(theta, fd_step)
+    scale = sqrt(theta[1] * theta[2])
+    h[3] = _COV_STEP_FACTOR * Float64(fd_step) * scale
     all(x -> isfinite(x) && x > 0, h) ||
         throw(ArgumentError("fd_step must produce finite positive component steps"))
     return h
@@ -2467,7 +2575,9 @@ function _two_effect_ratio_interval_from_fit(
         (Float64.(y), Matrix{Float64}(X), Matrix{Float64}(Z1), _dense_relationship_inverse(Ainv1),
          Matrix{Float64}(Z2), _dense_relationship_inverse(Ainv2)) :
         (dense.yv, dense.Xd, dense.Z1d, dense.A1, dense.Z2d, dense.A2)
-    loglik(t) = _two_effect_dense(yv, Xd, Z1d, A1, Z2d, A2, t[1], t[2], t[3])[1]
+    G1 = Z1d * A1 * transpose(Z1d)
+    G2 = Z2d * A2 * transpose(Z2d)
+    loglik(t) = _two_effect_dense_pre(yv, Xd, Z1d, A1, G1, Z2d, A2, G2, t[1], t[2], t[3])[1]
 
     # observed information = −Hessian of the REML loglik (central finite differences)
     info = _reml_fd_information(loglik, theta, fd_step)
@@ -2839,7 +2949,7 @@ function _multi_effect_variance_component_covariance(
     sigma_e2::Real;
     fd_step::Real = 1e-4,
     unavailable::Symbol = :throw,
-    information::Symbol = :observed,
+    information = :observed,
 )
     unavailable in (:throw, :nothing) ||
         throw(ArgumentError("unavailable must be :throw or :nothing"))
@@ -2924,7 +3034,7 @@ function multi_effect_variance_component_covariance(
     sigmas::AbstractVector,
     sigma_e2::Real;
     fd_step::Real = 1e-4,
-    information::Symbol = :observed,
+    information = :observed,
 )
     return _multi_effect_variance_component_covariance(
         y, X, effects, sigmas, sigma_e2; fd_step = fd_step, unavailable = :throw,
@@ -2947,7 +3057,7 @@ function multi_effect_variance_component_standard_errors(
     sigmas::AbstractVector,
     sigma_e2::Real;
     fd_step::Real = 1e-4,
-    information::Symbol = :observed,
+    information = :observed,
 )
     K = length(effects)
     cov = multi_effect_variance_component_covariance(
@@ -3037,7 +3147,7 @@ function multi_effect_sum_ratio_interval(
     level::Real = 0.95,
     fd_step::Real = 1e-4,
     boundary_tol::Real = 1e-6,
-    information::Symbol = :observed,
+    information = :observed,
 )
     0 < level < 1 || throw(ArgumentError("level must be in (0, 1)"))
     boundary_tol = _validate_boundary_tol(boundary_tol)
@@ -3084,7 +3194,7 @@ function multi_effect_ratio_standard_errors(
     sigmas::AbstractVector,
     sigma_e2::Real;
     fd_step::Real = 1e-4,
-    information::Symbol = :observed,
+    information = :observed,
 )
     K = length(effects)
     cov = multi_effect_variance_component_covariance(
@@ -3148,7 +3258,7 @@ function multi_effect_uncertainty(
     level::Real = 0.95,
     fd_step::Real = 1e-4,
     boundary_tol::Real = 1e-6,
-    information::Symbol = :observed,
+    information = :observed,
 )
     0 < level < 1 || throw(ArgumentError("level must be in (0, 1)"))
     boundary_tol = _validate_boundary_tol(boundary_tol)
@@ -4110,6 +4220,13 @@ only the finite-difference Hessian at `fit.variance_components` is computed. The
 first form repeats the whole dense fit (#411), which is the dominant cost. The fit
 must come from these inputs; this is not checked beyond the dense-size guard.
 
+`fd_step` is the relative step for the three variances. The covariance `σ_dm` uses
+ten times `fd_step` times `sqrt(σ²_ad σ²_am)` (the default `1e-4` gives `1e-3`), so
+a covariance near zero still gets a usable step. A fit with `|r_am|` very close to 1
+can fail at this larger step and is reported as undefined, as at a boundary.
+Warning: an `fd_step` above about 1e-3 makes the covariance standard error worse,
+because the covariance uses ten times it.
+
 INTERVALS ARE ASYMPTOTIC / UNCALIBRATED (normal-`z` Wald / delta on the observed
 REML information; Fisher-`z` for `r_am`), NOT coverage-calibrated — the same house
 convention as every other interval helper. Variance-component Wald bounds are NOT
@@ -4180,7 +4297,7 @@ function _direct_maternal_interval_from_fit(fit, y, X, Zd, Zm, Ainv; level, fd_s
     end
 
     # observed information = −Hessian of the REML loglik (central finite differences)
-    h = _uncertainty_component_steps(theta, fd_step)
+    h = _direct_maternal_component_steps(theta, fd_step)
     H = _direct_maternal_fd_hessian(loglik, theta, h)
     all(isfinite, H) ||
         throw(ArgumentError("direct–maternal interval undefined: the REML surface is not " *
@@ -4334,11 +4451,14 @@ function _fit_repeatability_reml_dense(
     Xd = Matrix{Float64}(Xs)
     Zd = Matrix{Float64}(Zs)
     _warn_weak_identifiability_repeatability(Zd, A, n)
+    Ipe = Matrix(1.0I, size(A, 1), size(A, 1))
+    GA = Zd * A * transpose(Zd)
+    GI = Zd * Ipe * transpose(Zd)
     function objective(p)
         variances = _try_positive_exp(p)
         variances === nothing && return Inf
         try
-            value = -_repeatability_dense(yv, Xd, Zd, A, variances...)[1]
+            value = -_two_effect_dense_pre(yv, Xd, Zd, A, GA, Zd, Ipe, GI, variances...)[1]
             return isfinite(value) ? value : Inf
         catch err
             _likelihood_proposal_failure(err) && return Inf
@@ -4416,7 +4536,10 @@ function _repeatability_interval_from_fit(
     yv, Xd, Zd, A = dense === nothing ?
         (Float64.(y), Matrix{Float64}(X), Matrix{Float64}(Z), _dense_relationship_inverse(Ainv)) :
         (dense.yv, dense.Xd, dense.Zd, dense.A)
-    loglik(p) = _repeatability_dense(yv, Xd, Zd, A, p[1], p[2], p[3])[1]
+    Ipe = Matrix(1.0I, size(A, 1), size(A, 1))
+    GA = Zd * A * transpose(Zd)
+    GI = Zd * Ipe * transpose(Zd)
+    loglik(p) = _two_effect_dense_pre(yv, Xd, Zd, A, GA, Zd, Ipe, GI, p[1], p[2], p[3])[1]
     info = _reml_fd_information(loglik, theta, fd_step)
     if !(all(isfinite, info) && isposdef(info))
         return _repeatability_boundary_interval(t, level, true)
@@ -4959,7 +5082,18 @@ end
 # Both are consistent; on one dataset they differ (observed = 2 AI - expected for
 # a covariance linear in the components). See hsquared
 # dev-test/se-investigation/RESULTS.md for a measured comparison.
-function _validate_information(information::Symbol)
+function _validate_information(information)
+    if information isa AbstractString
+        throw(ArgumentError(
+            "information must be a Symbol (:ai or :observed), not a String; " *
+            "got $(repr(information)) — use information = :$(lowercase(strip(information)))",
+        ))
+    end
+    information isa Symbol ||
+        throw(ArgumentError(
+            "information must be :ai (average information) or :observed " *
+            "(finite-difference observed information); got $(repr(information))",
+        ))
     information in (:ai, :observed) || throw(ArgumentError(
         "information must be :ai (average information) or :observed " *
         "(finite-difference observed information); got :$information"))
@@ -5023,7 +5157,7 @@ This is a large-sample approximation and is unreliable on small samples, where t
 REML surface is flat and the matrix is ill-conditioned. Experimental; REML only.
 """
 function variance_component_covariance(fit::AnimalModelFit;
-                                       information::Symbol = :ai,
+                                       information = :ai,
                                        fd_step::Real = 1e-4)
     _require_converged_univariate_uncertainty(fit, "variance_component_covariance")
     fit.spec.method == :REML ||
@@ -5044,7 +5178,7 @@ Asymptotic standard errors of `(sigma_a2, sigma_e2)` for a REML fit, as a
 `NamedTuple`. See [`variance_component_covariance`](@ref) for the caveats.
 """
 function variance_component_standard_errors(fit::AnimalModelFit;
-                                            information::Symbol = :ai,
+                                            information = :ai,
                                             fd_step::Real = 1e-4)
     _require_converged_univariate_uncertainty(fit, "variance_component_standard_errors")
     cov = variance_component_covariance(fit; information = information, fd_step = fd_step)
@@ -5059,7 +5193,7 @@ for a REML fit, from [`variance_component_covariance`](@ref). Asymptotic; see th
 caveats there.
 """
 function heritability_standard_error(fit::AnimalModelFit;
-                                     information::Symbol = :ai,
+                                            information = :ai,
                                      fd_step::Real = 1e-4)
     _is_unidentified_ridge(fit) && return NaN
     _require_converged_univariate_uncertainty(fit, "heritability_standard_error")
@@ -5084,7 +5218,7 @@ fail independently should keep the standalone calls. Experimental; asymptotic, s
 [`variance_component_covariance`](@ref) for the caveats.
 """
 function variance_component_uncertainty(fit::AnimalModelFit; level::Real = 0.95,
-                                       information::Symbol = :ai,
+                                       information = :ai,
                                        fd_step::Real = 1e-4)
     _validate_information(information)
     return _variance_component_uncertainty(fit, level,
@@ -5352,7 +5486,7 @@ Both are large-sample approximations: on small samples the REML surface is flat,
 so the intervals are wide.
 """
 function heritability_interval(fit::AnimalModelFit; level::Real = 0.95, method::Symbol = :delta,
-                               information::Symbol = :ai, fd_step::Real = 1e-4)
+                                            information = :ai, fd_step::Real = 1e-4)
     0 < level < 1 || throw(ArgumentError("level must be in (0, 1)"))
     _validate_information(information)
     method in (:delta, :profile) ||
@@ -5467,7 +5601,8 @@ function _plot_interval_failure_reason(err)
 end
 
 """
-    variance_components_plot_data(fit::AnimalModelFit; level = 0.95)
+    variance_components_plot_data(fit::AnimalModelFit; level = 0.95,
+                                  information = :ai, fd_step = 1e-4)
 
 Plot-ready data for the variance-component + heritability forest figure (plotting
 set B): tidy parallel vectors `(term, estimate, lo, hi, panel, level,
@@ -5482,14 +5617,20 @@ including interrupts and programming errors, are rethrown. `interval_status` is
 `"experimental_asymptotic"` (NOT coverage-calibrated) when any interval is present,
 else `"none"`. `interval_method` is a coarse roll-up tag (`"asymptotic_reml"`):
 the VC-row whiskers are normal-Wald on the raw variance scale, the `h2`-row whisker
-is the logit-delta back-transform — both asymptotic, both from the REML AI matrix.
+is the logit-delta back-transform — both asymptotic, from the same information
+matrix as [`variance_component_covariance`](@ref) (`information = :ai` by default,
+or `:observed`; see [`variance_component_standard_errors`](@ref)).
 `supplied = false` is the honest-status hinge — these are ESTIMATED, unlike the
 descriptive supplied-`K_g`/`G` plot-data sets. Intervals are REML-only; a non-REML
 fit degrades gracefully to points-only (`lo`/`hi` all `NaN`, `interval_status =
 "none"`).
 """
-function variance_components_plot_data(fit::AnimalModelFit; level::Real = 0.95)
-    return _variance_components_plot_data(fit, level, variance_component_covariance)
+function variance_components_plot_data(fit::AnimalModelFit; level::Real = 0.95,
+                                     information = :ai, fd_step::Real = 1e-4)
+    _validate_information(information)
+    cov_builder = fit ->
+        variance_component_covariance(fit; information = information, fd_step = fd_step)
+    return _variance_components_plot_data(fit, level, cov_builder)
 end
 
 function _variance_components_plot_data(fit::AnimalModelFit, level, covariance_builder)

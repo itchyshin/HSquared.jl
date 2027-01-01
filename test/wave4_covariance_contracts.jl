@@ -52,3 +52,20 @@ end
     pe_full = merge(repeatability, (genetic_rank = nothing, loglik = -9.0))
     @test_throws ArgumentError covariance_structure_lrt(animal_null, pe_full)
 end
+
+
+@testset "genetic_correlation treats both triangles alike" begin
+    lower_heavy = [1e-30 0.0; 1e-13 1.0]
+    upper_heavy = transpose(lower_heavy)
+    @test_throws ArgumentError HSquared.genetic_correlation(lower_heavy)
+    @test_throws ArgumentError HSquared.genetic_correlation(Matrix(upper_heavy))
+    # Exactly symmetric inputs are unchanged.
+    C = [2.0 0.5; 0.5 1.0]
+    R = HSquared.genetic_correlation(C)
+    @test R ≈ [1.0 0.5 / sqrt(2.0); 0.5 / sqrt(2.0) 1.0]
+    @test R == transpose(R)
+    # A tiny asymmetry within tolerance gives a symmetric result.
+    C2 = [2.0 0.5; 0.5 + 1e-13 1.0]
+    R2 = HSquared.genetic_correlation(C2)
+    @test R2 == transpose(R2)
+end

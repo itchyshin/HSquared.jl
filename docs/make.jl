@@ -30,6 +30,7 @@ makedocs(;
     pages = [
         "Home" => "index.md",
         "Get started" => [
+            "Coming from R" => "coming-from-r.md",
             "Quick start" => "quickstart.md",
             "Data containers" => "data.md",
             "Pedigrees and Ainv" => "pedigree-ainv.md",

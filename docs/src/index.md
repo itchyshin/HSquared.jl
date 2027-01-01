@@ -9,7 +9,7 @@ hero:
   # question reading as one block; this is the same move in our teal.
   name: "HSquared<span class='hs-jl'>.jl</span>"
   text: "How much is genetic?"
-  tagline: "The Julia engine behind hsquared: sparse pedigrees, REML, EBVs, and heritability extractors. Experimental 0.9.0 release — an engine, not the package you type a formula into."
+  tagline: "The Julia engine behind hsquared: sparse pedigrees, REML, EBVs, and heritability extractors. Experimental 0.9.0 release, with an experimental formula interface for R users."
   image:
     src: /logo.png
     alt: "HSquared.jl hex mark (PROPOSAL): deep teal hexagon, three hollow gold pedigree rings, h-squared. Not a settled brand."
@@ -67,13 +67,15 @@ not version 1.0.
 
 `HSquared.jl` is the Julia engine twin of the R package
 [hsquared](https://itchyshin.github.io/hsquared/).
-This is not the package you type a formula into.
+Applied users should start in R. This package also accepts R's formula
+spelling, as an experimental interface.
 
 R users: start at `hsquared(y ~ sex + age + animal(1 | id, pedigree = ped))`,
 or the [hsquared pkgdown site](https://itchyshin.github.io/hsquared/).
-That is the applied-user interface. These pages document the engine.
+That is the applied-user interface. Most of these pages document the engine.
+To write the same formula in Julia, see [Coming from R](coming-from-r.md).
 
-`hsquared()` here still throws. Lower-level `fit_animal_model` and
+Lower-level `fit_animal_model` and
 `fit_ai_reml` exist as experimental engine paths, not the applied
 default. Choose a route before fitting, then read
 [Validation status](validation-status.md) before treating any result as
@@ -84,8 +86,9 @@ production-ready or reportable.
 This repository is still early. It has experimental validation-scale
 engine utilities — pedigree checks, sparse `Ainv`, low-level REML and
 Henderson MME solves, and extractors for heritability, EBVs, and PEV.
-Those are engine utilities, not a public formula API and not a
-production sparse pipeline. Engine `covered` rows are **not**
+Those are engine utilities, not a production sparse pipeline. An
+experimental formula interface sits on top of them: see
+[Coming from R](coming-from-r.md). Engine `covered` rows are **not**
 R-public covered. See [Validation status](validation-status.md) for the
 live ladder; do not read this page as a capability dump.
 

@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 320" role="img" aria-labelledby="title desc">
   <title id="title">R to Julia twin bridge</title>
-  <desc id="desc">Two-column diagram of the hsquared R to HSquared.jl bridge. Formula language stays in R; sparse y, X, Z CSC, pedigree indices, and target metadata cross the bridge; solvers stay in Julia; result_payload returns variance components, heritability, and breeding values. Default engine equals fit for the v0.1 path; other targets are opt-in experimental.</desc>
+  <desc id="desc">Two-column diagram of the hsquared R to HSquared.jl bridge. The R formula is read in R; sparse y, X, Z CSC, pedigree indices, and target metadata cross the bridge; solvers stay in Julia; result_payload returns variance components, heritability, and breeding values. Default engine equals fit for the v0.1 path; other targets are opt-in experimental.</desc>
   <defs>
     <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
       <path d="M 0 0 L 10 5 L 0 10 z" fill="#0072B2"/>
@@ -22,7 +22,7 @@
   <rect x="44" y="110" width="210" height="52" rx="3" fill="#ffffff" stroke="#E69F00" stroke-width="1.5"/>
   <text x="149" y="132" text-anchor="middle" font-family="IBM Plex Mono, Menlo, Consolas, monospace" font-size="11" fill="#0f2533">hsquared(y ~ ...)</text>
   <text x="149" y="150" text-anchor="middle" font-family="IBM Plex Mono, Menlo, Consolas, monospace" font-size="10.5" fill="#0f2533">model_spec() / extractors</text>
-  <text x="149" y="188" text-anchor="middle" font-family="IBM Plex Sans, Helvetica Neue, Arial, sans-serif" font-size="11.5" fill="#64748b">stays in R</text>
+  <text x="149" y="188" text-anchor="middle" font-family="IBM Plex Sans, Helvetica Neue, Arial, sans-serif" font-size="11.5" fill="#64748b">read in R</text>
   <text x="149" y="208" text-anchor="middle" font-family="IBM Plex Sans, Helvetica Neue, Arial, sans-serif" font-size="11" fill="#94a3b8">summaries / S3 / pkgdown</text>
   <text x="149" y="236" text-anchor="middle" font-family="IBM Plex Sans, Helvetica Neue, Arial, sans-serif" font-size="11" fill="#94a3b8">JuliaCall session glue</text>
 

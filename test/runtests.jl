@@ -9,6 +9,41 @@ using Random  # seeded fixtures only (e.g. the repeatability-interval test); det
 using JSON3   # P0.5 payload-v2 cross-lane parity testset
 
 include(joinpath(@__DIR__, "..", "comparator", "prepare_blupf90_multitrait.jl"))
+# CI PR tier: TEST_FILES is a comma-separated list relative to test/.
+_ci_test_files = get(ENV, "TEST_FILES", "")
+for _ci_arg in ARGS
+    startswith(_ci_arg, "--test-files=") && (global _ci_test_files = replace(_ci_arg, "--test-files=" => ""; count=1))
+end
+_ci_selected_list = String[]
+if !isempty(_ci_test_files)
+    for _ci_file in split(_ci_test_files, ",")
+        _ci_name = String(_ci_file)
+        _ci_path = joinpath(@__DIR__, _ci_name)
+        if occursin(r"^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*$", _ci_name) &&
+           !(".." in split(_ci_name, "/")) && endswith(_ci_name, ".jl") &&
+           _ci_name != "runtests.jl" && isfile(_ci_path)
+            push!(_ci_selected_list, _ci_name)
+        else
+            @warn "Unknown test file; running the full suite" file=_ci_name
+            empty!(_ci_selected_list)
+            break
+        end
+    end
+end
+if !isempty(_ci_selected_list)
+    println("CI: running ", length(_ci_selected_list), " selected test file(s)")
+    @testset "Selected PR tests" begin
+        for _ci_selected_file in _ci_selected_list
+            println("CI selected: ", _ci_selected_file)
+            include(joinpath(@__DIR__, _ci_selected_file))
+        end
+    end
+    # Keep the full suite at top level (modules and world age require this).
+    # Pkg.test runs this file in a separate process.
+    flush(stdout)
+    flush(stderr)
+    exit(0)
+end
 include("test_selinv_trace_contracts.jl")
 include("test_pedigree_inbred_known_parent.jl")
 include("test_ordered_probit_cutpoint_rails.jl")
@@ -28,11 +63,24 @@ include("test_issue_413_two_effect_scale_warning.jl")
 include("test_issue_413_scale_aware_start.jl")
 include("test_issue_429_false_residual_boundary.jl")
 include("test_issue_424_nelder_mead_convergence.jl")
+include("test_issue_497_sparse_reml_mrode3_boundary.jl")
+include("test_issue_426_ace_boundary_optimum.jl")
 include("test_issue_416_weak_identifiability_warning.jl")
 include("test_issue_416_sibling_fitters_warning.jl")
 include("test_issue_407_docs_note.jl")
 include("test_issue_412_monotone_ai_reml.jl")
 include("test_issue_275_mixedmodels_surface.jl")
+
+# The R-like API, each file in its own module so its helpers stay out of the tests below.
+for file in ("test_r_oracle_files", "test_parity_spec", "test_hs_formula", "test_hs_gwas",
+             "test_hs_results", "test_hs_route", "test_hs_frontend",
+             "test_hs_end_to_end", "test_hs_formula_targets", "test_hs_names",
+             "test_hs_ledger_rows", "test_hs_not_a_fit", "test_hs_data_print", "test_hs_names_r")
+    sandbox = Module(Symbol(file))
+    Core.eval(sandbox, :(include(path) = Base.include($sandbox, path)))
+    Core.eval(sandbox, :(using HSquared, Test, LinearAlgebra, SparseArrays, Random, Statistics))
+    Base.include(sandbox, joinpath(@__DIR__, file * ".jl"))
+end
 
 # dense NRM helper lives in src now: HSquared._numerator_relationship (src/pedigree.jl)
 
@@ -168,6 +216,9 @@ include("test_aqua.jl")
         :epistasis,
         :relmat,
         :precision,
+        :group,
+        :unknown_parent_group,
+        :inbreeding,
     )
     @test planned_model_terms() == (
         :genomic,
@@ -187,6 +238,9 @@ include("test_aqua.jl")
         :epistasis,
         :relmat,
         :precision,
+        :group,
+        :unknown_parent_group,
+        :inbreeding,
     )
 
     grammar = formula_status()
@@ -196,22 +250,26 @@ include("test_aqua.jl")
     @test length(grammar) == 20
     @test [row.term for row in grammar][1] == "animal(1 | id, pedigree = ped)"
     @test grammar[end].term == "animal(trait | id, pedigree = ped, cov = fa(K = 2))"
-    @test [row.syntax_status for row in grammar][1] == "engine bridge"
-    @test [row.fitting_status for row in grammar][1] == "experimental Julia engine route only"
+    @test grammar[1].syntax_status == "parsed"
+    @test grammar[1].fitting_status == "experimental"
+    # The table says a term fits exactly when hsquared() has a route for it.
+    routed = setdiff(union([:animal], keys(HSquared._EFFECT_TARGETS)), [:iid_effects, :metafounder])
+    @test Set(HSquared.FITTED_FORMULA_TERMS) == Set(routed)
+    @test count(row -> row.syntax_status == "parsed", grammar) == length(routed)
     @test all(row.fitting_status == "not available" for row in grammar if row.syntax_status in ("reserved", "planned"))
     @test "permanent(1 | id)" in [row.term for row in grammar]
     @test "precision(1 | id, Q = Q)" in [row.term for row in grammar]
     @test "genomic(1 | id, Ginv = Ginv)" in [row.term for row in grammar]
     @test any(row.syntax_status == "planned" for row in grammar)
-    @test Set(row.syntax_status for row in grammar) == Set(["engine bridge", "reserved", "planned"])
-    @test occursin("R owns and parses", grammar[1].current_behavior)
+    @test Set(row.syntax_status for row in grammar) == Set(["parsed", "reserved", "planned"])
+    @test occursin("experimental", grammar[1].current_behavior)
     @test occursin("R cov = fa() formula syntax remains reserved", grammar[end].current_behavior)
     @test occursin("expert-control route", grammar[end].current_behavior)
     @test !any(occursin("GLLVM", row.term) for row in grammar)
 
     validation = validation_status()
     @test validation isa ValidationStatus
-    @test length(validation) == 56
+    @test length(validation) == 57
     # A18: Documenter status table must stay generated from validation_status().
     status_page = read(joinpath(@__DIR__, "..", "docs", "src", "validation-status.md"), String)
     @test occursin("BEGIN GENERATED validation-status-table", status_page)
@@ -651,12 +709,16 @@ include("test_aqua.jl")
         end
 
         @test err isa ArgumentError
-        @test occursin("`$(name)()` is a reserved formula term", sprint(showerror, err))
-        @test occursin("formula-term route is not implemented", sprint(showerror, err))
+        if name in HSquared.FITTED_FORMULA_TERMS
+            @test occursin("Use it inside a formula", sprint(showerror, err))
+        else
+            @test occursin("`$(name)()` is a reserved formula term", sprint(showerror, err))
+            @test occursin("formula-term route is not implemented", sprint(showerror, err))
+        end
         @test !occursin("no genomic prediction", sprint(showerror, err))
     end
 
-    @test_throws Phase0NotImplementedError hsquared(nothing)
+    @test_throws HSquaredError hsquared(nothing)
     @test_throws Phase0NotImplementedError fit_animal_model(nothing)
 end
 
@@ -11257,9 +11319,11 @@ include("test_issue_422_ridge_se_refused.jl")
 include("test_issue_433_plot_interval_errors.jl")
 include("test_issue_434_repeatability_interval.jl")
 include("test_issue_425_fd_step_scale.jl")
+include("test_proposal_cov_fd_step.jl")
 include("test_issue_428_heritability_profile_clamping.jl")
 include("test_issue_437_nonconverged_uncertainty.jl")
 include("test_issue_415_two_effect_sparse_route.jl")
+include("test_issue_415_dense_covariance_hoist.jl")
 include("test_issue_438_marker_scan_sigma_e2.jl")
 include("test_issue_427_mc_reml_status.jl")
 include("test_api_docstrings.jl")
@@ -11280,6 +11344,19 @@ include(joinpath(@__DIR__, "test_relationship_diag_1pF.jl"))
 include(joinpath(@__DIR__, "genetic_gllvm_trait_effects.jl"))
 
 include(joinpath(@__DIR__, "fa_independent_dense_reml.jl"))
+include(joinpath(@__DIR__, "test_auto_fa_rank.jl"))
+include(joinpath(@__DIR__, "arc1_exact_objectives.jl"))
+include(joinpath(@__DIR__, "arc1_optimizer_contracts.jl"))
+include(joinpath(@__DIR__, "arc1_fa_v2_contracts.jl"))
+include(joinpath(@__DIR__, "arc1_fa_factors.jl"))
+include(joinpath(@__DIR__, "arc1_profiles.jl"))
+include(joinpath(@__DIR__, "arc1_bootstrap.jl"))
+include(joinpath(@__DIR__, "arc1_interfaces.jl"))
+include(joinpath(@__DIR__, "arc1_fixes_iface.jl"))
+include(joinpath(@__DIR__, "arc1_fixes_boot.jl"))
+include(joinpath(@__DIR__, "arc1_fixes_fa.jl"))
+include(joinpath(@__DIR__, "arc1_fixes_prof.jl"))
+include(joinpath(@__DIR__, "arc1_fixes_ratio.jl"))
 include(joinpath(@__DIR__, "bootstrap_convergence_contract.jl"))
 include(joinpath(@__DIR__, "wave1_numerical_contracts.jl"))
 include(joinpath(@__DIR__, "wave1_stationarity_contracts.jl"))
@@ -11392,6 +11469,7 @@ include("likelihood_helper_identity_regression.jl")
 # Hosted rounding regression, isolated from existing fixture namespaces.
 module HostedGenomicEndpointRoundoff
 include("wave4_genomic_endpoint_roundoff.jl")
+include("test_genomic_construction_fingerprint.jl")
 end
 
 # Hosted true-residual regression, isolated from existing fixture namespaces.
@@ -11420,3 +11498,14 @@ include("test_issue_411_interval_from_fit.jl")
 include("test_issue_266_skip_pev_reliability.jl")
 include("test_issue_411_409_no_redensify_no_rebuild.jl")
 include("test_se_information_switch.jl")
+include("test_issue_503_information_kwarg.jl")
+include("test_issue_504_ai_reml_start_independent_converged.jl")
+
+# HJ1 — src/ tail coverage (tests only).
+include("test_coverage_validation_status.jl")
+include("test_coverage_likelihood_helpers.jl")
+include("test_coverage_bridge_payload_tail.jl")
+include("test_coverage_data_show.jl")
+include("test_coverage_nongaussian_tail.jl")
+include("test_coverage_multivariate_gamma.jl")
+include("test_coverage_iterative_mc_helpers.jl")

@@ -2,6 +2,130 @@
 
 ## Unreleased
 
+- Fixed #44 and #49: experimental `:nbinom` Laplace REML stabilizes log
+  probability, score and observed curvature near the Poisson limit and at extreme
+  log means; an interior estimate must beat the upper size bound at the same
+  genetic variance before convergence is reported.
+
+- New, experimental and opt-in: the Arc 1 functions. `select_fa_rank()` compares no shared genetic
+  factor with one shared genetic factor for four traits; you must name its `optimizer_policy`,
+  `"arc1_v1"` or `"arc1_v2"`. `arc1_profile_repeatability()` and
+  `arc1_confint()` give profile intervals for a repeatability model. `arc1_bootstrap()` gives
+  bootstrap intervals that repeat the whole selection. No default fit changes. How often the selector
+  is right and whether the intervals cover are unknown.
+  - The `arc1_v1` and `arc1_v2` policies refuse a constant trait and any trait whose variance is below
+    0.1 in its recorded units. They reject a start that stops on a boundary while the likelihood still
+    rises, and they give no selection when an attempt that was not accepted has a higher likelihood
+    than the chosen fit.
+  - Profile results give no estimates when the point fit fails or when the design cannot determine the
+    residual variance. When the design cannot separate the additive and permanent-environment
+    variances, those two and heritability are withheld; residual variance, and sometimes
+    repeatability, is still given. A profile point is refused when a higher likelihood was found at
+    the same value, and one refused point can withhold the whole interval.
+  - `arc1_bootstrap()` forms no interval when `B` is below 41. Its bounds use successful refits only,
+    and its lower bound can never be 0.
+
+- Changed (behaviour): the nominal columns of `gwas(...; method = "single", genome_wide = true)`
+  (`se`, `z`, `chisq`, `lod`, `p_value`, `bonferroni_p`, `bh_qvalue`) are now those of the plain
+  `method = "single"` scan, as in R. They used the fit's residual variance alone and left out the
+  animal variance, so their p-values could be far too small. In 1,000 simulated datasets with no
+  effect (300 unrelated animals, 20 markers, a variance of 1 split in the fit as 0.5 animal and 0.5
+  residual), 0.492 had a `bonferroni_p` of 0.05 or less before and 0.057 after. The `threshold` in
+  `calibration` moves to the scale of the `lod` column, so the same markers are at or above it as
+  before. `genome_wide_p` and `genome_wide_marker_scan()` do not change. The nominal columns are
+  still not genome-wide calibrated. When plain `method = "single"` refuses the data because a marker
+  regression leaves no residual variance or no residual degrees of freedom, `genome_wide = true` now
+  refuses it too. No other scan changes, and `public_covered_count` stays 7.
+
+- Changed, and calls that used to run now stop: `gwas(...; method = "single", genome_wide = true)`
+  refuses a fit in which an animal has more than one record, or two animals with records are related
+  in the fit's pedigree (they share an ancestor, or one is an ancestor of the other), with the same
+  message as R. The permutation test treats records as interchangeable, so in those cases it reported
+  too many false positives (measured rates in the help for `gwas`). The calibration is for unrelated
+  animals with one record each, as far as the pedigree shows; relatives missing from the pedigree are
+  not detected. The printed result says so. `genome_wide_marker_scan()` receives no pedigree and
+  cannot check; its help now warns. With unrelated animals and one record each a default fit is
+  usually refused because it did not converge, since REML cannot separate the two variances; the help
+  for `gwas` shows how to supply them. The scans of `gwas()` without `genome_wide` are
+  unchanged; the text printed for `method = "single"` now names the limit. The status row keeps its
+  status with a narrower scope, and `public_covered_count` stays 7.
+
+- New: the provenance of a genomic fit from markers has a `construction_fingerprint`, a digest of
+  the individuals and their order, the marker values and names, the method, the allele-frequency
+  source, the ridge, and a recipe version. No computed matrix goes into it, so it is the same on
+  every computer. `kernel_fingerprint` and `precision_fingerprint` hash every bit of computed
+  matrices, so they can differ between computers when the matrices agree to rounding. They stay as
+  records of one run and should not be used to compare fits from two computers. The field is empty
+  for a supplied `Ginv`, whose `precision_fingerprint` is already a digest of an input. The internal
+  genomic boundary check still refuses a matrix whose digest does not match. It now also accepts
+  a marker-built matrix that differs only by rounding (relative tolerance `1e-10`), but only when the
+  caller gives it the markers to rebuild the matrix from. No R or Julia user route does that yet,
+  so no fit you run today is newly accepted. No estimate changes.
+
+- Changed: standard errors from `multivariate_covariance_standard_errors()` and
+  `direct_maternal_interval()` change where a covariance is near zero. The
+  finite-difference step for a covariance is now ten times `fd_step` times the
+  own-trait standard deviation (for a direct-maternal fit, times the square root of
+  the product of the two variances), so it no longer shrinks to about 1e-7 there. The
+  meaning of an explicit `fd_step` for covariances also changes: it is no longer
+  scaled by the size of the covariance. An `fd_step` above about 1e-3 makes
+  covariance standard errors worse. Agreement with the exact formula is checked
+  only in the test cases (two traits and direct-maternal with a covariance near zero,
+  three traits with small covariances). It does not hold in general: when a trait's
+  genetic variance is close to zero relative to its own residual variance, the
+  standard error of that variance can be badly off (5% to 18% in three simulated
+  datasets, 32% in another), or the function can refuse with an error. A small ratio
+  that comes only from measurement units does not cause this.
+
+- Changed: the warning for a `target = "multivariate"` fit that did not converge now says that, if
+  the iterations used equal the limit (2000 by default), the optimizer stopped at the limit before
+  the fit finished, and shows how to raise it: set `iterations` in your existing `engine_control` to a larger value than your
+  current limit (for example `10000`) and keep its other entries (`target`, `genetic_structure`, `rank`,
+  `julia_project`). Replacing `engine_control`
+  with `(iterations = 10000,)` alone would refit a different model (an unstructured G instead of a
+  factor-analytic one). Only the text changes; no fit changes.
+
+- Changed: `gwas()` now refuses a fit that has a variance component besides `animal` and
+  `residual`, such as `permanent` or `common_env`, with the same message as R. It used to scan
+  the fit as if that variance were absent, which could make the standard errors too small. The message also says that the
+  variance left out then goes into the animal variance, the residual, or both, so heritability
+  should not be read from the animal-only fit. Only the methods that use the variances refuse
+  (`"mixed"`, `"loco"`, and `"single"` with `genome_wide = true`, which passes the fit's residual
+  variance to the scan). Plain `method = "single"` reads neither variance, so it works on such a fit
+  and gives the same scan as the animal-only fit. Fits with only `animal` and `residual` are unchanged.
+
+- New, experimental: `hsquared()` fits models from R's formula spelling,
+  `hsquared(@hs(y ~ sex + animal(1 | id, pedigree = ped)), dat)`, with R's result
+  functions, `hs_control()` and `gwas()`. It covers the model types the R package
+  can fit. The answers were compared with saved answers from R, which runs most of
+  its models through this same engine, so this checks the interface and not the
+  statistics. See [Coming from R](coming-from-r.md) for the differences. No model
+  changes status and `public_covered_count` stays 7. `hsquared()` used to throw
+  `Phase0NotImplementedError`. `StatsAPI` and `Tables` are new dependencies.
+
+- Changed: `formula_status()` marks the terms a formula can fit as `parsed`, and
+  spells the maternal term `maternal_genetic(1 | dam)`, the form that is accepted.
+
+- Fixed: `nongaussian_heritability()` returned `NaN` for observation-scale h2 of
+  Poisson and Gamma log-link models at extreme `mu` (for example `mu = 400`),
+  because intermediate `lambda^2` overflowed to `Inf` (`Inf / Inf`) or underflowed
+  (`0 / 0`). The observation-scale h2 now uses the algebraically equal cancelled
+  forms already used by `nongaussian_three_field_payload()`. Same estimand; ordinary
+  inputs agree to rounding.
+
+- Fixed: `genetic_correlation(C)` could return an asymmetric matrix, and could
+  accept `C` while rejecting `transpose(C)`, when `C` was asymmetric within the
+  symmetry tolerance and traits had very different scales. `Symmetric` reads only
+  the upper triangle, so a lower-triangle entry could bypass the
+  positive-semidefinite check after trait scaling and then be clamped. `C` is now
+  symmetrized after the symmetry check. Exactly symmetric inputs are unchanged.
+
+- Fixed #503: post-fit SE helpers now validate `information` before Julia's
+  keyword typing, so a `String` (for example from a JSON bridge) raises a clear
+  `ArgumentError` instead of `TypeError`. `variance_components_plot_data` accepts
+  `information` and `fd_step` and uses the same matrix as
+  `variance_component_covariance`. Defaults unchanged; strings are not coerced.
+
 - Authorship: added co-authors Yefeng Yang (ORCID 0000-0002-8610-4016) and
   Szymon Drobniak (ORCID 0000-0001-8101-6247) in `Project.toml`, `CITATION.cff`,
   and Documenter `authors`; Shinichi Nakagawa remains primary contact. No
