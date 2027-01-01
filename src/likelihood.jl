@@ -3522,6 +3522,11 @@ end
 # cache artefact as if it were a property of the data.
 function _multi_reml_loglik!(ws::_MultiREMLWorkspace, sigmas::AbstractVector,
                              sigma_e2::Real)
+    ll, beta, us, _ = _multi_reml_evaluate!(ws, sigmas, sigma_e2)
+    return ll, beta, us
+end
+
+function _multi_reml_evaluate!(ws::_MultiREMLWorkspace, sigmas, sigma_e2)
     K = length(ws.Ainvs)
     length(sigmas) == K || throw(ArgumentError("sigmas length must match number of effects"))
     ss = [_likelihood_positive("sigma[$i]", s; precision = true) for (i, s) in enumerate(sigmas)]
@@ -3558,7 +3563,7 @@ function _multi_reml_loglik!(ws::_MultiREMLWorkspace, sigmas::AbstractVector,
     quad += dot(residual, residual) / se2
     loglik = -0.5 * ((n - nfixed) * log(2 * pi) + logdetR + logdetG + logdetC + quad)
     _likelihood_result_finite(loglik, beta, us...)
-    return loglik, beta, us
+    return loglik, beta, us, quad
 end
 
 # Average-information matrix of the K-effect REML objective at (sigmas, sigma_e2):
@@ -3570,6 +3575,11 @@ end
 function _multi_reml_ai_information!(ws::_MultiREMLWorkspace, sigmas::AbstractVector,
                                      sigma_e2::Real)
     _, beta, us = _multi_reml_loglik!(ws, sigmas, sigma_e2)
+    _, W = _multi_reml_working_variates(ws, beta, us, sigmas, sigma_e2)
+    return Symmetric(_multi_reml_information(ws, W, sigma_e2))
+end
+
+function _multi_reml_working_variates(ws, beta, us, sigmas, sigma_e2)
     K = length(us)
     e = copy(ws.yv)
     e .-= ws.Xs * beta
@@ -3580,11 +3590,15 @@ function _multi_reml_ai_information!(ws::_MultiREMLWorkspace, sigmas::AbstractVe
         W[:, i] = zu ./ sigmas[i]
     end
     W[:, K + 1] = e ./ sigma_e2
+    return e, W
+end
+
+function _multi_reml_information(ws, W, sigma_e2)
     PW = similar(W)
-    for j in 1:(K + 1)
+    for j in axes(W, 2)
         PW[:, j] = _reml_project(ws.factor, ws.Xs, ws.Zf, W[:, j], sigma_e2, ws.nfixed)
     end
-    return Symmetric(0.5 .* (transpose(W) * PW))
+    return 0.5 .* (transpose(W) * PW)
 end
 
 """
@@ -3681,19 +3695,19 @@ evidence — recovery checkpoints, pre-declared bias/MCSE gates — was run from
 
 Each iteration assembles the sparse Henderson MME coefficient matrix
 `C = [X'R⁻¹X X'R⁻¹Z; Z'R⁻¹X Z'R⁻¹Z + blockdiag(Aᵢ⁻¹/σᵢ²)]` (`R = σ_e²·I`),
-sparse-Cholesky factorizes it ONCE, reads each block's REML score
+uses sparse Cholesky factorization, reads each block's REML score
 `∂ℓ/∂σᵢ² = −0.5·(qᵢ − tr(Aᵢ⁻¹C^{uᵢuᵢ})/σᵢ² − uᵢ'Aᵢ⁻¹uᵢ/σᵢ²)/σᵢ²`
 from the BLUP solution and the **Takahashi selected inverse**
 (`selinv_block_traces`, the `tr(Aᵢ⁻¹C^{uᵢuᵢ})` terms — no dense inverse is
 formed), assembles the `(K+1)×(K+1)` average-information matrix from working-variate
-re-solves that reuse the same Cholesky factor, and takes an AI/Newton step with
-step-halving to keep every component positive. An interior fit reports
-convergence only when both the previous relative variance update and the
-evaluated-point score, scaled by the largest variance and residual degrees of
-freedom, are below tolerance. This is not a boundary KKT check. An optional
-EM-REML warm-start
-(`em_warmup`, default `0` = byte-identical to the pure AI path) hands the AI step a
-good in-bounds start.
+re-solves that reuse the same Cholesky factor, and backtracks to preserve the
+REML objective up to numerical precision. For `K > 1`, the fit first profiles
+the common scale at the starting ratios. At a numerical zero a nonpositive
+score pins the random variance for the current step. A positive score releases
+it. Convergence requires both a small relative update and a small projected
+score scaled by the largest variance and residual degrees of freedom. The
+residual stays strictly positive. An optional EM warm-start (`em_warmup`,
+default `0`) precedes AI updates.
 
 REDUCTIONS: selected converged small-data `K = 2` and `K = 3` fixtures agree
 with dense [`fit_multi_effect_reml`](@ref) after aligning the REML likelihood
@@ -3703,9 +3717,11 @@ These checks do not establish accuracy near a variance boundary. Returns a
 `beta`, the `K` BLUPs (`effects = [(ids, values), …]`), `loglik`
 (`LOGLIK_CONVENTION_FULL`, identical to `fit_ai_reml`),
 `loglik_convention = :reml_full_constant`, `loglik_full_constant_offset = 0.0`,
-`loglik_comparable_across_routes = true`, `converged`, `iterations`,
+`loglik_comparable_across_routes = true`, `converged`, `iterations`, `status`,
 per-component `boundary` flags (`σᵢ²/total < 1e-6`), and
-`estimator = :sparse_multi_effect_aireml`. Raw dense
+`estimator = :sparse_multi_effect_aireml`. A successful fit has `status`
+`"boundary"` if the final step pins any component and `"converged"` otherwise.
+Both have `converged = true`. Raw dense
 [`fit_multi_effect_reml`](@ref) / [`fit_repeatability_reml`](@ref) `loglik`
 uses `LOGLIK_CONVENTION_OMIT_2PI` — convert with
 `comparable_loglik` before AIC / LRT across routes (#365).
@@ -3715,11 +3731,12 @@ direct–maternal 2×2 `G`). The sparse machinery has selected dense reduction
 checks, but its scale/performance is NOT yet benchmarked (measure-first;
 `sim/phase5_sparse_aireml_benchmark.jl` is the opt-in scaffold) and it is NOT the
 public default fit path. On uninformative/non-identified data a component can
-approach the `σ²→0` boundary; numerical score accuracy there is unresolved.
-When boundary-triggered streamed scores would exceed the column budget, the
-iterate takes an EM step instead of aborting (#441). If that EM step cannot
-stay finite and positive, `status` is `boundary_score_unresolved` and
-`boundary` is missing rather than a share-rule verdict from that iterate.
+approach zero. When exact streamed traces would exceed the column budget,
+`K > 1` fits approximate the affected traces by extrapolation from two nearby
+positive variances for search steps only. The final KKT check uses exact
+traces even above the budget. An EM step backs up unsuccessful AI proposals. If the
+score is unavailable and EM fails, `status` is `boundary_score_unresolved`
+and `boundary` is missing.
 Inspect `converged` before using a returned estimate. Before fitting, a fit-free
 rank check warns when the stacked `vec(Zᵢ Kᵢ Zᵢ')` and identity have rank below
 `K + 1` at a numerical tolerance (for example animal + dam with one sire per dam,
@@ -3752,7 +3769,7 @@ function fit_sparse_multi_effect_aireml(
     ws = _multi_reml_workspace(y, X, effects)
     K = length(effects)
     Zs = ws.Zs; Ainvs = ws.Ainvs; qs = ws.qs
-    yv = ws.yv; Xs = ws.Xs; n = ws.n; nfixed = ws.nfixed
+    n = ws.n; nfixed = ws.nfixed
     _warn_weak_identifiability_sparse(Zs, Ainvs, n, ["effect $i" for i in 1:K])
 
     if ids === nothing
@@ -3805,136 +3822,89 @@ function fit_sparse_multi_effect_aireml(
               for (i, s) in enumerate(sigmas)]
     sigma_e2 = _finite_positive_variance_float64("initial residual variance", sigma_e2)
 
-    # Contiguous global offset of each random block within [β; u_1; …; u_K], and
-    # the stacked random design — both σ-invariant, both carried by the workspace.
-    offsets = ws.offsets
-    nrandom = sum(qs)
-    Zf = ws.Zf
-
-    # EM-REML warm-start (closed-form, monotone, in-bounds): σᵢ² = (uᵢ'Aᵢ⁻¹uᵢ +
-    # tr(Aᵢ⁻¹C^{uᵢuᵢ}))/qᵢ, σ_e² = e'e/(n − p − Σq + Σ tr(Aᵢ⁻¹C^{uᵢuᵢ})/σᵢ²).
-    for _ in 1:max(0, em_warmup)
-        lhs, rhs = _assemble_lhs_rhs!(ws, sigmas, sigma_e2)
-        factor = try
-            _factorize!(ws)
-        catch err
-            err isa LinearAlgebra.PosDefException && break
-            rethrow(err)
+    # Profile the common multiplier at the supplied ratios. For V -> cV
+    # the optimum is c = y'Py/(n-p). Keep the K=1 reduction intact.
+    loglik, beta, us, quad = _multi_reml_evaluate!(ws, sigmas, sigma_e2)
+    scale = quad / (n - nfixed)
+    theta = [sigmas; sigma_e2]
+    if K > 1 && isfinite(scale) && scale > 0
+        scaled = _multi_reml_ascent!(ws, theta, theta .* scale, loglik)
+        if scaled === nothing
+            # Restore the original factor if rounding rejected the scale step.
+            loglik, beta, us = _multi_reml_loglik!(ws, sigmas, sigma_e2)
+        else
+            sigmas, sigma_e2, loglik, beta, us = scaled
         end
-        solution = factor \ rhs
-        urand = solution[(nfixed + 1):end]
-        e = yv .- Xs * solution[1:nfixed] .- Zf * urand
-        traces = selinv_block_traces(factor, Ainvs, offsets)
-        newsig = similar(sigmas)
-        ok = true
-        for i in 1:K
-            ui = solution[(offsets[i] + 1):(offsets[i] + qs[i])]
-            uAu = dot(ui, Ainvs[i] * ui)
-            newsig[i] = (uAu + traces[i]) / qs[i]
-            (isfinite(newsig[i]) && newsig[i] > 0) || (ok = false)
-        end
-        dfe = n - nfixed - nrandom + sum(traces[i] / sigmas[i] for i in 1:K)
-        newe = dot(e, e) / dfe
-        (ok && isfinite(newe) && newe > 0 &&
-         _finite_positive_variance_update(newsig, newe)) || break
-        rel = max(maximum(abs.(newsig .- sigmas) ./ sigmas), abs(newe - sigma_e2) / sigma_e2)
-        sigmas = newsig
-        sigma_e2 = newe
-        rel < tol && break
     end
 
     converged = false
     iters = 0
     last_relative_change = Inf
-    boundary_score_unresolved = false
-    for it in 1:iterations
-        iters = it
-        lhs, rhs = _assemble_lhs_rhs!(ws, sigmas, sigma_e2)
-        factor = _factorize!(ws)
-        solution = factor \ rhs
-        urand = solution[(nfixed + 1):end]
-        e = yv .- Xs * solution[1:nfixed] .- Zf * urand
-        traces = selinv_block_traces(factor, Ainvs, offsets)
+    status = "not_converged"
+    best = loglik
+    for it in (1-em_warmup):iterations
+        iters = max(it, 0)
+        # The accepted likelihood evaluation left this point's factor in ws.
+        factor = ws.factor
+        e, W = _multi_reml_working_variates(ws, beta, us, sigmas, sigma_e2)
+        traces = selinv_block_traces(factor, Ainvs, ws.offsets)
+        theta = [sigmas; sigma_e2]
+        # Near a singular relationship matrix, logdet roundoff can exceed
+        # the remaining gain. Bound the total drift per residual df, independent
+        # of the additive likelihood constant or response units.
+        floor_ll = best - eps(Float64)^(2/3) * (n - nfixed)
+        accepted = nothing
+        if it > 0
+            information = _multi_reml_information(ws, W, sigma_e2)
+            # Over-budget trace probes reuse (and overwrite) the factor, so
+            # finish all projections at the current point before scoring.
+            # Use exact traces for both the active set and the projected score
+            # whenever the step is small enough to terminate.
+            check_kkt = last_relative_change < tol
+            score = _multi_reml_scores(ws, factor, sigmas, sigma_e2, e, traces, us;
+                                       probe = K > 1, exact = K > 1 && check_kkt)
+            if score !== nothing && all(isfinite, score)
+                # At a lower bound only a positive score violates KKT. Never
+                # suppress a positive score, even for a tiny starting variance.
+                pinned = [K > 1 && sigmas[i] <= eps(Float64)^(3/4) * sigma_e2 &&
+                          score[i] <= 0 for i in 1:K]
+                free = [findall(.!pinned); K + 1]
+                if check_kkt &&
+                   _ai_reml_stationary(norm(score[free]), maximum(theta), n - nfixed, tol)
+                    converged = true
+                    status = any(pinned) ? "boundary" : "converged"
+                    break
+                end
 
-        us = [solution[(offsets[i] + 1):(offsets[i] + qs[i])] for i in 1:K]
-        # REML scores: K component scores then the residual score (same identities
-        # as fit_ai_reml, generalized to K blocks + a joint effective residual df).
-        score = _multi_reml_scores(ws, factor, sigmas, sigma_e2, e, traces, us)
-        if score === nothing
-            # Streamed AI scores would exceed the column budget. Take the same
-            # closed-form EM update as the warmup so non-boundary components
-            # keep moving instead of returning this iterate (#441).
-            newsig = similar(sigmas)
-            ok = true
-            for i in 1:K
-                uAu = dot(us[i], Ainvs[i] * us[i])
-                newsig[i] = (uAu + traces[i]) / qs[i]
-                (isfinite(newsig[i]) && newsig[i] > 0) || (ok = false)
+                target = _multi_reml_ai_target(information, score, theta, free)
+                if dot(score, target - theta) > 0
+                    accepted = _multi_reml_ascent!(ws, theta, target, floor_ll)
+                end
             end
-            dfe = n - nfixed - nrandom + sum(traces[i] / sigmas[i] for i in 1:K)
-            newe = dot(e, e) / dfe
-            if !(ok && isfinite(newe) && newe > 0 &&
-                 _finite_positive_variance_update(newsig, newe))
-                boundary_score_unresolved = true
+        end
+
+        if accepted === nothing
+            # EM warmup and fallback for a singular or non-ascent AI step.
+            target = [(dot(us[i], Ainvs[i] * us[i]) + traces[i]) / qs[i] for i in 1:K]
+            dfe = n - nfixed - sum(qs) + sum(traces ./ sigmas)
+            push!(target, dot(e, e) / dfe)
+            accepted = _multi_reml_ascent!(ws, theta, target, floor_ll)
+            if accepted === nothing
+                if it > 0 && score === nothing
+                    status = "boundary_score_unresolved"
+                end
                 break
             end
-            last_relative_change = max(maximum(abs.(newsig .- sigmas) ./ sigmas),
-                                       abs(newe - sigma_e2) / sigma_e2)
-            sigmas = newsig
-            sigma_e2 = newe
-            last_relative_change < tol && break
-            continue
         end
-
-        if last_relative_change < tol &&
-           _ai_reml_stationary(norm(score), max(maximum(sigmas), sigma_e2), n - nfixed, tol)
-            converged = true
-            break
-        end
-
-        # Working variates wᵢ = Zᵢuᵢ/σᵢ², w_e = e/σ_e²; AI[i,j] = 0.5·wᵢ'P wⱼ, with
-        # P applied by an MME re-solve that reuses `factor` (stacked Zf ⇒ Σᵢ Zᵢu_{w,i}).
-        W = Matrix{Float64}(undef, n, K + 1)
-        for i in 1:K
-            W[:, i] = (Zs[i] * us[i]) ./ sigmas[i]
-        end
-        W[:, K + 1] = e ./ sigma_e2
-        PW = Matrix{Float64}(undef, n, K + 1)
-        for j in 1:(K + 1)
-            PW[:, j] = _reml_project(factor, Xs, Zf, W[:, j], sigma_e2, nfixed)
-        end
-        information = 0.5 .* (transpose(W) * PW)
-        step = _ai_newton_step_nd(information, score)
-        all(isfinite, step) || break
-
-        newsig = sigmas .+ step[1:K]
-        newe = sigma_e2 + step[K + 1]
-        halvings = 0
-        while (any(<=(0.0), newsig) || newe <= 0) && halvings < 60
-            step = step ./ 2
-            newsig = sigmas .+ step[1:K]
-            newe = sigma_e2 + step[K + 1]
-            halvings += 1
-        end
-        _finite_positive_variance_update(newsig, newe) || break
-        # Positivity damping or an information ridge can make a step tiny far
-        # from an optimum. Certify the updated point with the next score check.
-        last_relative_change = max(maximum(abs.(newsig .- sigmas) ./ sigmas),
-                                   abs(newe - sigma_e2) / sigma_e2)
-        sigmas = newsig
-        sigma_e2 = newe
+        sigmas, sigma_e2, loglik, beta, us = accepted
+        best = max(best, loglik)
+        last_relative_change = maximum(abs.([sigmas; sigma_e2] - theta) ./ theta)
     end
 
-    # Same value as `sparse_multi_reml_loglik(yv, Xs, effects, sigmas, sigma_e2)`
-    # (bitwise — `test/test_post_fit_uncertainty_reuse.jl` pins it), without
-    # rebuilding every σ-invariant quantity a second time.
-    loglik, beta, us = _multi_reml_loglik!(ws, sigmas, sigma_e2)
     total = sum(sigmas) + sigma_e2
     isfinite(total) && total > 0 ||
         throw(ArgumentError("multi-effect AI-REML returned a nonfinite total variance"))
     effects_out = [(ids = eids[i], values = us[i]) for i in 1:K]
-    status = boundary_score_unresolved ? "boundary_score_unresolved" :
-             (converged ? "converged" : "not_converged")
     return merge((
         variance_components = (sigmas = sigmas, sigma_e2 = sigma_e2),
         ratios = sigmas ./ total,
@@ -3943,7 +3913,7 @@ function fit_sparse_multi_effect_aireml(
         loglik = loglik,
         converged = converged,
         iterations = iters,
-        boundary = boundary_score_unresolved ?
+        boundary = status == "boundary_score_unresolved" ?
             Union{Missing, Bool}[missing for _ in 1:K] :
             [s / total < 1e-6 for s in sigmas],
         status = status,
@@ -3951,22 +3921,92 @@ function fit_sparse_multi_effect_aireml(
     ), loglik_convention_fields(LOGLIK_CONVENTION_FULL, n, nfixed))
 end
 
-function _multi_reml_scores(ws, factor, sigmas, sigma_e2, e, traces, us)
+# If an AI proposal crosses a bound, fix the first blocking variance there
+# and re-solve for the others, including the fixed move in their RHS. Merely
+# clipping the proposal can turn it downhill when the kernels are correlated.
+function _multi_reml_ai_target(information, score, theta, free)
+    target = copy(theta)
+    lower = eps(Float64) * theta[end]  # the sparse MME requires positive variances
+    while true
+        rhs = score[free] - information[free, :] * (target - theta)
+        step = _ai_newton_step_nd(information[free, free], rhs)
+        alpha, blocking = 1.0, 0
+        for (j, i) in enumerate(free)
+            i == length(theta) && continue  # backtrack for residual positivity
+            if step[j] < 0
+                fraction = max(0.0, theta[i] - lower) / -step[j]
+                if fraction < alpha
+                    alpha, blocking = fraction, i
+                end
+            end
+        end
+        if blocking == 0
+            target[free] += step
+            return target
+        end
+        target[blocking] = min(theta[blocking], lower)
+        free = filter(!=(blocking), free)
+    end
+end
+
+# Carry the accepted solve into the next iteration. Rejected trials can
+# overwrite ws.factor but never the current variances, BLUPs or likelihood.
+function _multi_reml_ascent!(ws, theta, target, floor_ll)
+    all(isfinite, target) || return nothing
+    for _ in 0:_AI_REML_OBJECTIVE_MAX_HALVINGS
+        s, e = target[1:end-1], target[end]
+        if _finite_positive_variance_update(s, e)
+            try
+                ll, beta, us = _multi_reml_loglik!(ws, s, e)
+                ll >= floor_ll && return s, e, ll, beta, us
+            catch err
+                (err isa LinearAlgebra.PosDefException || err isa ArgumentError) || rethrow()
+            end
+        end
+        target = 0.5 .* (theta + target)
+    end
+    return nothing
+end
+
+# When column streaming is too expensive, estimate tr(P K_i) without
+# subtracting nearly equal quantities at a vanishing variance. Displace all
+# affected blocks together and extrapolate linearly back to zero displacement.
+# The O(h^2) bias balances O(eps/h) cancellation at h ~ cbrt(eps).
+function _multi_trace_probe!(ws, sigmas, sigma_e2, cancellation, h)
+    s = sigmas .+ h .* cancellation
+    _assemble_lhs_rhs!(ws, s, sigma_e2)
+    t = selinv_block_traces(_factorize!(ws), ws.Ainvs, ws.offsets)
+    return (ws.qs .- t ./ s) ./ s
+end
+
+function _multi_reml_scores(ws, factor, sigmas, sigma_e2, e, traces, us;
+                            probe = false, exact = false)
     K = length(sigmas)
     cancellation = [abs(ws.qs[i] * sigmas[i] - traces[i]) <=
                     cbrt(eps(Float64)) * max(ws.qs[i] * sigmas[i], abs(traces[i]))
                     for i in 1:K]
     # Bound the combined work across triggered components. Other components
     # retain their ordinary selected-inverse calculation, irrespective of q.
-    sum(ws.qs[i] for i in 1:K if cancellation[i]; init = 0) >
-        _AI_REML_BOUNDARY_TRACE_MAX_COLUMNS && return nothing
+    columns = sum(ws.qs[i] for i in 1:K if cancellation[i]; init = 0)
+    extrapolate = !exact && columns > _AI_REML_BOUNDARY_TRACE_MAX_COLUMNS
+    if extrapolate
+        probe || return nothing
+        h = cbrt(eps(Float64)) * sigma_e2
+        estimate = 2 .* _multi_trace_probe!(ws, sigmas, sigma_e2, cancellation, h) .-
+                   _multi_trace_probe!(ws, sigmas, sigma_e2, cancellation, 2h)
+    end
     score = Vector{Float64}(undef, K + 1)
     py = e ./ sigma_e2
     covariance_trace = 0.0
     for i in 1:K
         if cancellation[i]
-            quadratic, trace_PK = _reml_streamed_component(
-                factor, ws.Xs, ws.Zf, ws.Zs[i], ws.Ainvs[i], py, sigma_e2)
+            if extrapolate
+                u = us[i] ./ sigmas[i]
+                quadratic, trace_PK = dot(u, ws.Ainvs[i] * u), estimate[i]
+            else
+                quadratic, trace_PK = _reml_streamed_component(
+                    factor, ws.Xs, ws.Zf, ws.Zs[i], ws.Ainvs[i], py, sigma_e2)
+            end
             score[i] = 0.5 * (quadratic - trace_PK)
             covariance_trace += sigmas[i] * trace_PK
         else
