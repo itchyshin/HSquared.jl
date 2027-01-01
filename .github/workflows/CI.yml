@@ -14,6 +14,15 @@ on:
     branches: [main, master]
   pull_request:
     branches: [main, master]
+    # 1 Jan 2027: ready_for_review starts the suite when a draft is marked ready.
+    types: [opened, synchronize, reopened, ready_for_review]
+    # Docs-only / markdown changes skip this workflow. Safe here: main is not
+    # branch-protected. docs/** is NOT ignored because docs/make.jl runs doctests.
+    paths-ignore:
+      - '**.md'
+      - 'NEWS.md'
+      - 'CHANGELOG.md'
+      - '.github/ISSUE_TEMPLATE/**'
   workflow_dispatch:
     inputs:
       run_plotting:
@@ -25,12 +34,15 @@ on:
 # at all ("green by absence"). Only a later push to the same PR ref makes an
 # in-flight run genuinely redundant. Pattern from GLLVM.jl / ci-diagnose §5.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # 1 Jan 2027: group by PR number so a newer push to the same PR cancels the older run.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test:
     name: Julia ${{ matrix.version }} - ${{ matrix.os }}
+    # 1 Jan 2027 (Shinichi: Actions only as the final check): draft PRs skip.
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
     runs-on: ${{ matrix.os }}
     # Keep the shared runners' thread usage predictable; the wall-time and
     # allocation assertions remain unchanged. Default-thread and multi-BLAS
@@ -41,8 +53,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        version: ['1.10', '1']
-        os: [ubuntu-latest, windows-latest]
+        # 1 Jan 2027: pull requests run Ubuntu + current stable Julia only.
+        # The full 2 x 2 matrix still runs on push to main and manual dispatch.
+        version: ${{ fromJSON(github.event_name == 'pull_request' && '["1"]' || '["1.10", "1"]') }}
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest"]' || '["ubuntu-latest", "windows-latest"]') }}
 
     steps:
       - uses: actions/checkout@v6
@@ -128,7 +142,8 @@ jobs:
     if: >-
       always() &&
       (github.event_name != 'pull_request' ||
-       github.event.pull_request.head.repo.full_name == github.repository)
+       github.event.pull_request.head.repo.full_name == github.repository) &&
+      (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
