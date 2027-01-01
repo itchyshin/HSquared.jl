@@ -168,7 +168,9 @@ metafounder_groups
 """
     metafounder_effects(fit)
 
-Reserved name. The engine does not return metafounder solutions yet, so this stops with an explanation, as R does.
+Group labels and predictions from the joint supplied-variance solve
+`HSquared.fit_metafounder`. Formula fits still stop here, as R does,
+because they return animal predictions only.
 """
 metafounder_effects
 

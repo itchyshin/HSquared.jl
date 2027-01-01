@@ -79,3 +79,5 @@ using Test, HSquared, LinearAlgebra
         @test_throws ArgumentError metafounder_animal_model(y, X, Z, ped, unknown, Γ, σa, σe)
     end
 end
+
+include("test_w76_metafounder_mme.jl")

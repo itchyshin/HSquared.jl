@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Fixed #53 and #6: joint metafounder-group and animal predictions at supplied
+  variances match IDs before forming the sparse inverse and retain correlations between
+  groups.
 - Fixed #44 and #49: experimental `:nbinom` Laplace REML stabilizes log
   probability, score and observed curvature near the Poisson limit and at extreme
   log means; an interior estimate must beat the upper size bound at the same
