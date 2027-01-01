@@ -1,5 +1,9 @@
 # Check Log
 
+## 2027-01-01 opt-in spectral solver on the genomic boundary wrapper (hsquared#399)
+
+Branch `claude/spectral-genomic-boundary-399`, edited from Szymek's R lane with his permission. `_fit_ai_reml_genomic_boundary` gains `solver = :ai_reml | :spectral`; the default is unchanged. With `:spectral` the wrapper accepts its own profile optimum when it passes the three checks of the `interior_rescued` branch (representable variances, finite-difference gradient, objective agreement) and otherwise runs the AI-REML path as before. Full `julia --project=. -e 'using Pkg; Pkg.test()'` on Julia 1.13.0, macOS arm64: `Testing HSquared tests passed` (573 top-level test sets). New `test/test_issue_399_spectral_boundary.jl`: 152/152. `bash tools/preamble_cap.sh`: OK. No `validation_status` row, export or default changed. Overlaps draft #531 (standalone `fit_genomic_spectral_reml`); the owners choose between the two designs.
+
 ## 2027-01-01 restore `.claude/skills` symlinks
 
 `22e3d1ce9` recorded the 11 `.claude/skills/*` symlinks as plain files (mode `120000` to `100644`); the checkout is in OneDrive, which had replaced the links with text files, so project skills stopped loading from `main`. Fixed in `75d9c0ac2`: `git update-index --cacheinfo 120000,<blob>,<path>` for each path (same blobs, mode only), then `git checkout -- .claude/skills`. `git ls-tree HEAD .claude/skills/`: 11 entries at `120000`, `graft/` unchanged. Same repair as hsquared `bad16d99`, done from the R lane with Szymek's approval. No source or tests changed; `Pkg.test()` not run.

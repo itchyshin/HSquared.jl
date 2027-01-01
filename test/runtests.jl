@@ -4385,6 +4385,7 @@ end
 end
 
 include("wave4_genomic_boundary_near_endpoint.jl")
+include("test_issue_399_spectral_boundary.jl")
 
 @testset "fit_ai_reml graceful σ²→0 boundary (no throw on degenerate spec)" begin
     # A degenerate spec (constant y → no genetic signal → the REML optimum sits at the
