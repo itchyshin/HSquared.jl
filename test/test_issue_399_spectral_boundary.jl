@@ -69,3 +69,19 @@ using Test, LinearAlgebra, SparseArrays, Random, HSquared
     @test_throws ArgumentError run(y; solver = :dense)
     @test_throws Exception run(y; solver = :spectral, initial = (sigma_a2 = -1.0, sigma_e2 = 1.0))
 end
+
+# The route mirrors R's `hs_genomic_solver_choice`: spectral by default, AI-REML when
+# the caller sets a control that only AI-REML uses, and an explicit name always wins.
+@testset "genomic route: solver choice (hsquared#399)" begin
+    choice(pairs...) = HSquared._genomic_solver_choice(Dict{Symbol,Any}(pairs...))
+    @test choice() == :spectral
+    @test choice(:iterations => 50) == :ai_reml
+    @test choice(:initial => (sigma_a2 = 1.0, sigma_e2 = 1.0)) == :ai_reml
+    @test choice(:iterations => nothing) == :spectral
+    @test choice(:genomic_solver => "spectral", :iterations => 50) == :spectral
+    @test choice(:genomic_solver => "ai_reml") == :ai_reml
+    @test_throws Exception choice(:genomic_solver => "dense")
+    @test_throws Exception choice(:genomic_solver => :spectral)
+    @test :genomic_solver in HSquared._HONOURED_KEYS[:genomic]
+    @test !(:genomic_solver in HSquared._HONOURED_KEYS[:relmat])
+end
