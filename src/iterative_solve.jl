@@ -464,24 +464,6 @@ function solve_multi_effect_pcg(
     matrix_free::Bool = true,
     ids = nothing,
 )
-    return _solve_multi_effect_pcg(y, X, effects, sigmas, sigma_e2;
-        tol = tol, maxiter = maxiter, preconditioner = preconditioner,
-        matrix_free = matrix_free, ids = ids, validate_precision = true)
-end
-
-function _solve_multi_effect_pcg(
-    y::AbstractVector,
-    X::AbstractMatrix,
-    effects::AbstractVector,
-    sigmas::AbstractVector,
-    sigma_e2::Real;
-    tol::Real = 1e-10,
-    maxiter::Integer = 1000,
-    preconditioner::Symbol = :jacobi,
-    matrix_free::Bool = true,
-    ids = nothing,
-    validate_precision::Bool,
-)
     K = length(effects)
     K >= 1 || throw(ArgumentError("at least one random effect is required"))
     length(sigmas) == K || throw(ArgumentError("sigmas length must match number of effects"))
@@ -514,9 +496,7 @@ function _solve_multi_effect_pcg(
         size(Zi, 2) == qi || throw(ArgumentError("Z[$i] columns must match Ainv[$i] dimensions"))
         push!(Zs, sparse(_matrix_free_float64_data("Z[$i]", Zi)))
         push!(Ainvs, sparse(Float64.(Ainvi)))
-        if validate_precision
-            Ainvs[end], _ = _validate_matrix_free_precision(Ainvs[end], i)
-        end
+        Ainvs[end], _ = _validate_matrix_free_precision(Ainvs[end], i)
         push!(qs, qi)
     end
 
@@ -601,6 +581,157 @@ function _solve_multi_effect_pcg(
     )
 end
 
+# Eliminate the fixed effects once, without building an n × n projector or a
+# dense residualized Z. Column units must not set the numerical rank threshold.
+function _reml_fixed_design(X, n)
+    Xs = sparse(_matrix_free_float64_data("X", X))
+    size(Xs, 1) == n || throw(ArgumentError("X must have one row per record"))
+    p = size(Xs, 2)
+    p < n || throw(ArgumentError("REML requires fewer fixed-effect columns than observations"))
+    scales = ones(p)
+    for j in 1:p
+        col = view(nonzeros(Xs), nzrange(Xs, j))
+        peak = maximum(abs, col; init = 0.0)
+        peak > 0 || throw(ArgumentError("fixed-effect design matrix X must have full column rank"))
+        # Binary scaling preserves the represented design. Even a one-ulp
+        # change to a covariate matters when subtracting a large fitted trend.
+        scales[j] = ldexp(1.0, exponent(peak))
+        col ./= scales[j]
+    end
+    F = p == 0 ? nothing : qr(Xs)
+    p == 0 || rank(F) == p ||
+        throw(ArgumentError("fixed-effect design matrix X must have full column rank"))
+    # det(X'X) in the caller's units. Row/column permutations have unit modulus.
+    ld = p == 0 ? 0.0 : 2 * (sum(log, scales) + sum(log ∘ abs, diag(F.R)))
+    intercept_only = p == 1 && nnz(Xs) == n && allequal(nonzeros(Xs))
+    return (; X = Xs, F, scales, logdetXtX = ld, intercept_only)
+end
+
+# All REML consumers use the same canonical precisions, block order and QR.
+function _matrix_free_reml_design(X, effects, n; need_logdet = false)
+    isempty(effects) && throw(ArgumentError("at least one random effect is required"))
+    fixed = _reml_fixed_design(X, n)
+    Zs = SparseMatrixCSC{Float64,Int}[]
+    Ainvs = SparseMatrixCSC{Float64,Int}[]
+    blocks = UnitRange{Int}[]
+    logdetAinv = need_logdet ? 0.0 : nothing
+    q = 0
+    for (i, (Z, Ainv)) in enumerate(effects)
+        size(Z, 1) == n || throw(ArgumentError("Z[$i] must have one row per record"))
+        qi = size(Ainv, 1)
+        qi > 0 || throw(ArgumentError("Ainv[$i] must have at least one row"))
+        size(Z, 2) == qi || throw(ArgumentError("Z[$i] columns must match Ainv[$i] dimensions"))
+        push!(Zs, sparse(_matrix_free_float64_data("Z[$i]", Z)))
+        precision, factor = _validate_matrix_free_precision(sparse(Float64.(Ainv)), i)
+        push!(Ainvs, precision)
+        need_logdet && (logdetAinv += logdet(factor))
+        push!(blocks, (q + 1):(q + qi))
+        q += qi
+    end
+    return (; fixed, Zs, Ainvs, blocks, q, logdetAinv)
+end
+
+# v <- Mv where M projects onto the orthogonal complement of X. Sparse QR
+# handles its own permutations. Only the observation vector is overwritten.
+function _project_fixed!(v, fixed)
+    fixed.F === nothing && return v
+    if fixed.intercept_only
+        # Avoid a sparse triangular solve per projection in the common case.
+        v .-= sum(v) / length(v)
+    else
+        mul!(v, fixed.X, fixed.F \ v, -1.0, 1.0)
+    end
+    return v
+end
+
+# Remove a large trend before setting the PCG stopping scale. Subtract each
+# column directly to avoid rounding a large intercept plus slope together.
+function _reml_response(y, fixed)
+    v = Vector{Float64}(_matrix_free_float64_data("y", y))
+    fixed.F === nothing && return (offset = Float64[], residual = v)
+    offset = fixed.F \ v
+    X = fixed.X
+    # Compensated dot product by row. Keep the low bits of both the
+    # product (FMA) and the sum (TwoSum) until all columns are removed.
+    low = zeros(length(v))
+    for j in eachindex(offset), k in nzrange(X, j)
+        i = rowvals(X)[k]
+        a = -nonzeros(X)[k]
+        term = a * offset[j]
+        total = v[i] + term
+        z = total - v[i]
+        low[i] += ((v[i] - (total - z)) + (term - z)) + fma(a, offset[j], -term)
+        v[i] = total
+    end
+    v .+= low
+    _require_finite_matrix_free_result("REML centered response", v)
+    return (offset = offset, residual = v)
+end
+
+# The random block of inv(C) equals inv(S), with
+# S = Z'MZ / sigma_e2 + blockdiag(Ainv[i] / sigmas[i]).
+# Use the unprojected random diagonal as a positive Jacobi preconditioner.
+function _deflated_reml_system(design, sigmas, sigma_e2)
+    (; fixed, Zs, Ainvs, blocks, q) = design
+    length(sigmas) == length(blocks) || throw(ArgumentError("sigmas length must match number of effects"))
+    ss = Float64.(collect(sigmas))
+    all(s -> isfinite(s) && s > 0 && isfinite(inv(s)), ss) ||
+        throw(ArgumentError("all sigmas must be finite, positive, and have finite Float64 precisions"))
+    se2 = _finite_positive_variance_float64("sigma_e2", sigma_e2)
+    inv_e = inv(se2)
+    inv_s = inv.(ss)
+    d = Vector{Float64}(undef, q)
+    for i in eachindex(blocks)
+        d[blocks[i]] .= vec(sum(abs2, Zs[i]; dims = 1)) .* inv_e .+ diag(Ainvs[i]) .* inv_s[i]
+    end
+    _require_finite_positive_mme_diag(d)
+    invd = inv.(d)
+    function applyS(v)
+        w = zeros(size(fixed.X, 1))
+        for i in eachindex(blocks)
+            mul!(w, Zs[i], view(v, blocks[i]), 1.0, 1.0)
+        end
+        # Reproject at residual scale. Otherwise a large Z column in the
+        # span of X can amplify QR roundoff enough to reverse PCG curvature.
+        _project_fixed!(w, fixed)
+        _project_fixed!(w, fixed)
+        out = similar(v)
+        for i in eachindex(blocks)
+            block = view(out, blocks[i])
+            mul!(block, transpose(Zs[i]), w, inv_e, 0.0)
+            mul!(block, Ainvs[i], view(v, blocks[i]), inv_s[i], 1.0)
+        end
+        return out
+    end
+    return (; design, ss, se2, applyS, applyMinv = r -> invd .* r)
+end
+
+function _deflated_reml_solve(system, response, tol, maxiter)
+    (; design, se2, applyS, applyMinv) = system
+    (; fixed, Zs, blocks, q) = design
+    # Project again at residual scale to remove QR roundoff from a large trend.
+    w = _project_fixed!(copy(response.residual), fixed)
+    rhs = Vector{Float64}(undef, q)
+    for i in eachindex(blocks)
+        mul!(view(rhs, blocks[i]), transpose(Zs[i]), w, inv(se2), 0.0)
+    end
+    u, _, relres = _pcg_solve(applyS, rhs; tol = tol, maxiter = Int(maxiter), applyMinv)
+    _require_pcg_convergence(relres, tol)
+    residual = copy(response.residual)
+    for i in eachindex(blocks)
+        mul!(residual, Zs[i], view(u, blocks[i]), -1.0, 1.0)
+    end
+    beta = response.offset
+    if fixed.F !== nothing
+        correction = fixed.F \ residual
+        mul!(residual, fixed.X, correction, -1.0, 1.0)
+        beta = (beta + correction) ./ fixed.scales
+    end
+    _require_finite_matrix_free_result("REML fixed effects", beta)
+    _require_finite_matrix_free_result("REML residual", residual)
+    return (; beta, u, residual)
+end
+
 """
     mc_reml_block_traces(X, effects, sigmas, sigma_e2; nprobe = 64, tol = 1e-9,
                          maxiter = 2000, seed = 0)
@@ -614,9 +745,9 @@ K≥2 environmental-group Cholesky fill-in.
 
 `effects` is the vector of `(Zᵢ, Aᵢ⁻¹)` pairs; `sigmas`/`sigma_e2` are the SUPPLIED variance
 components at which the trace is evaluated (the same `C` as `solve_multi_effect_pcg`). For
-each block `b`: draw Rademacher probes `z ∈ {±1}^{qᵦ}`, embed into the full `[β; u]` space,
-solve `C·x = ẑ` MATRIX-FREE (the `solve_multi_effect_pcg` operator — `C` is never assembled
-or factorized), extract the `b`-block `xᵦ = C⁻¹[uᵦ,uᵦ]·z`, and accumulate the probe sample
+each block `b`, draw Rademacher probes `z ∈ {±1}^{qᵦ}` and embed them in the random
+block. Sparse QR removes the fixed effects. Solving the resulting Schur complement
+system gives `xᵦ = C⁻¹[uᵦ,uᵦ]·z`. Extract this block and accumulate the probe sample
 `zᵀ·Aᵦ⁻¹·xᵦ`. Since `E[z zᵀ] = I`, the probe MEAN is an UNBIASED estimate of the trace
 (`E[zᵀ M z] = tr(M)`, `M = Aᵦ⁻¹C⁻¹[uᵦ,uᵦ]`).
 
@@ -649,117 +780,41 @@ function mc_reml_block_traces(
     seed::Integer = 0,
     shared_probes::Bool = false,
 )
-    return _mc_reml_block_traces(X, effects, sigmas, sigma_e2;
-        nprobe = nprobe, tol = tol, maxiter = maxiter, seed = seed,
-        shared_probes = shared_probes, validate_precision = true)
-end
-
-function _mc_reml_block_traces(
-    X::AbstractMatrix,
-    effects::AbstractVector,
-    sigmas::AbstractVector,
-    sigma_e2::Real;
-    nprobe::Integer = 64,
-    tol::Real = 1e-9,
-    maxiter::Integer = 2000,
-    seed::Integer = 0,
-    shared_probes::Bool = false,
-    validate_precision::Bool,
-)
-    K = length(effects)
-    K >= 1 || throw(ArgumentError("at least one random effect is required"))
-    length(sigmas) == K || throw(ArgumentError("sigmas length must match number of effects"))
-    ss = Float64.(collect(sigmas))
-    all(s -> isfinite(s) && s > 0 && isfinite(inv(s)), ss) ||
-        throw(ArgumentError("all sigmas must be finite, positive, and have finite Float64 precisions"))
-    se2 = _finite_positive_variance_float64("sigma_e2", sigma_e2)
     tol = _finite_positive_float64("tol", tol)
     nprobe >= 1 || throw(ArgumentError("nprobe must be >= 1"))
     maxiter >= 1 || throw(ArgumentError("maxiter must be >= 1"))
+    design = _matrix_free_reml_design(X, effects, size(X, 1))
+    system = _deflated_reml_system(design, sigmas, sigma_e2)
+    return _mc_reml_block_traces(system, nprobe, tol, maxiter, seed, shared_probes)
+end
 
-    Xs = sparse(_matrix_free_float64_data("X", X))
-    n = size(Xs, 1)
-    p = size(Xs, 2)
-    p < n || throw(ArgumentError("REML requires fewer fixed-effect columns than observations"))
-    _require_full_fixed_effect_rank(Xs)
-    Zs = SparseMatrixCSC{Float64,Int}[]
-    Ainvs = SparseMatrixCSC{Float64,Int}[]
-    qs = Int[]
-    for (i, pair) in enumerate(effects)
-        Zi, Ainvi = pair
-        size(Zi, 1) == n || throw(ArgumentError("Z[$i] must have one row per record"))
-        qi = size(Ainvi, 1)
-        size(Ainvi, 2) == qi || throw(ArgumentError("Ainv[$i] must be square"))
-        size(Zi, 2) == qi || throw(ArgumentError("Z[$i] columns must match Ainv[$i] dimensions"))
-        push!(Zs, sparse(_matrix_free_float64_data("Z[$i]", Zi)))
-        push!(Ainvs, sparse(Float64.(Ainvi)))
-        if validate_precision
-            Ainvs[end], _ = _validate_matrix_free_precision(Ainvs[end], i)
-        end
-        push!(qs, qi)
-    end
-
-    offs = Vector{Int}(undef, K)
-    acc = p
-    for i in 1:K
-        offs[i] = acc
-        acc += qs[i]
-    end
-    ntot = acc
-
-    inv_se2 = inv(se2)
-    inv_sig = inv.(ss)
-    Xt = transpose(Xs)
-    Zts = [transpose(Zs[i]) for i in 1:K]
-    d = _multi_mme_diag(Xs, Zs, Ainvs, inv_se2, inv_sig, p, offs, qs, ntot)
-    _require_finite_positive_mme_diag(d)
-    invd = 1.0 ./ d
-    applyC = v -> _multi_mme_matvec(Xs, Xt, Zs, Zts, Ainvs, inv_se2, inv_sig, p, offs, qs, v)
-    applyMinv = r -> invd .* r
-
+function _mc_reml_block_traces(system, nprobe, tol, maxiter, seed, shared_probes)
+    (; applyS, applyMinv) = system
+    (; Ainvs, blocks, q) = system.design
+    K = length(blocks)
     rng = MersenneTwister(seed)
     traces = zeros(Float64, K)
     mcse = zeros(Float64, K)
 
-    if shared_probes
-        # SHARED probes (V8.2): one FULL-random Rademacher probe over the whole random block per
-        # solve yields ALL K block traces (nprobe solves total, not nprobe·K). Unbiased because
-        # `E[z_b z_{b'}ᵀ] = δ_{bb'} I`, so `E[z_bᵀ Aᵦ⁻¹ (C⁻¹ ẑ)_b] = tr(Aᵦ⁻¹ C⁻¹[u_b,u_b])`.
-        nrand = ntot - p
-        samples = [Vector{Float64}(undef, nprobe) for _ in 1:K]
-        zhat = zeros(Float64, ntot)
+    z = zeros(q)
+    # A shared probe spans all random effects. Independent probes have
+    # nonzero entries only in the block whose trace is being estimated.
+    samples = Matrix{Float64}(undef, nprobe, shared_probes ? K : 1)
+    for b in 1:(shared_probes ? 1 : K)
+        fill!(z, 0.0)
+        active = shared_probes ? (1:q) : blocks[b]
+        targets = shared_probes ? (1:K) : (b:b)
         for k in 1:nprobe
-            fill!(zhat, 0.0)
-            @views zhat[(p + 1):ntot] .= rand(rng, (-1.0, 1.0), nrand)   # Rademacher over all random effects
-            x, _, relres = _pcg_solve(applyC, copy(zhat); tol = Float64(tol),
-                                      maxiter = Int(maxiter), applyMinv = applyMinv)
+            z[active] .= rand(rng, (-1.0, 1.0), length(active))
+            x, _, relres = _pcg_solve(applyS, z; tol, maxiter = Int(maxiter), applyMinv)
             _require_pcg_convergence(relres, tol)
-            for b in 1:K
-                rng_b = (offs[b] + 1):(offs[b] + qs[b])
-                zb = @view zhat[rng_b]
-                samples[b][k] = dot(zb, Ainvs[b] * (@view x[rng_b]))
+            for (j, i) in enumerate(targets)
+                r = blocks[i]
+                samples[k, j] = dot(view(z, r), Ainvs[i] * view(x, r))
             end
         end
-        for b in 1:K
-            traces[b], mcse[b] = _matrix_free_probe_summary(samples[b])
-        end
-    else
-        # PER-BLOCK probes: nprobe probes embedded in block b -> nprobe·K solves.
-        zhat = zeros(Float64, ntot)
-        for b in 1:K
-            rng_b = (offs[b] + 1):(offs[b] + qs[b])
-            samples = Vector{Float64}(undef, nprobe)
-            for k in 1:nprobe
-                z = rand(rng, (-1.0, 1.0), qs[b])                 # Rademacher ±1
-                fill!(zhat, 0.0)
-                @views zhat[rng_b] .= z
-                x, _, relres = _pcg_solve(applyC, copy(zhat); tol = Float64(tol),
-                                          maxiter = Int(maxiter), applyMinv = applyMinv)
-                _require_pcg_convergence(relres, tol)
-                xb = @view x[rng_b]                               # C⁻¹[u_b,u_b]·z
-                samples[k] = dot(z, Ainvs[b] * xb)                # zᵀ Aᵦ⁻¹ C⁻¹[u_b,u_b] z
-            end
-            traces[b], mcse[b] = _matrix_free_probe_summary(samples)
+        for (j, i) in enumerate(targets)
+            traces[i], mcse[i] = _matrix_free_probe_summary(view(samples, :, j))
         end
     end
     return traces, mcse
@@ -777,6 +832,11 @@ SOLVE to a FIT. It NEVER forms or factorizes the MME coefficient matrix `C`: eac
 matrix-free PCG solve plus the matrix-free Hutchinson trace [`mc_reml_block_traces`](@ref), so
 it is not limited by the K≥2 environmental-group Cholesky fill-in that caps the direct/sparse
 AI-REML.
+
+The solver eliminates the fixed effects using a sparse QR decomposition of
+column-scaled `X`. PCG then solves only for the random effects. The fit reuses
+the decomposition for all iterations and probes and returns `beta` in the
+original units. No projected incidence matrix is stored.
 
 Uses REML score fixed-point updates with the form used by `fit_sparse_multi_effect_aireml`'s warmup —
 `σᵢ²_new = (ûᵢ'Aᵢ⁻¹ûᵢ + tr(Aᵢ⁻¹C⁻¹[uᵢ,uᵢ]))/qᵢ`, `σ²e_new = ê'ê/(n−p−Σqᵢ + Σ trᵢ/σᵢ²)` — but
@@ -821,36 +881,23 @@ function fit_multi_effect_mc_reml(
     tol = _finite_positive_float64("tol", tol)
     pcg_tol = _finite_positive_float64("pcg_tol", pcg_tol)
     iterations >= 1 || throw(ArgumentError("iterations must be at least 1"))
-    K = length(effects)
-    K >= 1 || throw(ArgumentError("at least one random effect is required"))
+    pcg_maxiter >= 1 || throw(ArgumentError("pcg_maxiter must be >= 1"))
+    nprobe >= 1 || throw(ArgumentError("nprobe must be >= 1"))
+    compute_loglik && _check_slq_controls(slq_probes, slq_steps)
     n = length(y)
-    yv = _matrix_free_float64_data("y", y)
-    Xs = sparse(_matrix_free_float64_data("X", X))
-    size(Xs, 1) == n || throw(ArgumentError("X must have one row per record"))
-    p = size(Xs, 2)
-    Zs = SparseMatrixCSC{Float64,Int}[]
-    Ainvs = SparseMatrixCSC{Float64,Int}[]
-    qs = Int[]
-    for (i, pair) in enumerate(effects)
-        Zi, Ainvi = pair
-        size(Zi, 1) == n || throw(ArgumentError("Z[$i] must have one row per record"))
-        qi = size(Ainvi, 1)
-        push!(Zs, sparse(_matrix_free_float64_data("Z[$i]", Zi)))
-        push!(Ainvs, sparse(Float64.(Ainvi)))
-        push!(qs, qi)
+    design = _matrix_free_reml_design(X, effects, n; need_logdet = compute_loglik)
+    (; fixed, Zs, Ainvs, blocks, q) = design
+    response = _reml_response(y, fixed)
+    K = length(blocks)
+    p = size(X, 2)
+    qs = length.(blocks)
+    ids === nothing || length(ids) == K ||
+        throw(ArgumentError("ids must be a length-$K vector of per-effect id vectors"))
+    eids = ids === nothing ? [collect(1:qi) for qi in qs] : [collect(v) for v in ids]
+    for i in 1:K
+        length(eids[i]) == qs[i] || throw(ArgumentError("ids[$i] length must match Ainv[$i] dimensions"))
     end
-    precision_logdetAinv = zeros(Float64, K)
-    for i in eachindex(Ainvs)
-        Ainvs[i], factor = _validate_matrix_free_precision(Ainvs[i], i)
-        if compute_loglik
-            precision_logdetAinv[i] = logdet(factor)
-        end
-    end
-    validated_effects = [(Zs[i], Ainvs[i]) for i in eachindex(Ainvs)]
     _warn_weak_identifiability_sparse(Zs, Ainvs, n, ["effect $i" for i in 1:K])
-    nrand = sum(qs)
-    p < n || throw(ArgumentError("REML requires fewer fixed-effect columns than observations"))
-    _require_full_fixed_effect_rank(Xs)
 
     if initial === nothing
         sigmas = ones(Float64, K)
@@ -867,43 +914,31 @@ function fit_multi_effect_mc_reml(
 
     converged = false
     iters = 0
-    trace_mcse = fill(NaN, K)
-    local last_effects
+    function evaluate(components, residual_variance)
+        op = _deflated_reml_system(design, components, residual_variance)
+        solution = _deflated_reml_solve(op, response, pcg_tol, pcg_maxiter)
+        means, mcse = _mc_reml_block_traces(op, nprobe, pcg_tol, pcg_maxiter, seed, shared_probes)
+        return op, solution, means, mcse
+    end
+    system, sol, traces, trace_mcse = evaluate(sigmas, sigma_e2)
     for it in 1:iterations
         iters = it
-        sol = _solve_multi_effect_pcg(yv, Xs, validated_effects, sigmas, sigma_e2;
-                                      tol = pcg_tol, maxiter = pcg_maxiter, matrix_free = true,
-                                      ids = ids, validate_precision = false)
-        _require_pcg_convergence(sol.relative_residual, pcg_tol)
-        us = [e.values for e in sol.effects]
-        last_effects = sol.effects
-        e = yv .- Xs * sol.beta
-        for i in 1:K
-            e .-= Zs[i] * us[i]
-        end
-        uAu = [dot(us[i], Ainvs[i] * us[i]) for i in 1:K]
-        traces, trace_mcse = _mc_reml_block_traces(Xs, validated_effects, sigmas, sigma_e2;
-            nprobe = nprobe, tol = pcg_tol, maxiter = pcg_maxiter, seed = seed,
-            shared_probes = shared_probes, validate_precision = false)
-        newsig = [(uAu[i] + traces[i]) / qs[i] for i in 1:K]
-        dfe = n - p - nrand + sum(traces[i] / sigmas[i] for i in 1:K)
-        newe = dfe > 0 ? dot(e, e) / dfe : -1.0
+        us = [view(sol.u, r) for r in blocks]
+        newsig = [(dot(us[i], Ainvs[i] * us[i]) + traces[i]) / qs[i] for i in 1:K]
+        dfe = n - p - q + sum(traces[i] / sigmas[i] for i in 1:K)
+        newe = dfe > 0 ? dot(sol.residual, sol.residual) / dfe : -1.0
         _finite_positive_variance_update(newsig, newe) || break
         rel = max(maximum(abs.(newsig .- sigmas) ./ sigmas), abs(newe - sigma_e2) / sigma_e2)
         sigmas = newsig
         sigma_e2 = newe
+        # Keep predictions, trace errors and the optional likelihood at the
+        # returned point, including a stop at the iteration limit.
+        system, sol, traces, trace_mcse = evaluate(sigmas, sigma_e2)
         if rel < tol
             converged = _mc_reml_relative_change_converged(rel, trace_mcse, tol)
             break
         end
     end
-
-    # Re-evaluate the trace diagnostic at the variance components that will
-    # actually be returned. The traces inside the last update were evaluated
-    # at the preceding components.
-    _, trace_mcse = _mc_reml_block_traces(Xs, validated_effects, sigmas, sigma_e2;
-        nprobe = nprobe, tol = pcg_tol, maxiter = pcg_maxiter, seed = seed,
-        shared_probes = shared_probes, validate_precision = false)
     trace_evaluation_variance_components = (sigmas = copy(sigmas), sigma_e2 = sigma_e2)
 
     # Ratios can be finite even when the sum of finite variances overflows.
@@ -912,30 +947,13 @@ function fit_multi_effect_mc_reml(
     scaled_total = sum(scaled_sigmas) + sigma_e2 / scale
     ratios = scaled_sigmas ./ scaled_total
     _require_finite_matrix_free_result("variance ratios", ratios)
-    beta_final, effects_final = if @isdefined(last_effects)
-        # one final solve at the converged variances for clean BLUPs
-        s = _solve_multi_effect_pcg(yv, Xs, validated_effects, sigmas, sigma_e2;
-                                    tol = pcg_tol, maxiter = pcg_maxiter, matrix_free = true,
-                                    ids = ids, validate_precision = false)
-        _require_pcg_convergence(s.relative_residual, pcg_tol)
-        s.beta, s.effects
-    else
-        zeros(p), [(ids = collect(1:qs[i]), values = zeros(qs[i])) for i in 1:K]
-    end
-    # Optional matrix-free REML loglik (V8.1, stochastic) at the returned estimate — makes the
-    # result shape-compatible with the exact estimators (and the payload-v2 bridge). NaN when off.
-    loglik = NaN
-    loglik_mcse = NaN
-    if compute_loglik
-        loglik, loglik_mcse = _matrix_free_reml_loglik(yv, Xs, validated_effects, sigmas, sigma_e2;
-            slq_probes = slq_probes, slq_steps = slq_steps, seed = seed,
-            pcg_tol = pcg_tol, pcg_maxiter = pcg_maxiter,
-            precision_logdetAinv = precision_logdetAinv)
-    end
+    effects_final = [(ids = eids[i], values = sol.u[blocks[i]]) for i in 1:K]
+    loglik, loglik_mcse = compute_loglik ?
+        _matrix_free_reml_loglik(system, sol, slq_probes, slq_steps, seed) : (NaN, NaN)
     return merge((
         variance_components = (sigmas = sigmas, sigma_e2 = sigma_e2),
         ratios = ratios,
-        beta = beta_final,
+        beta = sol.beta,
         effects = effects_final,
         loglik = loglik,
         loglik_mcse = loglik_mcse,
@@ -1019,9 +1037,11 @@ end
 
 MATRIX-FREE Gaussian REML log-likelihood of the `K`-independent-effect model at the SUPPLIED
 variance components — the loglik companion of [`fit_multi_effect_mc_reml`](@ref) (v0.8 V8.1). It
-never forms or factorizes the MME coefficient matrix `C`: the only determinant term that needs
-`C`, `log|C|`, is estimated by **stochastic Lanczos quadrature** (SLQ) — `slq_probes` Rademacher
-probes, `slq_steps` matrix-free Lanczos steps each — while `log|R|` and `log|G|` are exact/cheap:
+never forms or factorizes the MME coefficient matrix `C`. Sparse QR gives the fixed
+contribution `log|X'X| − p·log(σ²e)` exactly. Stochastic Lanczos quadrature (SLQ)
+estimates only the log determinant of the random-effect Schur complement, with
+`slq_probes` Rademacher probes and up to `slq_steps` Lanczos steps per probe.
+This changes individual stochastic estimates relative to probing the full system.
 
 `ℓ = −½[(n−p)·log(2π) + n·log(σ²e) + Σᵢ(qᵢ·log(σᵢ²) − log|Aᵢ⁻¹|) + log|C| + yᵀPy]`,
 
@@ -1052,115 +1072,45 @@ function matrix_free_reml_loglik(
     pcg_tol::Real = 1e-9,
     pcg_maxiter::Integer = 2000,
 )
-    return _matrix_free_reml_loglik(y, X, effects, sigmas, sigma_e2;
-        slq_probes = slq_probes, slq_steps = slq_steps, seed = seed,
-        pcg_tol = pcg_tol, pcg_maxiter = pcg_maxiter,
-        precision_logdetAinv = nothing)
+    pcg_tol = _finite_positive_float64("pcg_tol", pcg_tol)
+    pcg_maxiter >= 1 || throw(ArgumentError("pcg_maxiter must be >= 1"))
+    _check_slq_controls(slq_probes, slq_steps)
+    design = _matrix_free_reml_design(X, effects, length(y); need_logdet = true)
+    system = _deflated_reml_system(design, sigmas, sigma_e2)
+    sol = _deflated_reml_solve(system, _reml_response(y, design.fixed), pcg_tol, pcg_maxiter)
+    return _matrix_free_reml_loglik(system, sol, slq_probes, slq_steps, seed)
 end
 
-function _matrix_free_reml_loglik(
-    y::AbstractVector,
-    X::AbstractMatrix,
-    effects::AbstractVector,
-    sigmas::AbstractVector,
-    sigma_e2::Real;
-    slq_probes::Integer = 20,
-    slq_steps::Integer = 40,
-    seed::Integer = 0,
-    pcg_tol::Real = 1e-9,
-    pcg_maxiter::Integer = 2000,
-    precision_logdetAinv,
-)
-    K = length(effects)
-    K >= 1 || throw(ArgumentError("at least one random effect is required"))
-    length(sigmas) == K || throw(ArgumentError("sigmas length must match number of effects"))
-    ss = Float64.(collect(sigmas))
-    all(s -> isfinite(s) && s > 0 && isfinite(inv(s)), ss) ||
-        throw(ArgumentError("all sigmas must be finite, positive, and have finite Float64 precisions"))
-    se2 = _finite_positive_variance_float64("sigma_e2", sigma_e2)
-    pcg_tol = _finite_positive_float64("pcg_tol", pcg_tol)
+function _check_slq_controls(slq_probes, slq_steps)
     slq_probes >= 1 || throw(ArgumentError("slq_probes must be >= 1"))
     slq_steps >= 2 || throw(ArgumentError("slq_steps must be >= 2"))
-    pcg_maxiter >= 1 || throw(ArgumentError("pcg_maxiter must be >= 1"))
+    return nothing
+end
 
-    n = length(y)
-    yv = _matrix_free_float64_data("y", y)
-    Xs = sparse(_matrix_free_float64_data("X", X))
-    size(Xs, 1) == n || throw(ArgumentError("X must have one row per record"))
-    p = size(Xs, 2)
-    p < n || throw(ArgumentError("REML requires fewer fixed-effect columns than observations"))
-    _require_full_fixed_effect_rank(Xs)
-    Zs = SparseMatrixCSC{Float64,Int}[]
-    Ainvs = SparseMatrixCSC{Float64,Int}[]
-    qs = Int[]
-    logdet_Ainv = precision_logdetAinv === nothing ? zeros(Float64, K) : precision_logdetAinv
-    length(logdet_Ainv) == K || throw(ArgumentError("precision log-determinants length must match effects"))
-    for (i, pair) in enumerate(effects)
-        Zi, Ainvi = pair
-        size(Zi, 1) == n || throw(ArgumentError("Z[$i] must have one row per record"))
-        qi = size(Ainvi, 1)
-        size(Ainvi, 2) == qi || throw(ArgumentError("Ainv[$i] must be square"))
-        size(Zi, 2) == qi || throw(ArgumentError("Z[$i] columns must match Ainv[$i] dimensions"))
-        push!(Zs, sparse(_matrix_free_float64_data("Z[$i]", Zi)))
-        push!(Ainvs, sparse(Float64.(Ainvi)))
-        if precision_logdetAinv === nothing
-            Ainvs[end], factor = _validate_matrix_free_precision(Ainvs[end], i)
-            logdet_Ainv[i] = logdet(factor)
-        end
-        push!(qs, qi)
-    end
-    inv_se2 = inv(se2); inv_sig = inv.(ss)
-    offs = Vector{Int}(undef, K); acc = p
-    for i in 1:K; offs[i] = acc; acc += qs[i]; end
-    ntot = acc
-
-    Xt = transpose(Xs); Zts = [transpose(Zs[i]) for i in 1:K]
-    applyC = v -> _multi_mme_matvec(Xs, Xt, Zs, Zts, Ainvs, inv_se2, inv_sig, p, offs, qs, v)
-
-    # log|R| + log|G|
-    logdetR = n * log(se2)
-    logdetG = 0.0
-    for i in 1:K
-        logdetG += qs[i] * log(ss[i]) - logdet_Ainv[i]
-    end
-
-    # yᵀPy = (1/σ²e)·yᵀy − rhsᵀ·C⁻¹·rhs (the sparse MME identity), matrix-free.
-    rhs = Vector{Float64}(undef, ntot)
-    rhs[1:p] .= inv_se2 .* (Xt * yv)
-    for i in 1:K
-        rhs[(offs[i] + 1):(offs[i] + qs[i])] .= inv_se2 .* (Zts[i] * yv)
-    end
-    d = _multi_mme_diag(Xs, Zs, Ainvs, inv_se2, inv_sig, p, offs, qs, ntot)
-    _require_finite_positive_mme_diag(d)
-    invd = 1.0 ./ d
-    sol, _, relres = _pcg_solve(applyC, copy(rhs); tol = Float64(pcg_tol),
-                                maxiter = Int(pcg_maxiter), applyMinv = r -> invd .* r)
-    _require_pcg_convergence(relres, pcg_tol)
-    # Evaluate the minimized joint quadratic from fitted residuals and random
-    # effects to avoid subtracting two large, nearly equal intercept terms.
-    residual = yv - Xs * sol[1:p]
-    quad = 0.0
-    for i in 1:K
-        ui = sol[(offs[i] + 1):(offs[i] + qs[i])]
-        residual .-= Zs[i] * ui
+function _matrix_free_reml_loglik(system, sol, slq_probes, slq_steps, seed)
+    (; design, ss, se2, applyS) = system
+    (; fixed, Ainvs, blocks, q, logdetAinv) = design
+    n, p = size(fixed.X)
+    # The minimized joint quadratic avoids subtracting two large fitted trends.
+    quad = dot(sol.residual, sol.residual) / se2
+    logdetG = -logdetAinv
+    for i in eachindex(blocks)
+        ui = view(sol.u, blocks[i])
         quad += dot(ui, Ainvs[i] * ui) / ss[i]
+        logdetG += length(ui) * log(ss[i])
     end
-    quad += inv_se2 * dot(residual, residual)
     _require_finite_matrix_free_result("REML quadratic", quad)
-
-    # log|C| by SLQ (matrix-free).
     rng = MersenneTwister(seed)
-    contribs = Float64[]
-    for _ in 1:slq_probes
-        z = rand(rng, (-1.0, 1.0), ntot)                      # Rademacher, ‖z‖²=ntot
-        c = _lanczos_logquad(applyC, z, Int(slq_steps))
+    contribs = Vector{Float64}(undef, slq_probes)
+    for k in 1:slq_probes
+        z = rand(rng, (-1.0, 1.0), q)
+        c = _lanczos_logquad(applyS, z, Int(slq_steps))
         isfinite(c) || throw(ArgumentError("SLQ could not produce a finite log determinant; check conditioning and arithmetic range"))
-        push!(contribs, ntot * c)
+        contribs[k] = q * c
     end
-    logdetC, logdetC_mcse = _matrix_free_probe_summary(contribs)
-
-    loglik = -0.5 * ((n - p) * log(2 * pi) + logdetR + logdetG + logdetC + quad)
-    loglik_mcse = 0.5 * logdetC_mcse
+    logdetS, logdetS_mcse = _matrix_free_probe_summary(contribs)
+    loglik = -0.5 * ((n - p) * (log(2 * pi) + log(se2)) + fixed.logdetXtX + logdetG + logdetS + quad)
+    loglik_mcse = 0.5 * logdetS_mcse
     _require_finite_matrix_free_result("REML log likelihood", loglik)
     return (loglik, loglik_mcse)
 end
@@ -1173,8 +1123,9 @@ variance components — the `(K+1)×(K+1)` information over `[σ²₁, …, σ²
 variance-component standard errors + ratio/`h²` intervals (v0.8 V8.3). It is EXACT (not stochastic):
 unlike the score's trace term, the AI matrix `0.5·WᵀPW` is built purely from working-variate
 `P`-projections (`W = [Z₁û₁/σ₁², …, Z_Kû_K/σ_K², ê/σ²e]`, with `W ∈ ℝ^{n × (K+1)}`, and `P·w` an MME re-solve), so it needs only matrix-free
-solves — NO Hutchinson trace. It reproduces the exact Cholesky-factor AI matrix
-(`fit_sparse_multi_effect_aireml`'s `information`) to the PCG tolerance.
+solves and no Hutchinson trace. It targets the same AI matrix as
+`fit_sparse_multi_effect_aireml`. The PCG tolerance bounds the relative
+residual in each reduced system. Accuracy also depends on conditioning.
 
 Returns the `Symmetric` `(K+1)×(K+1)` AI matrix.
 Nonfinite final information caused by unsupported arithmetic range throws an
@@ -1189,80 +1140,26 @@ function matrix_free_reml_information(
     pcg_tol::Real = 1e-11,
     pcg_maxiter::Integer = 5000,
 )
-    K = length(effects)
-    K >= 1 || throw(ArgumentError("at least one random effect is required"))
-    length(sigmas) == K || throw(ArgumentError("sigmas length must match number of effects"))
-    ss = Float64.(collect(sigmas))
-    all(s -> isfinite(s) && s > 0 && isfinite(inv(s)), ss) ||
-        throw(ArgumentError("all sigmas must be finite, positive, and have finite Float64 precisions"))
-    se2 = _finite_positive_variance_float64("sigma_e2", sigma_e2)
     pcg_tol = _finite_positive_float64("pcg_tol", pcg_tol)
     pcg_maxiter >= 1 || throw(ArgumentError("pcg_maxiter must be >= 1"))
-    n = length(y)
-    yv = _matrix_free_float64_data("y", y)
-    Xs = sparse(_matrix_free_float64_data("X", X))
-    size(Xs, 1) == n || throw(ArgumentError("X must have one row per record"))
-    p = size(Xs, 2)
-    p < n || throw(ArgumentError("REML requires fewer fixed-effect columns than observations"))
-    _require_full_fixed_effect_rank(Xs)
-    Zs = SparseMatrixCSC{Float64,Int}[]
-    Ainvs = SparseMatrixCSC{Float64,Int}[]
-    qs = Int[]
-    for (i, pair) in enumerate(effects)
-        Zi, Ainvi = pair
-        size(Zi, 1) == n || throw(ArgumentError("Z[$i] must have one row per record"))
-        qi = size(Ainvi, 1)
-        size(Ainvi, 2) == qi || throw(ArgumentError("Ainv[$i] must be square"))
-        size(Zi, 2) == qi || throw(ArgumentError("Z[$i] columns must match Ainv[$i] dimensions"))
-        push!(Zs, sparse(_matrix_free_float64_data("Z[$i]", Zi)))
-        push!(Ainvs, sparse(Float64.(Ainvi)))
-        push!(qs, qi)
+    design = _matrix_free_reml_design(X, effects, length(y))
+    system = _deflated_reml_system(design, sigmas, sigma_e2)
+    (; fixed, Zs, blocks) = design
+    (; ss, se2) = system
+    solve_rhs(w) = _deflated_reml_solve(system, _reml_response(w, fixed), pcg_tol, pcg_maxiter)
+    sol = solve_rhs(y)
+    K = length(blocks)
+    W = Matrix{Float64}(undef, length(y), K + 1)
+    for i in 1:K
+        W[:, i] = (Zs[i] * view(sol.u, blocks[i])) ./ ss[i]
     end
-    for i in eachindex(Ainvs)
-        Ainvs[i], _ = _validate_matrix_free_precision(Ainvs[i], i)
+    W[:, K + 1] = sol.residual ./ se2
+    # Build W'PW one column at a time. There is no second n × (K+1) buffer.
+    information = Matrix{Float64}(undef, K + 1, K + 1)
+    for j in axes(W, 2)
+        pw = solve_rhs(view(W, :, j)).residual ./ se2
+        information[:, j] = 0.5 .* (transpose(W) * pw)
     end
-    inv_se2 = inv(se2); inv_sig = inv.(ss)
-    offs = Vector{Int}(undef, K); acc = p
-    for i in 1:K; offs[i] = acc; acc += qs[i]; end
-    ntot = acc
-    Xt = transpose(Xs); Zts = [transpose(Zs[i]) for i in 1:K]
-    applyC = v -> _multi_mme_matvec(Xs, Xt, Zs, Zts, Ainvs, inv_se2, inv_sig, p, offs, qs, v)
-    d = _multi_mme_diag(Xs, Zs, Ainvs, inv_se2, inv_sig, p, offs, qs, ntot)
-    _require_finite_positive_mme_diag(d)
-    invd = 1.0 ./ d
-    applyMinv = r -> invd .* r
-
-    # matrix-free solve of the RHS system for [β; u], then the residual e
-    solve_rhs(w) = begin
-        rr = Vector{Float64}(undef, ntot)
-        rr[1:p] .= inv_se2 .* (Xt * w)
-        for i in 1:K
-            rr[(offs[i] + 1):(offs[i] + qs[i])] .= inv_se2 .* (Zts[i] * w)
-        end
-        xw, _, relres = _pcg_solve(applyC, rr; tol = Float64(pcg_tol), maxiter = Int(pcg_maxiter),
-                                   applyMinv = applyMinv)
-        _require_pcg_convergence(relres, pcg_tol)
-        xw
-    end
-    sol = solve_rhs(yv)
-    beta = sol[1:p]
-    us = [sol[(offs[i] + 1):(offs[i] + qs[i])] for i in 1:K]
-    e = yv .- Xs * beta
-    for i in 1:K; e .-= Zs[i] * us[i]; end
-
-    # working variates and their P-projections (P·w = (w − Xβ_w − Σ Zᵢu_{w,i})/σ²e)
-    W = Matrix{Float64}(undef, n, K + 1)
-    for i in 1:K; W[:, i] = (Zs[i] * us[i]) ./ ss[i]; end
-    W[:, K + 1] = e ./ se2
-    PW = Matrix{Float64}(undef, n, K + 1)
-    for j in 1:(K + 1)
-        w = @view W[:, j]
-        xw = solve_rhs(Vector(w))
-        pw = Vector(w) .- Xs * xw[1:p]
-        for i in 1:K; pw .-= Zs[i] * xw[(offs[i] + 1):(offs[i] + qs[i])]; end
-        PW[:, j] = pw ./ se2
-    end
-    information = 0.5 .* (transpose(W) * PW)
     _require_finite_matrix_free_result("REML average information", information)
     return Symmetric(information)
 end
@@ -1400,7 +1297,17 @@ function fit_matrix_free_reml(
     # Exact REML loglik at the returned estimate: two sparse Choleskys, NO selected inverse —
     # affordable precisely because the selinv (not the factorization) was the wall.
     likelihood = if compute_loglik && sigma_a2 > 0 && sigma_e2 > 0
-        sparse_reml_loglik(validated_spec, sigma_a2, sigma_e2)
+        # Use the same fixed-effect coordinates as the iterative fit. Restore
+        # beta and the REML change of measure before returning the original spec.
+        fixed = _reml_fixed_design(validated_spec.X, n)
+        response = _reml_response(validated_spec.y, fixed)
+        centered = AnimalModelSpec(response.residual, fixed.X, validated_spec.Z,
+            canonical_Ainv, validated_spec.ids, validated_spec.family, :REML)
+        exact = sparse_reml_loglik(centered, sigma_a2, sigma_e2)
+        beta = (exact.beta + response.offset) ./ fixed.scales
+        _require_finite_matrix_free_result("REML fixed effects", beta)
+        GaussianLikelihoodResult(exact.loglik - sum(log, fixed.scales; init = 0.0),
+                                 beta, sigma_a2, sigma_e2, :REML, n, p)
     else
         GaussianLikelihoodResult(NaN, Float64.(fit.beta), Float64(sigma_a2), Float64(sigma_e2),
                                  :REML, n, p)

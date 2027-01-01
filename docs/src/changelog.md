@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Fixed #51 and #5: matrix-free Gaussian REML deflates fixed effects with sparse
+  QR before PCG and restores coefficients and the REML determinant in the original
+  units when scaling or a large fitted trend would otherwise fail. Trace probes and
+  stochastic likelihoods use the random-effect Schur complement; individual seeded
+  likelihood estimates can change.
 - Fixed #44 and #49: experimental `:nbinom` Laplace REML stabilizes log
   probability, score and observed curvature near the Poisson limit and at extreme
   log means; an interior estimate must beat the upper size bound at the same

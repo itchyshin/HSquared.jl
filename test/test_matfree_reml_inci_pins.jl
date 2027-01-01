@@ -160,3 +160,5 @@ using Test
     # Those assertions are false on this branch. The fence testset already
     # pins the refusal / absence. Do not "repair" them back to v0.7's shape.
 end
+
+include("test_w66_matrix_free_reml.jl")
