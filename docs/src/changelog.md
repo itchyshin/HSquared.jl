@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Fixed #5 and #8: pedigree formula factor coding applies R-style reference levels,
+  relabelling, exclusions and ordered contrasts so dense REML and low-level ML designs
+  match R.
 - Fixed #44 and #49: experimental `:nbinom` Laplace REML stabilizes log
   probability, score and observed curvature near the Poisson limit and at extreme
   log means; an interior estimate must beat the upper size bound at the same

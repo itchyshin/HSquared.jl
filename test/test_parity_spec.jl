@@ -493,3 +493,5 @@ const SPEC_STAGE = 2
         @test isempty(SP.mismatches(outcomes["fx_sex_age"][1], outcomes["fx_sex_age"][2]))
     end
 end
+
+include("test_w75_factor_design.jl")

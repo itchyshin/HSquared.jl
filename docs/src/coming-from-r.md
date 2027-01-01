@@ -133,7 +133,7 @@ for use with any other plotting package.
 | `hsquared(formula, data = dat)` | `hsquared(formula, dat)` |
 | `hs_control(engine_control = list(iterations = 500))` | `hs_control(engine_control = (iterations = 500,))` |
 | `rownames(K) <- ids` | `HSMatrix(K; rownames = ids, colnames = ids)` |
-| `factor(x, levels = c("low", "high"))` | `HSFactor(x; levels = ["low", "high"])` |
+| `y ~ factor(x, levels = c("low", "high"))` | `hs"y ~ factor(x, levels = c(\"low\", \"high\"))"` |
 | `TRUE`, `NA`, `NULL` | `true`, `missing`, `nothing` |
 | `fit$result$heritability` | `heritability(fit)` |
 
@@ -170,13 +170,19 @@ heritability(hsquared(hs"weight ~ sex + age:sex + animal(1 | id, pedigree = ped)
 - **`logLik()`** returns a plain number. Use `dof(fit)` and `nobs(fit)` for the rest.
 - **Unknown settings and arguments** are errors. For `engine_control`, the message
   lists the valid names.
-- **Text columns** are ordered as an English R session orders them (`a`, `A`, `b`,
-  `B`). Use `HSFactor` to set the order.
+- **Text columns** use the same fixed English-style collation as `factor()` here
+  (not Julia's default string sort). R's level order follows `LC_COLLATE`, so the
+  two match under typical UTF-8 locales such as `en_US.UTF-8` or `C.UTF-8`, but not
+  under `C`. Use `factor(..., levels = ...)` or `HSFactor` to pin the reference.
 - **Decimal ids.** If different numbers in an id column would get the same label
   (`12345678.25` and `12345678.5`), Julia stops. R joins them without a message.
 - **Dates.** A date column cannot be a predictor. Turn it into a number first.
-- **Functions inside a formula.** `factor()`, `poly()`, `I()` and common arithmetic
-  work. For others, such as `round()`, compute the column first.
+- **Functions inside a formula.** `factor()`, `ordered()`, `poly()`, `I()` and common
+  arithmetic work. Without `levels`, character factor order is locale-sensitive on the
+  R side (see text columns above); pass `levels` to set the reference and use `labels` to rename or
+  combine levels. `ordered()` uses polynomial contrasts with an intercept. To
+  treat missing values as their own category, recode them to a text label first.
+  For functions such as `round()`, compute the column first.
 - **The warning about experimental `cbind()` models** appears on every such fit. R
   shows it once per session.
 - **Several packages at once.** `fixef`, `ranef` and `profile` are also exported by

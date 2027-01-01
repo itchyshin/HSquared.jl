@@ -33,8 +33,13 @@ end
     HSFactor(values; levels = nothing, ordered = false)
 
 An R factor: `values` are labels (or `missing`); `levels` gives the level order
-(default: sorted unique labels). `ordered = true` gives an R ordered factor,
-coded with polynomial contrasts.
+(default: unique labels sorted with a fixed English-style collation—punctuation,
+then digits, then letters; accents and case break ties—not Julia's default string
+order). That default matches R's `factor()` when R uses a UTF-8 `LC_COLLATE` with
+the same rules (for example `en_US.UTF-8` or `C.UTF-8`), but not the `C` locale;
+the first level is the treatment reference. Pass `levels` explicitly when you need
+a fixed order. `ordered = true` gives an R ordered factor, coded with polynomial
+contrasts.
 
 ```julia
 HSFactor(["lo", "hi", "mid"]; levels = ["lo", "mid", "hi"], ordered = true)
@@ -376,14 +381,14 @@ function _eval(x, scope::_Scope)
             return _eval_poly(nms, vals, scope)
         elseif name == "scale" && length(vals) == 1 && nms[1] == ""
             return _eval_scale(_tonum(_eval(vals[1], scope), "math"))
-        elseif name in ("factor", "as.factor") && length(vals) == 1 && nms[1] == ""
-            return _eval_factor(_eval(vals[1], scope))
+        elseif name in ("factor", "as.factor", "ordered")
+            return _eval_factor(name, nms, vals, scope)
         elseif name == "cbind" && !isempty(vals) && all(==(""), nms)
             return _eval_cbind(vals, scope)
         end
         _stop("The Julia spec builder cannot evaluate `", _deparse(x), "`. Supported inside a formula term: ",
             "arithmetic (+ - * / ^), I(), log(), log2(), log10(), log1p(), exp(), sqrt(), abs(), ",
-            "poly(), scale(), factor(), and cbind() on the response.")
+            "poly(), scale(), factor(), ordered(), and cbind() on the response.")
     end
     _stop("The Julia spec builder cannot evaluate `", _deparse(x), "`.")
 end
@@ -481,22 +486,130 @@ function _eval_scale(v)
     return _NumMat(out, nothing)
 end
 
-function _eval_factor(v)
-    v isa HSFactor && return v
-    v isa _NumMat && _stop("factor() of a matrix is not supported")
-    k = _kind(v)
-    if k === :numeric || k === :integer
-        lv = sort!(unique(Float64[e for e in v if !ismissing(e) && !isnan(e)]))
-        labels = String[k === :integer ? string(Int(l)) : _r_as_character(l) for l in lv]
-        same = unique(labels)                       # values that print alike are one level, as in R (0.1 + 0.2 and 0.3)
-        idx = Dict(l => findfirst(==(labels[i]), same) for (i, l) in enumerate(lv))
-        codes = Int[(ismissing(e) || isnan(e)) ? 0 : idx[Float64(e)] for e in v]
-        return HSFactor(codes, same, false)
-    elseif k === :logical
-        lv = sort!(unique(Bool[e for e in v if !ismissing(e)]))
-        return HSFactor(Int[ismissing(e) ? 0 : findfirst(==(e), lv) for e in v], String[e ? "TRUE" : "FALSE" for e in lv], false)
+function _factor_arguments(name, names, formals)
+    slots = zeros(Int, length(formals))
+    # R matches exact names before partial names, then fills the remaining slots in order.
+    for exact in (true, false), (i, arg) in enumerate(names)
+        isempty(arg) && continue
+        slot = findfirst(==(arg), formals)
+        if exact != (slot !== nothing)
+            continue
+        elseif slot === nothing
+            matches = findall(formal -> startswith(formal, arg) && !(formal in names), formals)
+            isempty(matches) && _stop("`", name, "()` argument `", arg, "` is not supported.")
+            length(matches) == 1 || _stop("`", name, "()` argument `", arg, "` is ambiguous.")
+            slot = only(matches)
+        end
+        iszero(slots[slot]) || _stop("`", name, "()` argument `", formals[slot], "` matched more than once.")
+        slots[slot] = i
     end
-    return HSFactor(v)
+    for i in findall(isempty, names)
+        slot = findfirst(iszero, slots)
+        slot === nothing && _stop("`", name, "()` has more positional arguments than supported.")
+        slots[slot] = i
+    end
+    return slots
+end
+
+_factor_label(x) = ismissing(x) ? missing : _r_as_character(x)
+
+function _factor_values(expr, scope)
+    expr = _unwrap(expr)
+    if _is_call(expr, "c")
+        _, args = _call_args(expr)
+        values = Any[]
+        for arg in args
+            append!(values, _factor_values(arg, scope))
+        end
+        # Combine vectors using R's atomic promotion before converting to labels.
+        any(x -> x isa AbstractString, values) && return _factor_label.(values)
+        if any(_is_num, values)
+            return [x isa Bool ? Int(x) : x for x in values]
+        end
+        return values
+    end
+    value = expr === nothing || ismissing(expr) ? expr : _eval(expr, scope)
+    value === nothing && return String[]
+    value isa AbstractVector && return value
+    (ismissing(value) || value isa Real || value isa AbstractString) && return [value]
+    _stop("`factor()` arguments must be vectors or scalar values.")
+end
+
+function _default_factor_levels(v, text)
+    if v isa HSFactor
+        observed = Set(text)
+        return filter(in(observed), v.levels)
+    elseif _kind(v) === :character
+        return sort!(unique(collect(skipmissing(text))); by = _collation_key)
+    end
+    return unique(_factor_label.(sort!(unique(collect(skipmissing(v))))))
+end
+
+function _factor_ordered(flag)
+    length(flag) == 1 || _stop("`factor()` argument `ordered` must be a single logical value.")
+    value = only(flag)
+    value isa Real && !isnan(value) && return !iszero(value)
+    if value isa AbstractString
+        value in ("T", "TRUE", "True", "true") && return true
+        value in ("F", "FALSE", "False", "false") && return false
+    end
+    _stop("`factor()` argument `ordered` must be TRUE or FALSE.")
+end
+
+function _eval_factor(name, names, vals, scope)
+    as_factor = name == "as.factor"
+    formals = as_factor ? ("x",) : ("x", "levels", "labels", "exclude", "ordered")
+    slots = _factor_arguments(name, names, formals)
+    slots[1] > 0 || _stop("argument `x` is missing in `", name, "()`.")
+    v = _factor_values(vals[slots[1]], scope)
+    as_factor && v isa HSFactor && return v
+
+    _, level_arg, label_arg, exclude_arg, ordered_arg = as_factor ? (0, 0, 0, 0, 0) : slots
+    ordered = name == "ordered" || (v isa HSFactor && v.ordered)
+    if ordered_arg > 0
+        name == "ordered" && _stop("`ordered()` supplies the `ordered` argument itself.")
+        ordered = _factor_ordered(_factor_values(vals[ordered_arg], scope))
+    end
+    levels = level_arg == 0 ? nothing : _factor_values(vals[level_arg], scope)
+    labels = label_arg == 0 ? nothing : _factor_values(vals[label_arg], scope)
+    exclude = exclude_arg == 0 ? (missing,) : _factor_values(vals[exclude_arg], scope)
+    return _eval_factor(v; levels, labels, exclude, ordered)
+end
+
+function _eval_factor(v; levels = nothing, labels = nothing, exclude = (missing,),
+                      ordered = v isa HSFactor && v.ordered)
+    text = _factor_label.(v)
+    levels = levels === nothing ? _default_factor_levels(v, text) : _factor_label.(levels)
+    excluded = Set(_factor_label.(exclude))
+    levels = filter(!in(excluded), levels)
+    if any(ismissing, levels) || (any(ismissing, text) && !(missing in excluded))
+        _stop("Retaining NA as a factor level is not supported. Recode that level to text before fitting.")
+    end
+
+    first_level = Dict{String,Int}()
+    for (i, label) in enumerate(levels)
+        get!(first_level, label, i)
+    end
+    codes = Int[ismissing(label) ? 0 : get(first_level, label, 0) for label in text]
+    if labels === nothing
+        length(first_level) == length(levels) || _stop("factor levels must be unique")
+        return HSFactor(codes, String.(levels), ordered)
+    end
+
+    labels = _factor_label.(labels)
+    any(ismissing, labels) && _stop("Missing factor labels are not supported. Supply text labels before fitting.")
+    if length(labels) == 1 && length(levels) != 1
+        labels = [string(only(labels), i) for i in eachindex(levels)]
+    end
+    length(labels) == length(levels) || _stop("invalid 'labels'; length ", length(labels), " should be 1 or ", length(levels))
+    # R permits repeated labels to combine levels, preserving their first appearance.
+    distinct = unique(String.(labels))
+    if length(distinct) < length(labels)
+        by_label = Dict(label => i for (i, label) in enumerate(distinct))
+        mapping = [by_label[label] for label in labels]
+        codes = [code == 0 ? 0 : mapping[code] for code in codes]
+    end
+    return HSFactor(codes, distinct, ordered)
 end
 
 # --------------------------------------------------------------- terms()
