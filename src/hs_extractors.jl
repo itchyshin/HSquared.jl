@@ -7,6 +7,9 @@
 
 import StatsAPI
 import StatsAPI: coef, confint, dof, fitted, loglikelihood, aic, bic, nobs, predict, residuals, vcov
+import StatsAPI: aicc, deviance, dof_residual, isfitted, islinear, modelmatrix, response
+
+export sdest, varest, isreml, isconverged, VarCorr, hs_formula
 
 # R names that exist in the engine already get new methods; the rest are created here.
 for f in (:repeatability, :permanent_effects, :common_env_effects, :maternal_effects,
@@ -129,6 +132,46 @@ _reject_dots(kwargs, fn) = isempty(kwargs) || _fit_stop(fn, " does not accept ",
     join(("`$k`" for k in keys(kwargs)), ", "), " in `...`. Those arguments would be ignored.")
 
 # ---------------------------------------------------------------------------
+# Model specification and data
+# ---------------------------------------------------------------------------
+
+isfitted(fit::HSquaredFit) = !isempty(fit.result)
+
+"""Whether the engine explicitly reported convergence."""
+isconverged(fit::HSquaredFit) = get(fit.result, :converged, false) === true
+
+function islinear(fit::HSquaredFit)
+    family = _fit_field(fit.spec, :family)
+    string(_or(_fit_field(family, :family), family)) == "gaussian"
+end
+
+"""Whether the fit used REML, giving the engine's recorded method precedence."""
+function isreml(fit::HSquaredFit)
+    method = _fit_field(fit.result, :diagnostics, :method)
+    if method === nothing
+        reml = _fit_field(fit.spec, :REML)
+        reml isa Bool && return reml
+        method = _fit_field(fit.spec, :method)
+    end
+    string(method) in ("REML", "AI-REML", "SNP-BLUP-REML")
+end
+
+"""The original formula. The frontend stores it separately from the fitted specification."""
+hs_formula(fit::HSquaredFit) = _or(_fit_field(fit.spec, :formula), fit.formula)
+
+function response(fit::HSquaredFit)
+    y = _or(_fit_field(fit.payload, :Y), _fit_field(fit.payload, :y))
+    y === nothing && _fit_stop("The fit payload does not contain a response (`y` or `Y`).")
+    y
+end
+
+function modelmatrix(fit::HSquaredFit)
+    X = _fit_field(fit.payload, :X)
+    X === nothing && _fit_stop("The fit payload does not contain a fixed-effect design matrix (`X`).")
+    X
+end
+
+# ---------------------------------------------------------------------------
 # Variance components, heritability, breeding values
 # ---------------------------------------------------------------------------
 
@@ -143,6 +186,39 @@ converge or sits at a variance-component boundary, and still returns the table.
 function variance_components(fit::HSquaredFit)
     _warn_if_unusable(fit; what = "variance-component")
     _fit_result(fit, :variance_components, "variance components")
+end
+
+"""Residual variance of a converged univariate Gaussian fit."""
+function varest(fit::HSquaredFit)
+    _is_multivariate(fit) && _fit_stop("A multivariate fit has no single residual variance. Use `R_matrix(fit)`.")
+    islinear(fit) || _fit_stop("Residual variance requires a Gaussian fit.")
+    isconverged(fit) && !_not_converged(fit) || _fit_stop("Residual variance requires a converged fit.")
+    vc = _fit_result(fit, :variance_components, "variance components with a residual variance")
+    hasproperty(vc, :component) && hasproperty(vc, :estimate) ||
+        _fit_stop("The variance components do not contain a residual variance.")
+    rows = findall(==("residual"), vc.component)
+    length(rows) == 1 || _fit_stop("Expected one residual variance in the variance components.")
+    ve = vc.estimate[only(rows)]
+    ve isa Real && isfinite(ve) && ve >= 0 ||
+        _fit_stop("The residual variance must be finite and nonnegative.")
+    ve
+end
+
+"""Residual standard deviation of a converged univariate Gaussian fit."""
+sdest(fit::HSquaredFit) = sqrt(varest(fit))
+
+"""
+    VarCorr(fit::HSquaredFit)
+
+Variance components and standard deviations, retaining trait labels when present.
+Omit covariance rows and floor estimates at zero only when computing standard deviations.
+"""
+function VarCorr(fit::HSquaredFit)
+    vc = variance_components(fit)
+    keep = vc.component .!= "covariance"
+    cols = Pair{Symbol,AbstractVector}[(k == :estimate ? :variance : k) => v[keep] for (k, v) in _cols(vc)]
+    push!(cols, :sd => sqrt.(max.(vc.estimate[keep], 0)))
+    HSTable(cols)
 end
 
 _vc_value(vc, name) = Float64.(collect(vc.estimate[vc.component .== name]))
@@ -763,6 +839,13 @@ function dof(fit::HSquaredFit)
     _or(get(fit.result, :df, nothing), missing)
 end
 
+function dof_residual(fit::HSquaredFit)
+    k = dof(fit)
+    k === missing ? missing : nobs(fit) - k
+end
+
+deviance(fit::HSquaredFit) = -2.0 * loglikelihood(fit)
+
 function nobs(fit::HSquaredFit)
     n = get(fit.result, :nobs, nothing)
     if n === nothing
@@ -816,6 +899,15 @@ end
 AIC(fit::HSquaredFit, others...; k = 2) = _fit_stop("AIC comparison through `hsquared_fit` requires every model to be an ",
     "`hsquared_fit` object with a checked likelihood convention.")
 aic(fit::HSquaredFit; k::Real = 2) = AIC(fit; k)
+
+"""Small-sample corrected AIC. Returns `Inf` when the correction has no positive denominator."""
+function aicc(fit::HSquaredFit)
+    k = dof(fit)
+    k === missing && return missing
+    a = aic(fit)
+    n = nobs(fit)
+    n <= k + 1 ? Inf : a + 2 * k * (k + 1) / (n - k - 1)
+end
 
 """
     BIC(fit, others...)
