@@ -2,6 +2,8 @@
 # formula reader (formula.jl), the model specification (model_spec.jl), the fit
 # routing (hs_route.jl) and the fit object (hs_fit.jl); it computes nothing.
 
+import StatsAPI: fit
+
 """
     HSFitControl
 
@@ -113,8 +115,21 @@ function _wrap_result(x::NamedTuple, key = :none)
     return HSList([k => _wrap_result(v, k) for (k, v) in pairs(x)]...)
 end
 
+function _resolve_reml(REML, method)
+    REML === nothing || REML isa Bool || _stop("`REML` must be `true` or `false`.")
+    method === nothing && return something(REML, true)
+    name = method isa Union{AbstractString,Symbol} ? uppercase(String(method)) : ""
+    name in ("REML", "ML") || _stop(
+        "`method` must be :REML or :ML (or the corresponding string). Got $(repr(method)).")
+    reml = name == "REML"
+    REML === nothing || REML == reml || _stop(
+        "`REML = $REML` conflicts with `method = :$name`. Use `REML = $reml` or omit it.")
+    return reml
+end
+
 """
-    hsquared(formula, data; family = :gaussian, REML = true, control = hs_control())
+    hsquared(formula, data; family = :gaussian, REML = nothing, method = nothing,
+             control = hs_control())
 
 Fit a quantitative-genetic model written as in the R package hsquared.
 Experimental: check [`validation_status`](@ref) before relying on a model type.
@@ -122,6 +137,12 @@ Experimental: check [`validation_status`](@ref) before relying on a model type.
 Write the formula with `@hs(...)`. Where Julia would read it differently from R,
 `@hs` stops and prints the `hs"..."` text to use instead. `data` is any table: a
 DataFrame, a CSV file read with CSV.jl, or a named tuple of columns.
+
+The default is restricted maximum likelihood (`method = :REML`, or `REML = true`).
+For maximum likelihood (`method = :ML`, or `REML = false`), use
+`control = hs_control(engine = "julia")` for a univariate Gaussian animal model.
+The dense `fit_animal_model` target supports both methods. Strings and symbols
+are case-insensitive. If supplied together, `REML` and `method` must agree.
 
 Text columns become factors whose levels are sorted as an English R session sorts
 them (`a`, `A`, `b`, `B`); the first level is the reference. R in the C locale
@@ -139,7 +160,7 @@ heritability(fit)
 route, a message names it. With `control = hs_control(engine = "validate")` the
 checked model specification is returned and nothing is fitted.
 """
-function hsquared(formula::HSFormula, data; family = :gaussian, REML = true,
+function hsquared(formula::HSFormula, data; family = :gaussian, REML = nothing, method = nothing,
         control = hs_control(), kwargs...)
     control isa HSFitControl ||
         throw(HSquaredError(:error, "`control` must be created by `hs_control()`."))
@@ -150,11 +171,21 @@ function hsquared(formula::HSFormula, data; family = :gaussian, REML = true,
         "Engine options belong in `control = hs_control(engine_control = (...,))`.")))
 
     try
-        return _hsquared(formula, data, family, REML, control)
+        return _hsquared(formula, data, family, _resolve_reml(REML, method), control)
     catch err
         err isa HSquaredError || rethrow()
         throw(HSquaredError(err.class, _julia_text(err.message)))
     end
+end
+
+"""
+    StatsAPI.fit(HSquaredFit, formula::HSFormula, data; kwargs...)
+
+Fit the same model as [`hsquared`](@ref), with the same keywords and defaults.
+"""
+function fit(::Type{HSquaredFit}, formula::HSFormula, data; family = :gaussian,
+        REML = nothing, method = nothing, control = hs_control(), kwargs...)
+    return hsquared(formula, data; family, REML, method, control, kwargs...)
 end
 
 # R allows count families only on the targets that fit them; "auto" may still pick one.
@@ -226,16 +257,21 @@ end
 
 function _hsquared(formula, data, family, REML, control)
     spec = build_model_spec(formula, data; family, REML, allow_families = _allowed_families(control))
-    REML || control.engine in ("auto", "julia") || _abort_unsupported("ML estimation (`REML = FALSE`) is not implemented.\n\n",
-            "Closest working call: `REML = TRUE` (the default). The live path estimates variance components by REML ",
-            "(average-information REML).\n\nSee: current-limits article, formula_status().")
-    control.engine == "validate" && return spec
-
     summary = _spec_summary(spec, REML)
     chosen = _resolve_engine(summary, control)
+    REML || chosen.engine == "julia" || _abort_unsupported(
+        "ML estimation is unavailable with this engine. For a univariate Gaussian animal model, ",
+        "use `method = :ML, control = hs_control(engine = \"julia\")`. Otherwise use `REML = true`.")
+    control.engine == "validate" && return spec
+
     payload = build_payload(spec)
     warned = spec_checks(payload, chosen)
-    target = resolve_target(summary, chosen)
+    # The R bridge refuses ML even for the dense optimizer. Only select that
+    # optimizer here for its supported model. fit_payload still checks its keys.
+    dense_ml = !REML && chosen.engine == "julia" && summary.family == "gaussian" &&
+        !summary.multivariate && !summary.random_regression && summary.random == [:animal] &&
+        isequal(get(chosen.engine_control, :target, "fit_animal_model"), "fit_animal_model")
+    target = dense_ml ? :fit_animal_model : resolve_target(summary, chosen)
     _check_target_term(spec, target)
     # R asks for this target by name; here it may have been chosen for the user
     target === :random_regression && !haskey(control.engine_control, :target) &&
@@ -247,9 +283,11 @@ function _hsquared(formula, data, family, REML, control)
     end
     warned = _julia_text.(vcat(warned, fitted.warnings))
     foreach(text -> @warn(text), warned)
-    return HSquaredFit(; formula, spec = fitted.spec, payload,
+    fit = HSquaredFit(; formula, spec = fitted.spec, payload,
         native = fitted.native, result = _wrap_result(fitted.result), warnings = warned,
         bridge_errors = get(fitted, :bridge_errors, Dict{String,String}()))
+    _attach_summary_metadata!(fit)
+    return fit
 end
 
 hsquared(::HSFormula; kwargs...) = throw(HSquaredError(:error, haskey(kwargs, :data) ?
