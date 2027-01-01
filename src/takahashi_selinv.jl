@@ -29,10 +29,10 @@
 # `m²` floats); wider cliques kept the searches, and on high-fill pedigrees those are
 # most of the work (q=20,000, fill 471: 86.8% of `Σⱼ|L[:,j]|²` sits in cliques wider
 # than 2000), so the gain fell from 6.6x-10x at moderate fill to 1.1x at fill 474.
-# `_selinv_zvals` now walks each clique member's own column once and SCATTERS both
-# symmetric contributions into a length-`m` accumulator: no search, no `m×m` block,
-# no width cap, and the same per-entry summation order (see its own comment), so the
-# output stays BIT-IDENTICAL to the original per-pair recursion.
+# `_selinv_zvals` scatters both symmetric contributions into a length-`m`
+# accumulator. Outside aligned tails, a forward cursor skips rows using CSC
+# row bounds and searches only across gaps. The strict path uses the original
+# per-entry summation order, with no `m×m` block or width cap.
 # A further constant-factor step rides on top: when a clique member's column tail IS the
 # clique tail (the dense trailing supernode of a high-fill factor), the merge becomes a
 # unit-stride `@simd` loop. That reassociates ONE reduction, so THAT path is gated at a
@@ -84,6 +84,31 @@
     return -1
 end
 
+# Lower bound for a row at or after `a`. The caller first skips positions
+# that cannot contain the row using the final row and the remaining length.
+# Probe a few adjacent entries before searching, since short gaps are common.
+@inline function _selinv_next_row(rows, a, last, row)
+    @inbounds begin
+        probe = a + 4
+        if probe <= last && rows[probe] < row
+            a = probe + 1
+            while a <= last
+                mid = a + ((last - a) >>> 1)
+                if rows[mid] < row
+                    a = mid + 1
+                else
+                    last = mid - 1
+                end
+            end
+        else
+            while a <= last && rows[a] < row
+                a += 1
+            end
+        end
+    end
+    return a
+end
+
 # Shared Takahashi recursion, reused by takahashi_selinv, takahashi_diag, and
 # selinv_trace_against. Returns the selected-inverse values `Zvals` aligned to the
 # CSC structure of `L = sparse(ch.L)` (permuted ordering; column `j`'s diagonal is
@@ -111,8 +136,8 @@ function _selinv_zvals(ch::SparseArrays.CHOLMOD.Factor{Float64}; per_pair::Bool 
             throw(ArgumentError("selected inverse requires positive finite Cholesky diagonals"))
     end
 
-    Zvals = zeros(Float64, length(Lvals))
     if per_pair
+        Zvals = Vector{Float64}(undef, length(Lvals))
         _selinv_zvals_per_pair!(Zvals, colptr, rowval, Lvals, n)
         all(isfinite, Zvals) || throw(ArgumentError(
             "selected inverse values are not finite for this Cholesky factor"))
@@ -138,8 +163,11 @@ function _selinv_zvals(ch::SparseArrays.CHOLMOD.Factor{Float64}; per_pair::Bool 
         mc = colptr[c + 1] - colptr[c] - 1
         mc > maxm && (maxm = mc)
     end
-    acc = zeros(Float64, maxm)
+    acc = Vector{Float64}(undef, maxm)
 
+    # sparse(ch.L) owns its values. Once a column is processed, only its
+    # inverse entries are needed, so overwrite the factor copy in place.
+    Zvals = Lvals
     @inbounds for j in n:-1:1
         cs = colptr[j]; ce = colptr[j + 1] - 1
         invLjj = 1.0 / Lvals[cs]
@@ -176,45 +204,35 @@ function _selinv_zvals(ch::SparseArrays.CHOLMOD.Factor{Float64}; per_pair::Bool 
                         sp += Lvals[cs + p + t] * v
                         acc[p + t] = muladd(lp, v, acc[p + t])
                     end
-                elseif (pce - pcs) <= 11 * ntail
-                    # linear merge of two ascending row lists
+                else
                     a = pcs + 1
-                    q = p + 1
-                    while q <= m && a <= pce
+                    lastrow = rowval[pce]
+                    for q in (p + 1):m
                         iq = rowval[cs + q]
-                        ra = rowval[a]
-                        if ra == iq
+                        # Sorted rows are distinct. At most lastrow - iq entries
+                        # can follow iq, so skip directly to the earliest possible slot.
+                        a = max(a, pce - (lastrow - iq))
+                        a > pce && break
+                        if rowval[a] < iq
+                            a = _selinv_next_row(rowval, a, pce, iq)
+                        end
+                        if a <= pce && rowval[a] == iq
                             v = Zvals[a]
                             sp += Lvals[cs + q] * v
                             acc[q] += lp * v
-                            a += 1; q += 1
-                        elseif ra < iq
                             a += 1
-                        else
-                            q += 1
-                        end
-                    end
-                else
-                    # column i_p is long relative to the tail we want: search per entry
-                    for q in (p + 1):m
-                        idx = _csc_rowidx(colptr, rowval, ip, rowval[cs + q])
-                        if idx != -1
-                            v = Zvals[idx]
-                            sp += Lvals[cs + q] * v
-                            acc[q] += lp * v
                         end
                     end
                 end
             end
             acc[p] = sp
         end
-        for q in 1:m
-            Zvals[cs + q] = -acc[q] * invLjj
-        end
-
         s = 0.0
-        for off_k in (cs + 1):ce
-            s += Lvals[off_k] * Zvals[off_k]
+        for q in 1:m
+            k = cs + q
+            z = -acc[q] * invLjj
+            s += Lvals[k] * z
+            Zvals[k] = z
         end
         Zvals[cs] = invLjj * invLjj - s * invLjj
     end
@@ -311,6 +329,13 @@ function takahashi_diag(ch::SparseArrays.CHOLMOD.Factor{Float64})
 end
 
 # Trace weights and results must be representable in the Float64 engine.
+function _selinv_trace_values(Ainv::SparseMatrixCSC{Float64})
+    vals = nonzeros(Ainv)
+    all(isfinite, vals) || throw(ArgumentError(
+        "selected inverse trace weights must be finite real values"))
+    return vals
+end
+
 function _selinv_trace_values(Ainv::SparseMatrixCSC)
     vals = nonzeros(Ainv)
     all(v -> v isa Real && isfinite(v), vals) || throw(ArgumentError(
@@ -367,8 +392,13 @@ function _selinv_trace_against(ch::SparseArrays.CHOLMOD.Factor{Float64},
         throw(ArgumentError("Ainv must be square and match the random block after nfixed columns"))
     vals = _selinv_trace_values(Ainv)
     Zvals, colptr, rowval, perm, _ = _selinv_zvals(ch; strict_order = strict_order)
-    offset = Int(nfixed)
-    iperm = invperm(perm)            # original index -> permuted index
+    trace = _selinv_weighted_trace(Ainv, vals, Int(nfixed), Zvals, colptr, rowval, invperm(perm))
+    isfinite(trace) || throw(ArgumentError("selected inverse trace is outside finite Float64 range"))
+    return trace
+end
+
+# Keep the inner loop specialized even if Ainvs is a heterogeneous vector.
+function _selinv_weighted_trace(Ainv::SparseMatrixCSC, vals, offset, Zvals, colptr, rowval, iperm)
     rows = rowvals(Ainv)
     trace = 0.0
     @inbounds for jcol in 1:size(Ainv, 2)
@@ -392,7 +422,6 @@ function _selinv_trace_against(ch::SparseArrays.CHOLMOD.Factor{Float64},
             trace += vals[k] * z
         end
     end
-    isfinite(trace) || throw(ArgumentError("selected inverse trace is outside finite Float64 range"))
     return trace
 end
 
@@ -426,48 +455,22 @@ function selinv_block_traces(ch::SparseArrays.CHOLMOD.Factor{Float64},
     n = size(ch, 1)
     K = length(Ainvs)
     checked_offsets = Vector{Int}(undef, K)
-    @inbounds for b in 1:K
-        Ainv = Ainvs[b]
+    weights = Vector{Vector{Float64}}(undef, K)
+    for (b, (Ainv, off)) in enumerate(zip(Ainvs, offsets))
         Ainv isa SparseMatrixCSC || throw(ArgumentError(
             "each Ainv must be a SparseMatrixCSC"))
-        off = offsets[b]
         off isa Integer && 0 <= off <= n && size(Ainv, 1) == size(Ainv, 2) &&
             size(Ainv, 1) <= n - off ||
             throw(ArgumentError("each Ainv must be square and its integer offset must fit the factor"))
-        _selinv_trace_values(Ainv)
+        weights[b] = _selinv_trace_values(Ainv)
         checked_offsets[b] = Int(off)
     end
 
     Zvals, colptr, rowval, perm, _ = _selinv_zvals(ch)
     iperm = invperm(perm)            # original index -> permuted index
-    traces = zeros(Float64, K)
-    @inbounds for b in 1:K
-        Ainv = Ainvs[b]
-        offset = checked_offsets[b]
-        rows = rowvals(Ainv)
-        vals = _selinv_trace_values(Ainv)
-        t = 0.0
-        for jcol in 1:size(Ainv, 2)
-            vp = iperm[offset + jcol]
-            for k in nzrange(Ainv, jcol)
-                up = iperm[offset + rows[k]]
-                if up == vp
-                    z = Zvals[colptr[up]]
-                else
-                    lo = up < vp ? up : vp
-                    hi = up < vp ? vp : up
-                    idx = _csc_rowidx(colptr, rowval, lo, hi)
-                    if idx == -1
-                        iszero(vals[k]) || throw(ArgumentError(
-                            "Ainv nonzero pattern must be contained in the selected inverse pattern"))
-                        z = 0.0
-                    else
-                        z = Zvals[idx]
-                    end
-                end
-                t += vals[k] * z
-            end
-        end
+    traces = Vector{Float64}(undef, K)
+    for (b, (Ainv, offset, vals)) in enumerate(zip(Ainvs, checked_offsets, weights))
+        t = _selinv_weighted_trace(Ainv, vals, offset, Zvals, colptr, rowval, iperm)
         isfinite(t) || throw(ArgumentError("selected inverse block trace is outside finite Float64 range"))
         traces[b] = t
     end
