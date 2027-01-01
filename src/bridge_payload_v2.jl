@@ -29,6 +29,7 @@ Fields:
                      `order`, `Phi`, `covariate`, `covariate_bounds`, and `cov_structure`.
 - `method`         — Symbol `:REML` or `:ML`.
 - `is_multivariate`— Bool.
+- `trait_names` gives the optional `metadata.trait_names` labels for multivariate repeatability.
 """
 struct ParsedPayloadV2
     dispatch::Symbol
@@ -38,7 +39,11 @@ struct ParsedPayloadV2
     blocks::Vector                          # Vector of NamedTuples
     method::Symbol
     is_multivariate::Bool
+    trait_names::Union{Nothing,Vector{String}}
 end
+
+ParsedPayloadV2(dispatch, y, Y, X, blocks, method, is_multivariate) =
+    ParsedPayloadV2(dispatch, y, Y, X, blocks, method, is_multivariate, nothing)
 
 # ---------------------------------------------------------------------------
 # Internal helpers
@@ -476,6 +481,7 @@ function parse_payload_v2(payload)
 
     dispatch = _resolve_dispatch(blocks, is_multivariate)
 
+    trait_names = nothing
     if dispatch == :multivariate_repeatability
         # The current estimator uses one incidence for both animal and
         # permanent effects. Do not silently substitute the pedigree block
@@ -486,9 +492,17 @@ function parse_payload_v2(payload)
             "multivariate repeatability requires identical pedigree and iid IDs in the same order"))
         ped.Z == pe.Z || throw(ArgumentError(
             "multivariate repeatability requires identical pedigree and iid incidence matrices"))
+        metadata = _field(payload, "metadata", :metadata)
+        labels = _field(metadata, "trait_names", :trait_names)
+        if labels !== nothing
+            labels = labels isa AbstractString ? [labels] : labels
+            labels isa Union{AbstractVector,Tuple} || throw(ArgumentError(
+                "metadata.trait_names must give one label per response column"))
+            trait_names = string.(_mv_labels(labels, size(Y, 2), "metadata.trait_names"))
+        end
     end
 
-    return ParsedPayloadV2(dispatch, y, Y, X, blocks, method_sym, is_multivariate)
+    return ParsedPayloadV2(dispatch, y, Y, X, blocks, method_sym, is_multivariate, trait_names)
 end
 
 # Coerce whatever JuliaCall delivers (Vector, Dict-of-numbered-keys, ...) to a plain Vector.
@@ -610,57 +624,51 @@ end
 
 """
     fit_payload_v2(payload; scale_method = :dense, initial = nothing,
-                  iterations = nothing) → fit NamedTuple
+                  iterations = nothing, max_dense_cells = nothing) → fit
 
 Parse a payload-v2 request and run the dispatched estimator, returning the
 estimator's raw `NamedTuple` result.  For a single-pedigree-block payload
 this is exactly the result of `fit_animal_model(…)`.
 
-`initial` and `iterations` (hsquared#212) are forwarded ONLY to the
-`:multi_effect` and `:direct_maternal` dispatch arms (and to `:two_effect` when
-`scale_method = :auto`, #415) — the two engine calls
-this dispatcher previously hardcoded with neither. Default `nothing`
-for both reproduces the exact pre-#212-fix call (each underlying fitter's own
-default: `fit_multi_effect_reml`'s `initial = nothing` / `iterations = 200`,
-`fit_direct_maternal_reml`'s `initial = nothing` / `iterations = 200`). For
-`:multi_effect`, forwarding applies on BOTH `scale_method` routes (#343): the
-default `:dense` fitter `fit_multi_effect_reml`, and the opt-in `:auto` route's
-`fit_multi_effect`, which itself forwards `kwargs...` to whichever engine it
-selects (`fit_sparse_multi_effect_aireml`'s `initial = nothing` / `iterations = 100`,
-or `fit_multi_effect_mc_reml`'s `initial = nothing` / `iterations = 200`). A
-supplied `initial`, `iterations`, or non-default `scale_method` on any other
-wired arm (`:animal`, `:two_effect` on its default dense route,
-`:multivariate_repeatability`; also
-non-default `scale_method` on `:direct_maternal`) raises `ArgumentError` and
-names the unsupported keyword (HSquared.jl#436). `:multivariate` and
-`:coefcov` still raise `Phase0NotImplementedError`.
+`initial` and `iterations` are forwarded for `:multi_effect`, `:direct_maternal`,
+`:multivariate_repeatability`, and `:two_effect` with `scale_method = :auto`.
+Omitted controls use the defaults of the selected fitter. Multivariate
+repeatability takes named start matrices `G0`, `P0`, and `R0`, accepts the
+`max_dense_cells` guard, and uses `metadata.trait_names` in response-column order
+when provided. Both `missing` and `NaN` denote unobserved trait cells.
+
+The `:multi_effect` route accepts `scale_method = :dense` and `:auto`.
+Unsupported controls raise `ArgumentError` and name the keyword (#436).
+`:multivariate` and `:coefcov` are still unwired.
 
 The `:coefcov` dispatch is a frozen slot: `fit_payload_v2` raises
 `Phase0NotImplementedError` for it (§6: "no coefcov payload fitting route is
 currently wired").
 """
 function fit_payload_v2(payload; scale_method::Symbol = :dense,
-                        initial = nothing, iterations::Union{Nothing,Integer} = nothing)
+                        initial = nothing, iterations::Union{Nothing,Integer} = nothing,
+                        max_dense_cells::Union{Nothing,Integer} = nothing)
     parsed = parse_payload_v2(payload)
-    return _dispatch_fit(parsed; scale_method = scale_method, initial = initial, iterations = iterations)
+    return _dispatch_fit(parsed; scale_method = scale_method, initial = initial,
+                         iterations = iterations, max_dense_cells = max_dense_cells)
 end
 
 # Honour table for fit_payload_v2 kwargs (HSquared.jl#436). A supplied
-# initial / iterations / non-default scale_method is either forwarded by the
-# arm or rejected here with the keyword named.
+# control is forwarded by the arm or rejected with the keyword named.
 function _reject_unsupported_fit_kwargs(dispatch::Symbol;
                                         scale_method::Symbol,
                                         initial,
-                                        iterations)
+                                        iterations,
+                                        max_dense_cells = nothing)
     # `:two_effect` honours `scale_method = :auto` (sparse AI-REML, #415) and then
     # forwards `initial` / `iterations` to it; its default dense route honours none.
     two_effect_sparse = dispatch === :two_effect && scale_method === :auto
-    honours_initial = dispatch in (:multi_effect, :direct_maternal) || two_effect_sparse
-    honours_iterations = dispatch in (:multi_effect, :direct_maternal) || two_effect_sparse
+    honours_optimizer = dispatch in (:multi_effect, :direct_maternal, :multivariate_repeatability) || two_effect_sparse
     honours_scale_method = dispatch === :multi_effect || two_effect_sparse
     unsupported = String[]
-    !honours_initial && initial !== nothing && push!(unsupported, "initial")
-    !honours_iterations && iterations !== nothing && push!(unsupported, "iterations")
+    !honours_optimizer && initial !== nothing && push!(unsupported, "initial")
+    !honours_optimizer && iterations !== nothing && push!(unsupported, "iterations")
+    dispatch !== :multivariate_repeatability && max_dense_cells !== nothing && push!(unsupported, "max_dense_cells")
     !honours_scale_method && scale_method !== :dense && push!(unsupported, "scale_method")
     isempty(unsupported) && return nothing
     throw(ArgumentError(
@@ -684,13 +692,14 @@ function _two_effect_from_multi_effect(res)
 end
 
 function _dispatch_fit(parsed::ParsedPayloadV2; scale_method::Symbol = :dense,
-                       initial = nothing, iterations::Union{Nothing,Integer} = nothing)
+                       initial = nothing, iterations::Union{Nothing,Integer} = nothing,
+                       max_dense_cells::Union{Nothing,Integer} = nothing)
     dispatch = parsed.dispatch
     blocks   = parsed.blocks
     X        = parsed.X
     method   = parsed.method
     _reject_unsupported_fit_kwargs(dispatch; scale_method = scale_method,
-                                   initial = initial, iterations = iterations)
+                                   initial = initial, iterations = iterations, max_dense_cells = max_dense_cells)
 
     if dispatch in (:two_effect, :multi_effect, :direct_maternal,
                     :multivariate_repeatability) && method !== :REML
@@ -795,12 +804,19 @@ function _dispatch_fit(parsed::ParsedPayloadV2; scale_method::Symbol = :dense,
         # R's current bridge uses a dedicated fitter caller; this generic payload
         # dispatcher is wired independently and preserves the same bounded route.
         ped = blocks[findfirst(b -> b.type == "pedigree", blocks)]
-        return fit_multivariate_repeatability_reml(
-            Matrix{Float64}(parsed.Y),
-            X,
-            Matrix{Float64}(ped.Z),
-            Matrix{Float64}(ped.relmat_inverse);
-            ids = ped.ids)
+        if initial !== nothing
+            names = (:G0, :P0, :R0)
+            covariances = map(name -> _field(initial, string(name), name), names)
+            all(C -> C isa AbstractMatrix{<:Real}, covariances) || throw(ArgumentError(
+                "payload-v2 multivariate_repeatability initial must supply G0, P0, and R0 covariance matrices"))
+            initial = NamedTuple{names}(covariances)
+        end
+        iterations isa Bool && throw(ArgumentError("payload-v2 multivariate_repeatability iterations must be a positive integer"))
+        max_dense_cells isa Bool && throw(ArgumentError("payload-v2 multivariate_repeatability max_dense_cells must be a positive integer"))
+        kw = (; initial, ids = ped.ids, traits = parsed.trait_names)
+        iterations === nothing || (kw = merge(kw, (; iterations)))
+        max_dense_cells === nothing || (kw = merge(kw, (; max_dense_cells)))
+        return fit_multivariate_repeatability_reml(parsed.Y, X, ped.Z, ped.relmat_inverse; kw...)
 
     elseif dispatch == :coefcov
         # §6 frozen slot: coefcov estimator not yet wired at the payload layer.
@@ -976,6 +992,10 @@ function result_payload_v2(fit, parsed::ParsedPayloadV2; skip_pev_reliability::B
             "payload-v2 multivariate_repeatability result is REML-only; got method=$(parsed.method)"))
         ped = blocks[findfirst(b -> b.type == "pedigree", blocks)]
         pe = blocks[findfirst(b -> b.type == "iid", blocks)]
+        fit.breeding_values.ids == ped.ids && fit.permanent_effects.ids == pe.ids || throw(ArgumentError(
+            "payload-v2 multivariate_repeatability effect IDs must match the request's incidence columns"))
+        parsed.trait_names === nothing || fit.traits == parsed.trait_names || throw(ArgumentError(
+            "payload-v2 multivariate_repeatability trait labels must match the request in column order"))
         t = size(parsed.Y, 2)
         nobs = count(_is_present, parsed.Y)
         nfixed = size(parsed.X, 2) * t
@@ -984,6 +1004,7 @@ function result_payload_v2(fit, parsed::ParsedPayloadV2; skip_pev_reliability::B
         diagnostics = merge((
             method = :REML,
             optimizer_status = fit.converged ? "converged" : "not_converged",
+            iterations = fit.iterations,
             loglik_stochastic = false,
         ), convention)
         block_result = (

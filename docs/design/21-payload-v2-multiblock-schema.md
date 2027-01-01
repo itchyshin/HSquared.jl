@@ -246,13 +246,18 @@ loglik, df, nobs, converged, diagnostics                            # unchanged 
 ### Experimental multivariate-repeatability extension (Julia only)
 
 `multivariate_repeatability_reml` uses a deliberately narrow extension while
-the R normalizer remains fenced from this route. Its `variance_components.residual`
+the R bridge uses its dedicated matrix-result normalizer. Its `variance_components.residual`
 and each pedigree/IID block's `variance` are `t × t` trait covariance matrices;
 each corresponding `random_effects[i].values` is `q × t`, with columns in the
 order of the top-level `traits` field. `component_names` follows the parsed
 pedigree block name, IID block name, then `residual`. The route also retains the
 named covariance, correlation, heritability, repeatability, and effect fields
 from `multivariate_repeatability_result_payload`.
+
+Set `metadata.trait_names` in `Y` column order to label the covariance and
+prediction outputs. With no labels, Julia uses positional integers. Both
+`missing` and `NaN` exclude individual trait cells from `nobs` and the REML
+objective. `diagnostics.iterations` records the optimizer's iteration count.
 
 This exception does not change the scalar shape for existing univariate v2
 routes and is not an R-facing contract. Do not pass this result to the R
@@ -304,12 +309,12 @@ Dispatch rule (by the multiset of block `type`s):
 | `K ≥ 2` independent blocks | `fit_multi_effect_reml` | `(y, X, effects; initial, ids)`, `effects = [(Z_i, Ainv_i), …]` `likelihood.jl:952` |
 | one `correlated` block only | `fit_direct_maternal_reml` | `(y, X, Zd, Zm, Ainv; initial, ids)` `likelihood.jl:1072`; mixed correlated and independent blocks are rejected |
 | multivariate `Y` (one pedigree block) | dispatch is parsed, fit is not wired | `fit_multivariate_reml` requires caller-supplied `G0` and `R0`; payload dispatch raises `Phase0NotImplementedError` (`multivariate.jl:778`) |
-| multivariate `Y` (one pedigree + one iid permanent-environment block) | `fit_multivariate_repeatability_reml` | dedicated Julia fitter is wired through `:multivariate_repeatability`; the R bridge uses a dedicated caller rather than the generic v2 caller |
+| multivariate `Y` (one pedigree + one iid permanent-environment block) | `fit_multivariate_repeatability_reml` | `fit_payload_v2` forwards `initial = (G0=…, P0=…, R0=…)`, `iterations`, and `max_dense_cells`. The pedigree and permanent blocks must share incidence and ID order. |
 | one `coefcov` block | frozen parser slot; fit is not wired | payload dispatch raises `Phase0NotImplementedError`; no `fit_random_regression_reml` payload route is active |
 
 Implemented Julia parser and dispatch behavior (P0.3, narrow, contract-only):
 - **`src/bridge_payload_v2.jl`**: `parse_payload_v2(payload)` →
-  `ParsedPayloadV2(dispatch, y, Y, X, blocks, method, is_multivariate)`; builds each block's relationship (`I` for
+  `ParsedPayloadV2(dispatch, y, Y, X, blocks, method, is_multivariate, trait_names)`; builds each block's relationship (`I` for
   `identity`, `pedigree_inverse(normalize_pedigree(...))` for `build_in_julia`,
   the supplied matrix for `supplied`); resolves a dispatch symbol, including
   explicit errors for unsupported block combinations. `result_payload_v2(fit,

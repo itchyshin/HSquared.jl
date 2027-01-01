@@ -88,8 +88,6 @@ end
     cases = (
         (:animal, _animal_payload(), (sigma_a2 = 100.0, sigma_e2 = 100.0)),
         (:two_effect, _two_effect_payload(), (sigma1 = 100.0, sigma2 = 100.0, sigma_e2 = 100.0)),
-        (:multivariate_repeatability, _multivariate_repeatability_payload(),
-         (G0 = [1.0 0.0; 0.0 1.0], P0 = [1.0 0.0; 0.0 1.0], R0 = [1.0 0.0; 0.0 1.0])),
     )
     for (dispatch, payload, initial) in cases
         @testset "$dispatch" begin
@@ -98,6 +96,9 @@ end
 
             err_iterations = _fit_error(payload; iterations = 5)
             @test _names_keyword(err_iterations, dispatch, :iterations)
+
+            err_budget = _fit_error(payload; max_dense_cells = 100)
+            @test _names_keyword(err_budget, dispatch, :max_dense_cells)
 
             # #415: :two_effect honours scale_method = :auto (sparse route).
             if dispatch !== :two_effect
@@ -108,5 +109,16 @@ end
             err_bogus = _fit_error(payload; scale_method = :bogus)
             @test _names_keyword(err_bogus, dispatch, :scale_method)
         end
+    end
+    @testset "multivariate_repeatability" begin
+        payload = _multivariate_repeatability_payload()
+        dispatch = :multivariate_repeatability
+        eye = Matrix{Float64}(I, 2, 2)
+        fit = fit_payload_v2(payload; initial = (G0 = eye, P0 = eye, R0 = eye), iterations = 1)
+        @test fit.iterations == 1
+        @test _names_keyword(_fit_error(payload; initial = (G0 = eye,)), dispatch, :initial)
+        @test _names_keyword(_fit_error(payload; iterations = false), dispatch, :iterations)
+        @test _names_keyword(_fit_error(payload; scale_method = :auto), dispatch, :scale_method)
+        @test _names_keyword(_fit_error(payload; scale_method = :bogus), dispatch, :scale_method)
     end
 end

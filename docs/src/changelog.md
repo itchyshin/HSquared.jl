@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Fixed #6 and #49: payload-v2 multivariate repeatability replay forwards `G0`,
+  `P0`, `R0`, the iteration limit and dense allocation cap; missing trait cells stay
+  out of the REML likelihood and results carry trait labels with order checks on
+  both prediction blocks.
 - Fixed #44 and #49: experimental `:nbinom` Laplace REML stabilizes log
   probability, score and observed curvature near the Poisson limit and at extreme
   log means; an interior estimate must beat the upper size bound at the same
