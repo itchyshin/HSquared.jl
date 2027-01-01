@@ -743,6 +743,239 @@ function _fit_genomic_spectral_reml(spec::AnimalModelSpec)
                           :variance_components, false, false, :estimated_spectral_reml)
 end
 
+# Covariance-input experiment (#399). Keep the precision-input fit_gblup_reml
+# dispatch, its fallback to AI and the bridge's boundary wrapper independent.
+function _genomic_contrasts(y, X, Z, G)
+    yv, Xs = _likelihood_design(y, X)
+    n, p = size(Xs)
+    size(Z, 1) == n || throw(ArgumentError("Z must have one row per response"))
+    q = size(Z, 2)
+    q > 0 && size(G) == (q, q) ||
+        throw(ArgumentError("G must be square with one row per column of Z"))
+    incidence = _likelihood_check_finite("Z", sparse(Float64.(Z)))
+    kernel = _likelihood_check_finite("G", Matrix{Float64}(G))
+    isapprox(kernel, kernel'; rtol = 1e-12, atol = 0) ||
+        throw(ArgumentError("G must be symmetric"))
+    _symmetrize_roundoff!(kernel)
+    # Test the full covariance, including directions hidden by X or Z.
+    # Allow roundoff in this check only. Never add a ridge to the fit.
+    slack = q * eps(Float64) * opnorm(kernel, Inf)
+    (iszero(slack) || isposdef!(Symmetric(kernel + slack * I))) ||
+        throw(ArgumentError("G must be positive semidefinite"))
+
+    # Q = [Q1 W] from X = Q1 R. The trailing block is W'ZGZ'W,
+    # with WW' = I - X(X'X)^(-1)X'. Never form that projector or invert G.
+    F = qr(Matrix(Xs))
+    K = incidence * kernel * incidence'
+    _likelihood_check_finite("ZGZ'", K)
+    scale = maximum(abs, diag(K))
+    lmul!(F.Q', K)
+    rmul!(K, F.Q)
+    rows = (p + 1):n
+    λ, U = eigen!(Symmetric(K[rows, rows]))
+    tol = n * eps(Float64) * max(scale, last(λ))
+    first(λ) >= -tol || throw(ArgumentError("indefinite projected covariance"))
+    # Retain all n-p contrasts, including residual-only directions.
+    λ[λ .<= tol] .= 0.0
+    z = U' * (F.Q' * yv)[rows]
+    norm(z) > n * eps(Float64) * norm(yv) ||
+        throw(ArgumentError("no residual variation after projecting out X"))
+    if first(λ) == 0 && norm(z[λ .== 0]) <= n * eps(Float64) * norm(z)
+        throw(ArgumentError("unbounded REML likelihood as residual variance tends to zero"))
+    end
+    logdet_x = 2sum(log ∘ abs, diag(F.R); init = 0.0)
+    return (; λ, z, logdet_x, F, U, yv, incidence, kernel,
+            ridge = last(λ) - first(λ) <= 2tol)
+end
+
+# Exact REML at a *given* (Va, Ve), in variance rather than log-variance
+# coordinates. For d = Va λ + Ve, t = (λ, 1)/d and w = z²/d, each contrast
+# contributes (w-1)t/2 to the score, w tt'/2 to AI and tt'/2 to Fisher.
+function _genomic_spectral_reml_at(c, va, ve)
+    va >= 0 && ve >= 0 && isfinite(va) && isfinite(ve) ||
+        throw(ArgumentError("variances must be finite and nonnegative"))
+    deviance = 0.0
+    sa = se = aa = ae = ee = faa = fae = fee = 0.0
+    for i in eachindex(c.z, c.λ)
+        λ = c.λ[i]
+        d = muladd(va, λ, ve)
+        isfinite(d) && d > 0 || throw(ArgumentError("invalid contrast variance"))
+        w = abs2(c.z[i]) / d
+        deviance += log(d) + w
+        ta, te = λ / d, inv(d)
+        sa += (w - 1) * ta
+        se += (w - 1) * te
+        aa += w * ta * ta
+        ae += w * ta * te
+        ee += w * te * te
+        faa += ta * ta
+        fae += ta * te
+        fee += te * te
+    end
+    deviance += c.logdet_x + length(c.z) * log(2π)
+    ai = 0.5 .* [aa ae; ae ee]
+    fisher = 0.5 .* [faa fae; fae fee]
+    return (loglik = -0.5 * deviance, score = 0.5 .* [sa, se],
+            hessian = fisher - 2ai, ai = ai, fisher = fisher)
+end
+
+# Use the smaller of h² and 1-h² as the local coordinate to preserve a
+# tiny variance share. The score is always with respect to increasing h².
+function _genomic_contrast_profile(c, r, upper)
+    h, e = upper ? (1 - r, r) : (r, 1 - r)
+    if iszero(e) && iszero(first(c.λ))
+        return (loglik = -Inf, score = -Inf, va = NaN, ve = NaN)
+    end
+    # Subtract the largest mode's log-derivative from every mode. The
+    # constant cancels on profiling the total, and the difference is
+    # (λ - λmax)/(d * dmax), stable even for a nearly scalar kernel.
+    λmax = last(c.λ)
+    dmax = muladd(h, λmax, e)
+    quad = logdet_d = trace = weighted = 0.0
+    for i in eachindex(c.z, c.λ)
+        λ = c.λ[i]
+        d = muladd(h, λ, e)
+        w = abs2(c.z[i]) / d
+        t = (λ - λmax) / d
+        quad += w
+        logdet_d += log(d)
+        trace += t
+        weighted += w * t
+    end
+    m = length(c.z)
+    total = quad / m
+    ll = -0.5 * (m * (1 + log(2π) + log(total)) + logdet_d + c.logdet_x)
+    diff = weighted / total - trace
+    # At a stationary endpoint both sums can round in opposite directions.
+    # Only apply the summation error bound at the endpoint itself.
+    if iszero(r) && abs(diff) <= 4m * eps(Float64) * abs(trace)
+        diff = 0.0
+    end
+    slope = 0.5 * diff / dmax
+    isfinite(ll) && isfinite(slope) ||
+        throw(ArgumentError("nonfinite genomic REML profile"))
+    return (loglik = ll, score = slope, va = h * total, ve = e * total)
+end
+
+# A profile can have several local maxima. Check each endpoint's one-sided
+# score and refine every sampled maximum by its score, since the objective
+# itself loses resolution about sqrt(eps) away from a stationary point.
+function _maximize_genomic_contrasts(c)
+    lower = _genomic_contrast_profile(c, 0.0, false)
+    c.ridge && return lower, _UNIDENTIFIED_RIDGE_STATUS
+    peaks = typeof(lower)[]
+    for upper in (false, true)
+        left = upper ? _genomic_contrast_profile(c, 0.0, true) : lower
+        direction = upper ? -1 : 1
+        direction * left.score <= 0 && push!(peaks, left)
+        lo = 0.0
+        # Supplement the genomic boundary grid with geometrically spaced
+        # probes next to each endpoint, including singular residual limits.
+        tail = (exp2(k) for k in -52:-9)
+        grid = _GENOMIC_BOUNDARY_GRID_STEP:_GENOMIC_BOUNDARY_GRID_STEP:0.5
+        for hi in Iterators.flatten((tail, grid))
+            right = _genomic_contrast_profile(c, hi, upper)
+            if direction * left.score > 0 && direction * right.score <= 0
+                a, b = lo, hi
+                while true
+                    mid = (a + b) / 2
+                    (mid == a || mid == b) && break
+                    point = _genomic_contrast_profile(c, mid, upper)
+                    if direction * point.score > 0
+                        a = mid
+                    else
+                        b = mid
+                    end
+                end
+                push!(peaks, _genomic_contrast_profile(c, b, upper))
+            end
+            lo, left = hi, right
+        end
+    end
+    best = argmax(t -> t.loglik, peaks)
+    status = iszero(best.va) ? "boundary_lower" :
+             iszero(best.ve) ? "boundary_upper" : "spectral_converged"
+    for other in peaks
+        if abs(other.loglik - best.loglik) <= length(c.yv) * 1e-10 &&
+           abs(other.va / (other.va + other.ve) - best.va / (best.va + best.ve)) > 1e-8
+            return best, "boundary_unresolved"
+        end
+    end
+    return best, status
+end
+
+function _genomic_spectral_errors(info, va, ve, interior)
+    unavailable = (sigma_a2 = NaN, sigma_e2 = NaN, h2 = NaN)
+    interior || return unavailable
+    try
+        _require_identified_information(info, "fit_genomic_spectral_reml")
+    catch err
+        err isa ArgumentError || rethrow()
+        return unavailable
+    end
+    cov = inv(Symmetric(info))
+    total = va + ve
+    gradient = [ve / total, -va / total] ./ total
+    return (sigma_a2 = sqrt(cov[1, 1]), sigma_e2 = sqrt(cov[2, 2]),
+            h2 = sqrt(max(0.0, dot(gradient, cov * gradient))))
+end
+
+"""
+    HSquared.fit_genomic_spectral_reml(y, X, [Z,] G; information = :ai)
+
+Experimental Julia-only REML for one genomic effect with covariance
+Va Z G Z' + Ve I. Supply the **relationship matrix** G, possibly singular,
+in the column order of Z. Omitting Z gives one record per individual.
+This dense solver checks G by Cholesky with roundoff slack and uses one
+eigendecomposition on n-p residual contrasts. Setup costs O(q³ + n³)
+for q individuals and n records, with O(q² + n²) storage.
+Each profile evaluation costs O(n), with total variance estimated as the
+mean of z² / (h² λ + 1 - h²) over the contrasts.
+
+The named tuple includes `variance_components`, `h2`, `beta`, `breeding_values`
+in G order and analytical `score`, `hessian`, `ai` and `fisher` in (Va, Ve)
+order. Choose `:ai` or `:observed` for asymptotic component and delta-method h² standard
+errors. Boundary estimates use exact zeros. Standard errors are NaN at a
+boundary or with singular information. A flat or tied profile is flagged
+by converged = false. An unbounded profile raises an ArgumentError.
+This entry point leaves fit_gblup_reml and the R bridge unchanged.
+"""
+function fit_genomic_spectral_reml(y::AbstractVector, X::AbstractMatrix,
+                                   Z::AbstractMatrix, G::AbstractMatrix;
+                                   information = :ai)
+    _validate_information(information)
+    c = _genomic_contrasts(y, X, Z, G)
+    optimum, status = _maximize_genomic_contrasts(c)
+    va, ve = optimum.va, optimum.ve
+    stats = _genomic_spectral_reml_at(c, va, ve)
+    info = information === :ai ? stats.ai : -stats.hessian
+    se = _genomic_spectral_errors(info, va, ve, status == "spectral_converged")
+
+    # Py = W U diag(1/d) z. GZ' annihilates the null contrasts exactly.
+    # Drop them here only, to avoid amplifying roundoff when Ve is tiny.
+    weights = c.z ./ (va .* c.λ .+ ve)
+    weights[iszero.(c.λ)] .= 0.0
+    py = c.F.Q * vcat(zeros(size(X, 2)), c.U * weights)
+    u = va .* (c.kernel * (c.incidence' * py))
+    beta = c.F \ (c.yv - c.incidence * u)
+    converged = !c.ridge && status != "boundary_unresolved"
+    if c.ridge
+        # The residual covariance is identified, the split and BLUPs are not.
+        va = ve = NaN
+        fill!(u, NaN)
+        fill!(beta, NaN)
+    end
+    return (; stats..., variance_components = (sigma_a2 = va, sigma_e2 = ve),
+            h2 = va / (va + ve), beta, breeding_values = u, standard_errors = se,
+            information, converged, optimizer_status = status)
+end
+
+function fit_genomic_spectral_reml(y::AbstractVector, X::AbstractMatrix,
+                                   G::AbstractMatrix; information = :ai)
+    n = length(y)
+    return fit_genomic_spectral_reml(y, X, sparse(1.0I, n, n), G; information)
+end
+
 """
     fit_snp_blup(y, X, markers, sigma_g2, sigma_e2; allele_frequencies = nothing,
                  ids = nothing)
