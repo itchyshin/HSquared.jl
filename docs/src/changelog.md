@@ -6,6 +6,10 @@
   `P0`, `R0`, the iteration limit and dense allocation cap; missing trait cells stay
   out of the REML likelihood and results carry trait labels with order checks on
   both prediction blocks.
+- Fixed #44 and #49: experimental `:nbinom` Laplace REML stabilizes log
+  probability, score and observed curvature near the Poisson limit and at extreme
+  log means; an interior estimate must beat the upper size bound at the same
+  genetic variance before convergence is reported.
 
 - New, experimental and opt-in: the Arc 1 functions. `select_fa_rank()` compares no shared genetic
   factor with one shared genetic factor for four traits; you must name its `optimizer_policy`,
