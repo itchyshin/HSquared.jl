@@ -290,6 +290,11 @@ add_case("genomic", "markers_boundary", "gen_h0", ctl("julia", "genomic"), formu
 add_case("genomic", "ginv_interior", "gen", ctl("julia", "genomic"), formula = F_GG)
 add_case("genomic", "iterations_1", "gen", ctl("julia", "genomic", iterations = 1L), formula = F_GG)
 add_case("genomic", "se_observed", "gen", ctl("julia", "genomic", se_method = "observed"), formula = F_GG)
+# genomic_solver (hsquared#399): spectral is the default for these eligible fits; iterations_1
+# above selects AI-REML by supplying an AI-REML control, and these two name the solver.
+add_case("genomic", "solver_ai_reml", "gen", ctl("julia", "genomic", genomic_solver = "ai_reml"), formula = F_GM)
+add_case("genomic", "solver_spectral_iterations", "gen", ctl("julia", "genomic", genomic_solver = "spectral", iterations = 50L), formula = F_GG)
+add_case("genomic", "bad_solver", "gen", ctl("julia", "genomic", genomic_solver = "dense"), formula = F_GG)
 add_case("genomic", "bad_key", "gen", ctl("julia", "genomic", skip_pev_reliability = TRUE), formula = F_GG)
 add_case("relmat", "interior", "gen", ctl("julia", "relmat"), formula = "y ~ sex + relmat(1 | id, K = Kmat)")
 add_case("relmat", "boundary", "gen_h0", ctl("julia", "relmat"), formula = "y ~ sex + relmat(1 | id, K = Kmat)")

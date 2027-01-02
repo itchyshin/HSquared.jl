@@ -43,7 +43,7 @@ const _HONOURED_KEYS = Dict{Symbol,Vector{Symbol}}(
     :two_effect => [:initial, :iterations],
     :multi_effect => [:initial, :iterations, :scale_method],
     :direct_maternal => [:initial, :iterations],
-    :genomic => [:initial, :iterations],
+    :genomic => [:initial, :iterations, :genomic_solver],
     :single_step => [:initial, :iterations],
     :single_step_construct => [:initial, :iterations],
     :metafounder_single_step => [:initial, :iterations],
@@ -804,9 +804,24 @@ end
 _rename_col(col, from, to) = [x == from ? to : x for x in col]
 _drop(nt::NamedTuple, ks...) = Base.structdiff(nt, NamedTuple{ks}(ntuple(_ -> 0, length(ks))))
 
+# R: hs_genomic_solver_choice. The boundary wrapper's spectral path is the default for
+# eligible fits (hsquared#399). `initial` and `iterations` only steer AI-REML, so setting
+# either without naming a solver selects AI-REML, as before.
+function _genomic_solver_choice(ec)
+    raw = _ctl(ec, :genomic_solver, nothing)
+    if raw === nothing
+        tuned = any(k -> haskey(ec, k) && ec[k] !== nothing, (:initial, :iterations))
+        return tuned ? :ai_reml : :spectral
+    end
+    (raw isa AbstractString && raw in ("spectral", "ai_reml")) ||
+        _plain_error("`engine_control\$genomic_solver` must be \"spectral\" or \"ai_reml\".")
+    return Symbol(raw)
+end
+
 function _route_genomic(payload, ec, se::Symbol, rel::Symbol)
     initial = _validate_initial_variances(_ctl(ec, :initial, (sigma_a2 = 1.0, sigma_e2 = 1.0)))
     iterations = _validate_iterations(_ctl(ec, :iterations, 100))
+    solver = _genomic_solver_choice(ec)
     from_markers = _phas(payload, :relationship_source) && _pget(payload, :relationship_source) == "markers"
     (_phas(payload, :Ginv) && _pget(payload, :Ginv) !== nothing) || from_markers ||
         _plain_error("Internal bridge error: the genomic payload is missing its `Ginv`.")
@@ -834,7 +849,8 @@ function _route_genomic(payload, ec, se::Symbol, rel::Symbol)
     fit = _julia_fit(_DENSE_SCALE_HINT) do
         spec = animal_model_spec(y, X, Z, Ginvs; ids = ids, method = :REML)
         if eligible
-            boundary_result = _fit_ai_reml_genomic_boundary(spec; provenance = prov, kernel = kernel, initial = init, iterations = iterations)
+            boundary_result = _fit_ai_reml_genomic_boundary(spec; provenance = prov, kernel = kernel, initial = init,
+                                                            iterations = iterations, solver = solver)
             boundary_result.fit
         else
             fit_ai_reml(spec; initial = init, iterations = iterations)
@@ -852,6 +868,13 @@ function _route_genomic(payload, ec, se::Symbol, rel::Symbol)
     result = _with(result, :random_effects, NamedTuple{Tuple(k === :animal ? Symbol(relname) : k for k in keys(re))}(values(re)))
     haskey(result, :variance_component_se) && (result = _with(result, :variance_component_se, rename(result.variance_component_se)))
     result = _with(result, :diagnostics, _with(result.diagnostics, :variance_components, string("estimated_", relname, "_ai_reml")))
+    if eligible
+        # Which solver produced the reported fit, not which one was asked for.
+        used = boundary_result.boundary.reason == "spectral_profile_interior" ? "spectral" : "ai_reml"
+        used == "spectral" &&
+            (result = _with(result, :diagnostics, _with(result.diagnostics, :variance_components, "estimated_genomic_spectral_reml")))
+        result = _with(result, :diagnostics, _with(result.diagnostics, :genomic_solver, used))
+    end
     if relname == "genomic"
         pv = _normalize_provenance(prov isa NamedTuple ? prov : nothing)
         result = _with(result, :relationship_provenance, pv)

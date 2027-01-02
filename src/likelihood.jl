@@ -1606,6 +1606,35 @@ function _genomic_boundary_profile(spec::AnimalModelSpec, precheck)
     return (status = "boundary_unresolved", reason = classification.reason)
 end
 
+# Opt-in `solver = :spectral` (hsquared issue 399, experimental): accept the profile
+# optimum without running dense AI-REML. It applies the same three checks as the
+# `interior_rescued` branch (representable variances, finite-difference gradient,
+# objective agreement). `nothing` sends the caller to the AI-REML path, which then
+# decides every boundary, unresolved, or failed-check case exactly as before.
+function _genomic_boundary_spectral_interior(spec::AnimalModelSpec, profile)
+    profile.status == "interior_profile" || return nothing
+    sigma_a2 = profile.profile_ratio * profile.exact.t_hat
+    sigma_e2 = (1 - profile.profile_ratio) * profile.exact.t_hat
+    _genomic_boundary_variances_representable(sigma_a2, sigma_e2) || return nothing
+    _genomic_fd_log_gradient_norm(spec, sigma_a2, sigma_e2) <= 1e-8 || return nothing
+    likelihood = sparse_reml_loglik(spec, sigma_a2, sigma_e2)
+    all(isfinite, (likelihood.loglik, sigma_a2, sigma_e2)) || return nothing
+    abs(likelihood.loglik - profile.exact.loglik) / length(spec.y) <= 1e-8 || return nothing
+    fit = AnimalModelFit(spec, likelihood, (sigma_a2 = sigma_a2, sigma_e2 = sigma_e2),
+                         true, "interior_spectral", 0, :variance_components,
+                         false, true, :estimated_spectral_reml)
+    return (
+        fit = fit,
+        boundary = (status = "interior", reason = "spectral_profile_interior",
+            profile_ratio = profile.profile_ratio, numerical_ratio = profile.profile_ratio,
+            boundary_epsilon = _GENOMIC_BOUNDARY_EPSILON,
+            profile_loglik = profile.exact.loglik,
+            lower_derivative_per_observation = profile.d0,
+            upper_derivative_per_observation = profile.d1),
+        ai_diagnostics = nothing,
+    )
+end
+
 function _fit_ai_reml_genomic_boundary_impl(
     spec::AnimalModelSpec;
     provenance,
@@ -1616,13 +1645,26 @@ function _fit_ai_reml_genomic_boundary_impl(
     iterations::Integer = 100,
     tol::Real = 1e-8,
     em_warmup::Integer = 0,
+    solver::Symbol = :ai_reml,
 )
+    solver in (:ai_reml, :spectral) ||
+        throw(ArgumentError("solver must be :ai_reml or :spectral"))
     precheck = _genomic_boundary_precheck(spec, provenance, kernel;
                                           markers = markers, marker_names = marker_names)
     precheck.ok || return _genomic_boundary_unresolved(nothing, precheck.reason)
+    profile = nothing
+    if solver == :spectral
+        # `initial` is unused by the profile; reject what the AI-REML path would reject.
+        start_a2, start_e2 = _coerce_initial_variances(initial)
+        _finite_positive_variance_float64("initial sigma_a2", start_a2)
+        _finite_positive_variance_float64("initial sigma_e2", start_e2)
+        profile = _genomic_boundary_profile(spec, precheck)
+        spectral = _genomic_boundary_spectral_interior(spec, profile)
+        spectral === nothing || return spectral
+    end
     ai = _fit_ai_reml_diagnostics(spec; initial = initial, iterations = iterations,
                                   tol = tol, em_warmup = em_warmup)
-    profile = _genomic_boundary_profile(spec, precheck)
+    profile === nothing && (profile = _genomic_boundary_profile(spec, precheck))
     profile.status == "boundary_unresolved" &&
         return _genomic_boundary_unresolved(ai, profile.reason)
     if profile.status == "interior_profile"
@@ -1717,12 +1759,13 @@ function _fit_ai_reml_genomic_boundary(
     iterations::Integer = 100,
     tol::Real = 1e-8,
     em_warmup::Integer = 0,
+    solver::Symbol = :ai_reml,
 )
     guarded = _genomic_boundary_numerical_guard(
         () -> _fit_ai_reml_genomic_boundary_impl(spec; provenance = provenance,
             kernel = kernel, markers = markers, marker_names = marker_names,
             initial = initial, iterations = iterations,
-            tol = tol, em_warmup = em_warmup),
+            tol = tol, em_warmup = em_warmup, solver = solver),
         nothing, "numerical_factorization_failure")
     return guarded.result
 end
