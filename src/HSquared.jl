@@ -83,6 +83,8 @@ export AMDGPUBackend,
     fit_gblup_reml,
     fit_multivariate_reml,
     arc1_profile_repeatability,
+    calibrated_confset,
+    calibrated_correlation_set,
     arc1_confint,
     arc1_bootstrap,
     select_fa_rank,
@@ -288,6 +290,9 @@ include("fa_rank_selection.jl")
 include("arc1_profiles.jl")
 include("arc1_bootstrap.jl")
 include("arc1_interfaces.jl")
+include("pedigree_h2_intervals.jl")
+include("calibrated_confset.jl")
+include("calibrated_correlation.jl")
 include("evolvability.jl")
 include("random_regression.jl")
 include("nongaussian.jl")
