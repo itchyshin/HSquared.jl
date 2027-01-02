@@ -1,5 +1,9 @@
 # Check Log
 
+## 2027-01-01 restore `.claude/skills` symlinks
+
+`22e3d1ce9` recorded the 11 `.claude/skills/*` symlinks as plain files (mode `120000` to `100644`); the checkout is in OneDrive, which had replaced the links with text files, so project skills stopped loading from `main`. Fixed in `75d9c0ac2`: `git update-index --cacheinfo 120000,<blob>,<path>` for each path (same blobs, mode only), then `git checkout -- .claude/skills`. `git ls-tree HEAD .claude/skills/`: 11 entries at `120000`, `graft/` unchanged. Same repair as hsquared `bad16d99`, done from the R lane with Szymek's approval. No source or tests changed; `Pkg.test()` not run.
+
 ## 2026-12-22 backlog batch (#506 to #512)
 
 Full `julia --project=. -e 'using Pkg; Pkg.test()'` on Julia 1.13.4, macOS arm64: `Testing HSquared tests passed`, 10,733 passes in 407 sets. The three changed test files also pass on Julia 1.10.12 (12, 13 and 4 checks). `docs/make.jl` builds; `tools/preamble_cap.sh`: OK. The hsquared suite against this branch with live Julia: 6,645 passes, 0 failures, 9 skips. No status, capability or claim change. Report: [`after-task/2026-12-22-backlog-batch.md`](after-task/2026-12-22-backlog-batch.md).
